@@ -430,3 +430,133 @@ fn painting_on_a_moved_layer_only_redraws_what_changed() {
         assert_close(&partial, &fresh.draw(&job(&p)), 0, &format!("layer {i} at {at}"));
     }
 }
+
+/// Numbers that are the same every time.
+struct Dice(u32);
+
+impl Dice {
+    fn roll(&mut self, n: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+        (self.0 >> 16) % n
+    }
+}
+
+/// Paint of all kinds: flat, soft, with and without holes.
+fn paint(d: &mut Dice) -> Arc<Image> {
+    let (x, y) = (d.roll(400) as i32 - 60, d.roll(300) as i32 - 60);
+    let r = IRect::new(x, y, x + 40 + d.roll(360) as i32, y + 40 + d.roll(300) as i32);
+    let c = [d.roll(200) as u8, d.roll(200) as u8, d.roll(200) as u8];
+    let flat = |a: u32| c.map(|c| (c as u32 * a / 255) as u8);
+    let one = |[r, g, b]: [u8; 3], a: u32| [r, g, b, a as u8];
+    match d.roll(4) {
+        0 => Arc::new(Image::from_pixels(r, &vec![one(flat(255), 255); r.area()])),
+        1 => Arc::new(Image::from_pixels(r, &vec![one(flat(140), 140); r.area()])),
+        2 => {
+            let shade = |i: usize| one([(i % 200) as u8, c[1], (i / 300 % 250) as u8], 255);
+            Arc::new(Image::from_pixels(r, &(0..r.area()).map(shade).collect::<Vec<_>>()))
+        }
+        _ => picture(2 + d.roll(9), r),
+    }
+}
+
+/// A stack of layers and folders, down to a few levels.
+fn steps(d: &mut Dice, depth: u32, out: &mut Vec<Op>) {
+    const MODES: [BlendMode; 6] = [
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Erase,
+        BlendMode::Darken,
+        BlendMode::Overlay,
+        BlendMode::Difference,
+    ];
+    for _ in 0..2 + d.roll(4) {
+        let blend = if d.roll(2) == 0 { BlendMode::Normal } else { MODES[d.roll(6) as usize] };
+        let opacity = if d.roll(3) == 0 { 0.6 } else { 1.0 };
+        let atop = d.roll(4) == 0;
+        if depth < 3 && d.roll(3) == 0 {
+            let copy = d.roll(4) == 0;
+            out.push(Op::Push { copy, place: None });
+            steps(d, depth + 1, out);
+            let blend = if copy { BlendMode::PassThrough } else { blend };
+            out.push(Op::Pop { opacity, blend, atop: atop && !copy });
+        } else {
+            out.push(Op::Draw(DrawItem { image: paint(d), opacity, blend, atop, tint: [0.0; 4] }));
+        }
+    }
+}
+
+fn on_cpu(job: &Job) -> Vec<Px> {
+    let step = |o: &Op| match o {
+        Op::Draw(d) => {
+            Step::Draw { layer: 0, image: d.image.clone(), opacity: d.opacity, blend: d.blend, atop: d.atop }
+        }
+        Op::Push { copy, place } => Step::Push { copy: *copy, place: *place },
+        Op::Pop { opacity, blend, atop } => Step::Pop { opacity: *opacity, blend: *blend, atop: *atop },
+    };
+    let paper = (job.paper[3] > 0.0).then(|| [job.paper[0], job.paper[1], job.paper[2]].map(|c| (c * 255.0) as u8));
+    render::flatten(&job.ops.iter().map(step).collect::<Vec<_>>(), job.area, paper)
+}
+
+#[test]
+fn any_stack_of_folders_looks_as_on_the_cpu() {
+    let mut rig = rig!(64 << 20);
+    let mut d = Dice(7);
+    for n in 0..60 {
+        let mut ops = Vec::new();
+        steps(&mut d, 0, &mut ops);
+        let paper = if n % 3 == 0 { [0.0; 4] } else { [1.0, 1.0, 0.6, 1.0] };
+        let mut job = Job { ops, paper, ..Job::new(IRect::new(0, 0, 384, 256)) };
+        assert_similar(&rig.draw(&job), &on_cpu(&job), &format!("stack {n}"));
+        // And with one drawing changed, which only draws a part of it.
+        let mut draws: Vec<_> =
+            job.ops.iter_mut().filter_map(|o| if let Op::Draw(d) = o { Some(d) } else { None }).collect();
+        let at = d.roll(draws.len() as u32) as usize;
+        let mut image = (*draws[at].image).clone();
+        image.update_tiles(IRect::new(130, 20, 140, 30), |_, px| px[..5000].fill([90, 0, 90, 255]));
+        draws[at].image = Arc::new(image);
+        assert_similar(&rig.draw(&job), &on_cpu(&job), &format!("stack {n}, changed"));
+    }
+}
+
+#[test]
+fn folders_that_do_not_overlap_take_a_few_passes() {
+    let mut rig = rig!(64 << 20);
+    let mut ops = Vec::new();
+    let mut d = Dice(3);
+    for n in 0..12 {
+        ops.push(Op::Push { copy: false, place: None });
+        for blend in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
+            // Each touches its neighbours.
+            let r = IRect::new(n * 100, 10, n * 100 + 110, 100 + d.roll(50) as i32);
+            let atop = blend != BlendMode::Normal;
+            ops.push(Op::Draw(DrawItem { image: picture(5, r), opacity: 1.0, blend, atop, tint: [0.0; 4] }));
+        }
+        ops.push(Op::Pop { opacity: 0.8, blend: BlendMode::Normal, atop: false });
+    }
+    let job = Job { ops, paper: [1.0; 4], ..Job::new(IRect::new(0, 0, 1280, 256)) };
+    assert_similar(&rig.draw(&job), &on_cpu(&job), "a row of folders");
+    let s = rig.gpu.stats;
+    assert!(s.passes <= 4, "{s:?}");
+    assert_eq!(s.copied, 0, "{s:?}");
+}
+
+#[test]
+fn what_cannot_be_seen_is_not_drawn() {
+    let mut rig = rig!(64 << 20);
+    let r = IRect::new(0, 0, 512, 512);
+    let draw =
+        |image| Op::Draw(DrawItem { image, opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] });
+    let noise = |k: usize| {
+        let px: Vec<Px> = (0..r.area()).map(|i| [(i * k) as u8, (i / 7) as u8, 0, 255]).collect();
+        Arc::new(Image::from_pixels(r, &px))
+    };
+    let mut ops: Vec<Op> = (1..10).map(|k| draw(noise(k))).collect();
+    let job = Job { ops: ops.clone(), paper: [1.0; 4], ..Job::new(r) };
+    assert_eq!(rig.draw(&job), on_cpu(&job));
+    assert_eq!((rig.gpu.stats.uploads, rig.gpu.stats.tiles_drawn), (16, 16), "only the top one");
+    // A flat colour needs nothing at all on the graphics card.
+    ops.push(draw(Arc::new(Image::from_pixels(r, &vec![[9, 99, 9, 255]; r.area()]))));
+    let job = Job { ops, ..job };
+    assert_eq!(rig.draw(&job), on_cpu(&job));
+    assert_eq!((rig.gpu.stats.uploads, rig.gpu.stats.tiles_drawn), (0, 16));
+}

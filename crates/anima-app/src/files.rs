@@ -13,7 +13,7 @@ use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Runs on the UI thread once background work is done.
 pub type Done = Box<dyn FnOnce(&mut App) + Send>;
@@ -696,9 +696,9 @@ impl App {
             }
         }
         let Some(r) = &self.files.recovery else { return };
-        let (path, project) = (r.path.clone(), self.project.clone());
+        let (path, journal, project) = (r.path.clone(), r.journal.clone(), self.project.clone());
         self.files.background(move || {
-            let r = file::save(&project, &path);
+            let r = journal.lock().unwrap_or_else(PoisonError::into_inner).save(&project);
             Box::new(move |app| match r {
                 Ok(()) if app.files.recovery.is_none() => Recovery::delete(&path), // saved meanwhile
                 Ok(()) => {}
@@ -727,6 +727,7 @@ impl App {
 /// A recovery file, and a lock that tells other instances it is in use.
 pub struct Recovery {
     pub path: PathBuf,
+    journal: Arc<Mutex<file::Journal>>,
     lock: Option<std::fs::File>,
 }
 
@@ -741,7 +742,8 @@ impl Recovery {
         let path = Self::dir().join(format!("{time}-{}.{}", std::process::id(), file::EXTENSION));
         let lock = std::fs::File::create(path.with_extension("lock"))?;
         lock.lock()?;
-        Ok(Recovery { path, lock: Some(lock) })
+        let journal = Arc::new(Mutex::new(file::Journal::new(path.clone())));
+        Ok(Recovery { path, journal, lock: Some(lock) })
     }
 
     /// Files left behind by instances that did not exit normally.

@@ -14,7 +14,7 @@ use crate::camera::{Camera, Pose};
 use crate::comp::{Backdrop, File, Kind, Look, Node, Source, Value};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
-use crate::image::{Image, Px, Tile, TILE_LEN};
+use crate::image::{Image, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::motion::{self, Channel, Curve, Motion};
 use crate::sound::{Clip, Sound};
@@ -670,14 +670,68 @@ pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     let tmp = path.with_file_name(name);
-    let result = write(project, &tmp).and_then(|_| Ok(std::fs::rename(&tmp, path)?));
+    let file = std::fs::File::create(&tmp).map_err(FileError::from);
+    let result = file.and_then(|f| write(project, f, &mut Written::default()));
+    let result = result.and_then(|_| Ok(std::fs::rename(&tmp, path)?));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-fn write(project: &Project, path: &Path) -> Result<(), FileError> {
+/// What is in a file already, by id, and where.
+#[derive(Default)]
+struct Written {
+    tiles: HashMap<u64, (u64, u32)>,
+    clips: HashMap<u64, u64>,
+    pictures: HashMap<u64, u64>,
+    /// Where the file ends, and how much of it is needed.
+    end: u64,
+    used: u64,
+}
+
+/// A file that is written over and over, such as the one for recovery. Only
+/// what is new gets added to it, at its end, so that this takes next to no time
+/// for a project of any size. Whatever happens meanwhile, it holds either the
+/// old project or the new one.
+pub struct Journal {
+    path: PathBuf,
+    written: Written,
+}
+
+impl Journal {
+    pub fn new(path: PathBuf) -> Journal {
+        Journal { path, written: Written::default() }
+    }
+
+    pub fn save(&mut self, project: &Project) -> Result<(), FileError> {
+        let w = &mut self.written;
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&self.path);
+        let same = |f: &std::fs::File| f.metadata().is_ok_and(|m| w.end > 0 && m.len() == w.end);
+        // More than half of it may be old, but not of a big file.
+        let tidy = w.end < w.used * 2 + (64 << 20);
+        let result = match file.ok().filter(same).filter(|_| tidy) {
+            Some(f) => write(project, f, w),
+            None => {
+                *w = Written::default();
+                let mut tmp = self.path.clone().into_os_string();
+                tmp.push(".tmp");
+                let all = std::fs::File::create(&tmp).map_err(FileError::from).and_then(|f| write(project, f, w));
+                all.and_then(|_| Ok(std::fs::rename(&tmp, &self.path)?)).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
+            }
+        };
+        if result.is_err() {
+            // Who knows what is in it. All of it is written next time.
+            self.written = Written::default();
+        }
+        result
+    }
+}
+
+/// Adds what is new to the end of `file`, and then makes that the project.
+fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), FileError> {
     let mut images: Vec<Vec<(i32, i32, u32)>> = Vec::new();
     let mut image_index: HashMap<u64, u32> = HashMap::new();
     let mut tile_index: HashMap<u64, u32> = HashMap::new();
@@ -772,25 +826,37 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
         .collect();
     let Files { clips, pictures, .. } = files;
 
-    let mut f = BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
-    f.write_all(&[0; HEADER as usize])?;
-    let mut at = HEADER;
-    let mut blobs = Vec::with_capacity(tiles.len());
-    for chunk in tiles.chunks(512) {
-        let packed: Vec<Vec<u8>> = chunk.par_iter().map(|t| lz4_flex::block::compress(t.px().as_flattened())).collect();
-        for p in packed {
+    let mut f = BufWriter::with_capacity(1 << 20, file);
+    if w.end == 0 {
+        f.write_all(&[0; HEADER as usize])?;
+        w.end = HEADER;
+    }
+    f.seek(SeekFrom::Start(w.end))?;
+    let new: Vec<&Arc<Tile>> = tiles.iter().filter(|t| !w.tiles.contains_key(&t.id())).collect();
+    for chunk in new.chunks(512) {
+        let packed: Vec<Arc<[u8]>> = chunk.par_iter().map(|t| t.packed()).collect();
+        for (t, p) in chunk.iter().zip(packed) {
             f.write_all(&p)?;
-            blobs.push((at, p.len() as u32));
-            at += p.len() as u64;
+            w.tiles.insert(t.id(), (w.end, p.len() as u32));
+            w.end += p.len() as u64;
         }
     }
-    let mut store = |name: &str, bytes: &[u8]| -> std::io::Result<(String, u64, u64)> {
+    let blobs: Vec<(u64, u32)> = tiles.iter().map(|t| w.tiles[&t.id()]).collect();
+    let end = &mut w.end;
+    let mut store = |known: &mut HashMap<u64, u64>, id: u64, name: &str, bytes: &[u8]| -> std::io::Result<_> {
+        let len = bytes.len() as u64;
+        if let Some(at) = known.get(&id) {
+            return Ok((name.to_owned(), *at, len));
+        }
         f.write_all(bytes)?;
-        at += bytes.len() as u64;
-        Ok((name.to_owned(), at - bytes.len() as u64, bytes.len() as u64))
+        known.insert(id, *end);
+        *end += len;
+        Ok((name.to_owned(), *end - len, len))
     };
-    let clips: Vec<_> = clips.iter().map(|c| store(&c.name, c.file())).collect::<Result<_, _>>()?;
-    let pictures: Vec<_> = pictures.iter().map(|p| store(&p.name, &p.bytes)).collect::<Result<_, _>>()?;
+    let clips = clips.iter().map(|c| store(&mut w.clips, c.id, &c.name, c.file()));
+    let clips: Vec<_> = clips.collect::<Result<_, _>>()?;
+    let pictures = pictures.iter().map(|p| store(&mut w.pictures, p.id, &p.name, &p.bytes));
+    let pictures: Vec<_> = pictures.collect::<Result<_, _>>()?;
     let colored = shots.iter().flat_map(|s| &s.layers).any(|l| l.coloring.is_some());
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
@@ -824,11 +890,17 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     f.write_all(&json)?;
+    // Only once all of that is there for sure does the start point to it.
+    f.flush()?;
+    f.get_ref().sync_data()?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(MAGIC)?;
-    f.write_all(&at.to_le_bytes())?;
+    f.write_all(&w.end.to_le_bytes())?;
     f.write_all(&(json.len() as u64).to_le_bytes())?;
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    w.end += json.len() as u64;
+    let media = manifest.clips.iter().chain(&manifest.pictures).map(|m| m.2);
+    w.used = manifest.blobs.iter().map(|b| b.1 as u64).chain(media).sum::<u64>() + json.len() as u64;
     Ok(())
 }
 
@@ -864,12 +936,8 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
         .blobs
         .par_iter()
         .map(|(at, len)| {
-            let raw = lz4_flex::block::decompress(slice(*at, *len as u64)?, TILE_LEN * 4).map_err(damaged)?;
-            if raw.len() != TILE_LEN * 4 {
-                return Err(damaged("incomplete tile"));
-            }
-            let (px, _): (&[Px], _) = raw.as_chunks::<4>();
-            Ok(Arc::new(Tile::new(px.to_vec())))
+            let t = Tile::unpack(slice(*at, *len as u64)?).ok_or_else(|| damaged("incomplete tile"))?;
+            Ok(Arc::new(t))
         })
         .collect::<Result<Vec<_>, FileError>>()?;
     let mut images = Vec::with_capacity(m.images.len());
@@ -998,12 +1066,56 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
 mod tests {
     use super::*;
     use crate::camera::Pose;
+    use crate::image::Px;
 
     fn parse(data: &[u8]) -> Result<Project, FileError> {
         super::parse(data, None)
     }
 
     use crate::geom::IRect;
+
+    #[test]
+    fn a_journal_only_writes_what_is_new() {
+        let dir = std::env::temp_dir().join(format!("anima-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.anima");
+        let mut p = Project::new("p", 1000, 1000, 24.0);
+        let paint = |n: u32| {
+            let r = IRect::new(0, 0, 1000, 1000);
+            let noise = |i: usize| (i as u32 + n).wrapping_mul(0x9E37_79B1) >> 8;
+            let px: Vec<Px> =
+                (0..r.area()).map(|i| noise(i).to_le_bytes()).map(|[a, b, c, _]| [a, b, c, 255]).collect();
+            Arc::new(Image::from_pixels(r, &px))
+        };
+        p.shot_mut(0).layer_mut(0).instances[0].image = paint(1);
+        let mut j = Journal::new(path.clone());
+        j.save(&p).unwrap();
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let first = size();
+        let mut img = (*p.shots[0].layers[0].instances[0].image).clone();
+        img.update_tiles(IRect::new(5, 5, 6, 6), |_, px| px[0] = [1, 2, 3, 255]);
+        p.shot_mut(0).layer_mut(0).instances[0].image = Arc::new(img);
+        j.save(&p).unwrap();
+        assert!(size() - first < first / 10, "{} after {first}", size());
+        let same = |p: &Project| {
+            let back = load(&path).unwrap();
+            let at = |p: &Project| p.shots[0].layers[0].instances[0].image.clone();
+            at(&back).same_pixels(&at(p))
+        };
+        assert!(same(&p));
+        // Somebody cut it short: it is written anew.
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(500).unwrap();
+        j.save(&p).unwrap();
+        assert!(same(&p));
+        // And so it is when most of it is old.
+        for n in 0..40 {
+            p.shot_mut(0).layer_mut(0).instances[0].image = paint(100 + n);
+            j.save(&p).unwrap();
+        }
+        assert!(same(&p));
+        assert!(size() < first * 3 + (64 << 20), "{} after {first}", size());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn project() -> Project {
         let mut p = Project::new("Test ✏", 300, 200, 12.0);

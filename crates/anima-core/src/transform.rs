@@ -74,7 +74,7 @@ pub fn paste(low: &Image, top: &Image) -> Image {
             out.set_tile(key, Some(t.clone()));
         } else {
             out.update_tiles(tile_rect(key), |_, px| {
-                for (d, s) in px.iter_mut().zip(t.px()) {
+                for (d, s) in px.iter_mut().zip(t.px().iter()) {
                     let k = 255 - s[3] as u32;
                     *d = std::array::from_fn(|i| (s[i] as u32 + (d[i] as u32 * k + 127) / 255).min(255) as u8);
                 }
