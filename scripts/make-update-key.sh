@@ -30,6 +30,7 @@ key_in() { grep -E '^[A-Za-z0-9+/]{43}=$' "$1" 2>/dev/null | head -1; }
 place() {
   osascript - "$name" "$1" <<'SCRIPT' || fail "no place for the key was chosen."
 on run argv
+  tell current application to activate
   set question to "Where should the update key of Anima be kept? Whoever has it can sign updates, so choose a place as safe as that of your certificate."
   if item 2 of argv is "" then
     return POSIX path of (choose file name with prompt question default name (item 1 of argv))
@@ -54,7 +55,7 @@ for v in /Volumes/*[Ss]ign*; do
 done
 if [ -z "$file" ] && [ -n "$volume" ]; then
   # There are always folders that it may not look into.
-  file=$({ find "$volume" -maxdepth 5 -name "$name" 2>/dev/null || true; } | head -1)
+  file=$({ find "$volume" -maxdepth 5 -type f -name "${name%.txt}*" 2>/dev/null || true; } | head -1)
 fi
 if [ -n "$file" ] && [ -e "$file" ] && ! $new; then
   [ -n "$(key_in "$file")" ] || fail "there is no update key in $file."
