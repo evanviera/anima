@@ -715,23 +715,21 @@ impl CanvasGpu {
         }
     }
 
-    /// Gets everything ready for [`CanvasGpu::show`].
-    fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        c: &CanvasCallback,
-    ) {
+    /// Gets everything ready for [`CanvasGpu::show`]. Sends it off right away:
+    /// what egui is asked to send is lost whenever the window cannot be seen,
+    /// and macOS says so of every window that is new.
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, c: &CanvasCallback) {
         let began = std::time::Instant::now();
         self.kept = None;
+        let mut encoder = device.create_command_encoder(&Default::default());
         match &c.film {
-            Some(f) => self.play(device, queue, encoder, c, f),
+            Some(f) => self.play(device, queue, &mut encoder, c, f),
             None => {
                 self.frames.rest();
-                self.compose(device, queue, encoder, &c.job);
+                self.compose(device, queue, &mut encoder, &c.job);
             }
         }
+        queue.submit([encoder.finish()]);
         self.stats.seconds = began.elapsed().as_secs_f32();
         if let Some(r) = &mut self.report {
             r.add(self.stats);
@@ -945,11 +943,11 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen: &egui_wgpu::ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
+        _encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(gpu) = resources.get_mut::<CanvasGpu>() {
-            gpu.prepare(device, queue, encoder, self);
+            gpu.prepare(device, queue, self);
         }
         Vec::new()
     }
