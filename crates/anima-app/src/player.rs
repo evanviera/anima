@@ -3,8 +3,8 @@
 
 use crate::app::App;
 use crate::prefs::Prefs;
-use anima_core::history::Cursor;
 use anima_core::film::Strip;
+use anima_core::history::Cursor;
 use anima_core::sound::Mix;
 use anima_core::{Image, Project};
 use std::ops::Range;

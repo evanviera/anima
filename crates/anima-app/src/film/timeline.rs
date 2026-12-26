@@ -207,9 +207,16 @@ fn versions(app: &mut App, ui: &mut Ui) {
     let cut = app.cut();
     ui.menu_button(cut.name.clone(), |ui| {
         ui.set_min_width(220.0);
-        let names: Vec<String> = app.project.cuts.iter().map(|c| c.name.clone()).collect();
+        let mut names: Vec<String> = app.project.cuts.iter().map(|c| c.name.clone()).collect();
+        if names.is_empty() {
+            names.push(cut.name.clone());
+        }
         for (i, name) in names.iter().enumerate() {
-            if ui.selectable_label(i == app.project.cut, name).clicked() {
+            let current = i == app.project.cut || names.len() == 1;
+            if ui.selectable_label(current, name).clicked() {
+                if current {
+                    return ui.close();
+                }
                 app.stop_film();
                 app.edit("Switch to another edit", |p, _| p.cut = i);
                 app.film.view.fit = true;
@@ -217,9 +224,7 @@ fn versions(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
         }
-        if !names.is_empty() {
-            ui.separator();
-        }
+        ui.separator();
         commands::item(app, ui, Cmd::Film(Do::Version));
         if ui.button("Rename…").clicked() {
             app.film.view.rename = Some((Rename::Version, cut.name.clone(), true));
@@ -387,14 +392,6 @@ fn paint_rows(app: &App, ui: &Ui, g: &Grid, cut: &Cut) {
         let shade = if row.at.video { Color32::from_rgb(25, 26, 29) } else { Color32::from_rgb(23, 26, 27) };
         p.rect_filled(r, 0.0, shade);
         p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, theme::LINE));
-        if cut.track(row.at).locked {
-            let line = Stroke::new(1.0, theme::RAISED);
-            let mut x = r.left() - r.height();
-            while x < r.right() {
-                p.line_segment([pos2(x, r.bottom()), pos2(x + r.height(), r.top())], line);
-                x += 14.0;
-            }
-        }
     }
     if let Some((at, frame)) = app.film.gap {
         let tracks = if at.video { &cut.video } else { &cut.audio };
@@ -515,6 +512,17 @@ fn paint_strips(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut) {
             paint_strip(app, ui, g, row.at, track, s, &project);
             if let Some((from, len)) = track.dissolve(i) {
                 paint_dissolve(app, ui, g, row, s.id, from, len);
+            }
+        }
+        if track.locked {
+            let r = Rect::from_x_y_ranges(g.rect.x_range(), row.top..=row.top + row.height).intersect(g.rect);
+            let p = ui.painter_at(r);
+            p.rect_filled(r, 0.0, Color32::from_black_alpha(90));
+            let mut x = r.left() - row.height;
+            while x < r.right() {
+                let line = [pos2(x, row.top + row.height), pos2(x + row.height, row.top)];
+                p.line_segment(line, Stroke::new(1.0, Color32::from_white_alpha(22)));
+                x += 14.0;
             }
         }
     }

@@ -104,7 +104,16 @@ pub struct FilmPrefs {
 
 impl Default for FilmPrefs {
     fn default() -> Self {
-        FilmPrefs { snap: true, linked: true, looped: false, hear: true, under: true, video: 52.0, audio: 44.0, folded: Vec::new() }
+        FilmPrefs {
+            snap: true,
+            linked: true,
+            looped: false,
+            hear: true,
+            under: true,
+            video: 52.0,
+            audio: 44.0,
+            folded: Vec::new(),
+        }
     }
 }
 
