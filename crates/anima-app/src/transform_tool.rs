@@ -122,6 +122,11 @@ impl Rig {
         (c.0 + h.0 * self.bounds.width() as f32 / 2.0, c.1 + h.1 * self.bounds.height() as f32 / 2.0)
     }
 
+    /// Places that are easy to name: corners, edges and the middle.
+    pub fn spots(&self) -> [(f32, f32); 9] {
+        std::array::from_fn(|i| HANDLES.get(i).map_or(self.center(), |h| self.on_edge(*h)))
+    }
+
     fn part_at(&self, p: Pos2, view: &Affine) -> Part {
         let near = HANDLES.iter().map(|h| (*h, self.handle(*h, view).distance(p))).min_by(|a, b| a.1.total_cmp(&b.1));
         let inside = self.contains(p, view);

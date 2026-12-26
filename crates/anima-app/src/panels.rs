@@ -4,7 +4,7 @@ use crate::app::{App, Form, Tool};
 use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::library::{OWN, PREVIEW};
-use crate::{camera, light_table, presets, rough, theme};
+use crate::{camera, light_table, motion_tool, presets, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, Mark, StrokeMode};
@@ -57,6 +57,10 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                                 | Cmd::LockTiming
                                 | Cmd::SplitLayer
                                 | Cmd::ClipLayer
+                                | Cmd::ClearMotionKeys
+                                | Cmd::StillLayers
+                                | Cmd::PasteMotion
+                                | Cmd::ClearMotion
                                 | Cmd::LayerLight
                                 | Cmd::SplitShot
                                 | Cmd::NextShot
@@ -195,6 +199,7 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                 Tool::Shape => shape_options(app, ui),
                 Tool::Pegs => light_table::pegs_options(app, ui),
                 Tool::Camera => camera::options(app, ui),
+                Tool::Motion => motion_tool::options(app, ui),
                 Tool::Fill => fill_options(app, ui),
                 Tool::Transform => transform_options(app, ui),
                 Tool::Rect | Tool::Lasso => {

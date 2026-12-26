@@ -145,6 +145,23 @@ impl Shot {
         n
     }
 
+    /// Puts a hidden copy of layers below each of them, together with the
+    /// colours that go along, to be able to go back after baking.
+    pub fn put_aside(&mut self, list: &[usize]) {
+        let mut all = self.roots(list);
+        all.extend(self.work(list).paint);
+        let old: Vec<(u64, String)> =
+            self.roots(&all).iter().map(|i| (self.layers[*i].id, self.layers[*i].name.clone())).collect();
+        let new: Vec<u64> = self.duplicate_layers(&all).iter().map(|i| self.layers[*i].id).collect();
+        for ((id, name), copy) in old.into_iter().zip(new) {
+            let (Some(of), Some(at)) = (self.find(id), self.find(copy)) else { continue };
+            let (gap, depth) = (self.span(of).start, self.layers[of].depth);
+            let at = self.move_layer(at, gap, depth);
+            let l = self.layer_mut(at);
+            (l.name, l.visible) = (format!("{name} (moving)"), false);
+        }
+    }
+
     /// The drawings one layer needs, and the frame of the first one.
     fn plan(
         &self,
@@ -252,6 +269,30 @@ mod tests {
         let at = |i: usize| (i as i32 % r.width() / 9, i as i32 / r.width() / 7);
         let px: Vec<Px> = (0..r.area()).map(|i| colors[((at(i).0 + at(i).1 * 3) % 16) as usize]).collect();
         Arc::new(Image::from_pixels(r, &px))
+    }
+
+    #[test]
+    fn the_moving_layers_can_be_kept() {
+        let mut s = Shot::new("s");
+        let picture = || vec![Instance::new(blocks(&mut Dice(5)), 4)];
+        let mut lines = Layer::with_instances("lines", 0, picture());
+        lines.motion.add_key(0);
+        lines.motion.set_pose(3, &Pose { x: 30.0, ..Pose::default() });
+        let mut colors = Layer::with_instances("colours", 0, picture());
+        colors.coloring = Some(Coloring::new(vec![lines.id]));
+        let ids = (lines.id, colors.id);
+        s.layers = [Layer::with_instances("paper", 0, picture()), lines, colors].map(Arc::new).to_vec();
+        s.put_aside(&[1]);
+        let names = |s: &Shot| s.layers.iter().map(|l| (l.name.clone(), l.visible)).collect::<Vec<_>>();
+        let want = [("paper", true), ("lines (moving)", false), ("lines", true)];
+        let want = want.into_iter().chain([("colours (moving)", false), ("colours", true)]);
+        assert_eq!(names(&s), want.map(|(n, v)| (n.to_owned(), v)).collect::<Vec<_>>());
+        assert_eq!((s.layers[2].id, s.layers[4].id), ids, "the originals are the ones to be baked");
+        assert_eq!(s.layers[3].coloring.as_ref().unwrap().lines, [s.layers[1].id], "the copies belong together");
+        let at = s.find(ids.0).unwrap();
+        s.bake_motion(&[at], Baking { step: 1, fades: false, area: CANVAS }, CANVAS);
+        assert!(s.layers[at].motion.is_still() && s.layers[1].motion.is_keyed());
+        assert_eq!((s.layers[at].instances.len(), s.layers[1].instances.len()), (4, 1));
     }
 
     /// Goes from one place to another where no pixel falls between others.

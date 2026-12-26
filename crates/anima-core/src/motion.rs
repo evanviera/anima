@@ -482,6 +482,10 @@ impl Motion {
     pub fn is_keyed(&self) -> bool {
         self.any(&Channel::ALL, |_, k| k.is_keyed())
     }
+    /// Whether some of it is ever let through.
+    pub fn fades(&self) -> bool {
+        self.any(&[Channel::Opacity], |_, k| !k.is_flat() || k.at(0.0) != 1.0)
+    }
     /// Whether anything is different at some times.
     pub fn changes(&self) -> bool {
         self.any(&Channel::ALL, |_, k| !k.is_flat())

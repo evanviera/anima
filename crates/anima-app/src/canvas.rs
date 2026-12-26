@@ -5,6 +5,7 @@ use crate::camera;
 use crate::commands::Cmd;
 use crate::gpu::{self, CanvasCallback, DrawItem, Job, Op, ViewUniform};
 use crate::keys::Keymap;
+use crate::motion_tool;
 use crate::nodes::dropper;
 use crate::repeat::{stroke_label, Action};
 use crate::theme::{self, Icon};
@@ -145,6 +146,7 @@ enum Gesture {
     },
     Transform(Grab),
     Camera(camera::Grab),
+    Motion(Box<motion_tool::Grab>),
     /// A drawing on the light table, by its id.
     Peg(u64, Grab),
 }
@@ -360,6 +362,9 @@ struct Move {
     eraser: bool,
 }
 
+/// A button that goes down (true) or up, and the keys held at that moment.
+type Press = (PointerButton, bool, egui::Modifiers);
+
 #[derive(Clone, Copy, Default)]
 struct Keys {
     shift: bool,
@@ -532,6 +537,12 @@ impl App {
                 let matrix = self.canvas.matrix(self.files.ctx.pixels_per_point());
                 self.canvas.gesture = Gesture::Camera(self.grab_camera(m.pos, &matrix));
             }
+            Tool::Motion if button == PointerButton::Primary => {
+                let matrix = self.canvas.matrix(self.files.ctx.pixels_per_point());
+                if let Some(grab) = self.grab_motion(m.pos, m.paper, &matrix, keys.ctrl) {
+                    self.canvas.gesture = Gesture::Motion(Box::new(grab));
+                }
+            }
             _ if button != PointerButton::Primary => {}
             Tool::Rect => self.canvas.gesture = Gesture::Rect { from: at, to: at, how },
             Tool::Lasso => self.canvas.gesture = Gesture::Lasso { points: vec![at], how },
@@ -555,7 +566,7 @@ impl App {
                     None => self.toast("There are no other drawings on the light table here"),
                 }
             }
-            Tool::Picker | Tool::Hand | Tool::Camera => {}
+            Tool::Picker | Tool::Hand | Tool::Camera | Tool::Motion => {}
         }
     }
 
@@ -624,6 +635,12 @@ impl App {
                 let pose = grab.dragged(self.project.canvas(), m.pos, keys.shift);
                 self.set_pose(pose, 0xCA_0000_0001);
             }
+            Gesture::Motion(grab) => {
+                let mut grab = grab.clone();
+                let matrix = self.canvas.matrix(ppp);
+                self.drag_motion(&mut grab, m.paper, &matrix, keys.shift, keys.alt);
+                self.canvas.gesture = Gesture::Motion(grab);
+            }
             Gesture::Peg(id, grab) => {
                 let (id, grab) = (*id, *grab);
                 self.drag_peg(id, &grab, at, keys.shift, keys.alt);
@@ -682,23 +699,26 @@ impl App {
                     self.combine_selection(Mask::polygon(sheet, &points), how);
                 }
             }
+            Gesture::Motion(_) => self.release_motion(),
             _ => {}
         }
     }
 
     /// Collects this frame's pointer events, paired with pen reports.
-    fn pointer_events(&mut self, ui: &egui::Ui) -> Vec<(Move, Option<(PointerButton, bool)>)> {
+    fn pointer_events(&mut self, ui: &egui::Ui) -> Vec<(Move, Option<Press>)> {
         let (pens, current) = crate::tablet::take();
         let use_pen = self.prefs.pen_pressure;
         let ppp = ui.ctx().pixels_per_point();
         let to_layer = self.canvas.lies.1.and_then(|m| m.invert());
         ui.input(|i| {
-            let list: Vec<(Pos2, Option<(PointerButton, bool)>)> = i
+            let list: Vec<(Pos2, Option<Press>)> = i
                 .events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::PointerMoved(p) => Some((*p, None)),
-                    egui::Event::PointerButton { pos, button, pressed, .. } => Some((*pos, Some((*button, *pressed)))),
+                    egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                        Some((*pos, Some((*button, *pressed, *modifiers))))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -959,9 +979,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     let buttons = corner_buttons(app, ui, rect);
     let layer = ui.layer_id();
     let events = app.pointer_events(ui);
-    for (m, button) in &events {
+    for (k, (m, button)) in events.iter().enumerate() {
+        // Within a slow frame a key can go up right after the button did.
+        let then = events[k..].iter().find_map(|e| e.1.map(|b| b.2));
+        let keys = match then {
+            Some(m) => Keys { shift: m.shift, alt: m.alt, ctrl: m.command, ..keys },
+            None => keys,
+        };
         match button {
-            Some((b, true)) => {
+            Some((b, true, _)) => {
                 let on_canvas = rect.contains(m.pos)
                     && !buttons.contains(m.pos)
                     && ctx.layer_id_at(m.pos).is_none_or(|l| l == layer);
@@ -974,7 +1000,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
                     app.press(m, *b, keys);
                 }
             }
-            Some((_, false)) => {
+            Some((_, false, _)) => {
                 app.drag(m, keys, ppp);
                 app.release();
             }
@@ -1167,6 +1193,9 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
     if let Some(f) = app.canvas.float.as_ref().filter(|_| app.tool == Tool::Transform) {
         f.paint(painter, m);
     }
+    if app.tool == Tool::Motion && app.player.is_none() && !app.canvas.at_home {
+        app.paint_motion(painter, paper);
+    }
     let peg = app.pegged().filter(|_| app.tool == Tool::Pegs && app.prefs.onion.on && app.player.is_none());
     if let Some((_, rig)) = &peg {
         rig.paint(painter, m);
@@ -1217,6 +1246,7 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
             _ if taking => CursorIcon::Crosshair,
             Tool::Transform => app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m)),
             Tool::Camera => app.camera_cursor(p, paper),
+            Tool::Motion => app.motion_cursor(p, paper, keys.ctrl),
             Tool::Pegs => peg.map_or(CursorIcon::Grab, |(_, rig)| rig.cursor(p, m)),
             _ if show_brush && radius > 5.0 => CursorIcon::None,
             _ => CursorIcon::Crosshair,
@@ -1240,6 +1270,9 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect, finished: bool) {
     }
     if app.canvas.look_through {
         parts.push("Through the camera".into());
+    }
+    if app.canvas.at_home {
+        parts.push("Layers without motion".into());
     }
     if app.lines.on() {
         parts.push("Without rough lines".into());
