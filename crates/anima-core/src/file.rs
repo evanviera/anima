@@ -16,6 +16,7 @@ use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot
 use crate::image::{Image, Px, Tile, TILE_LEN};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::sound::{Clip, Sound};
+use crate::timing::Timing;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -330,6 +331,11 @@ struct LayerDto {
     /// By place in the list of groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    timing_locked: bool,
+    /// The layer whose timing it has, by its place in the shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<u32>,
 }
 
 pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
@@ -424,6 +430,11 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
                         threshold: c.threshold,
                     }),
                     group: l.group.and_then(|id| project.groups.iter().position(|g| g.id == id)).map(|i| i as u32),
+                    timing_locked: l.timing == Timing::Locked,
+                    follows: match l.timing {
+                        Timing::Follows(id) => s.find(id).map(|i| i as u32),
+                        _ => None,
+                    },
                 })
                 .collect(),
         })
@@ -573,6 +584,7 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
         shot.look = s.look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
         let mut layers = Vec::new();
         let mut colored = Vec::new();
+        let mut follows = Vec::new();
         for l in s.layers {
             let mut instances = Vec::new();
             let mut total = l.start.min(MAX_FRAME) as u64;
@@ -591,6 +603,7 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
             if let Some(c) = l.coloring {
                 colored.push((layers.len(), c));
             }
+            follows.extend(l.follows.map(|of| (layers.len(), of as usize)));
             layers.push(Arc::new(Layer {
                 pre: l.pre,
                 post: l.post,
@@ -606,6 +619,7 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
                 folder: l.folder.is_some(),
                 open: l.folder.unwrap_or(true),
                 group: l.group.and_then(|i| project.groups.get(i as usize)).map(|g| g.id),
+                timing: if l.timing_locked { Timing::Locked } else { Timing::Free },
                 ..Layer::with_instances(l.name, l.start.min(MAX_FRAME), instances)
             }));
         }
@@ -613,6 +627,10 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
             let lines = c.lines.iter().filter_map(|i| layers.get(*i as usize).map(|l| l.id)).collect();
             let threshold = if c.threshold.is_finite() { c.threshold.clamp(0.01, 1.0) } else { 0.35 };
             Arc::make_mut(&mut layers[at]).coloring = Some(Coloring { lines, gaps: c.gaps.min(200), threshold });
+        }
+        for (at, of) in follows {
+            let of: Option<u64> = layers.get(of).filter(|_| of != at).map(|l: &Arc<Layer>| l.id);
+            Arc::make_mut(&mut layers[at]).timing = of.map_or(Timing::Free, Timing::Follows);
         }
         shot.set_layers(layers);
         shots.push(Arc::new(shot));
@@ -680,6 +698,24 @@ mod tests {
             [Mark::None, Mark::None, Mark::Breakdown]
         );
         assert_eq!(l[0].coloring, Some(Coloring::new(vec![l[1].id])));
+    }
+
+    #[test]
+    fn who_decides_about_timing_is_kept() {
+        let mut p = project();
+        let shot = p.shot_mut(0);
+        shot.duplicate_structure(0, Timing::Locked, true);
+        let lines = Timing::Follows(shot.layers[0].id);
+        shot.duplicate_structure(0, lines, false);
+        assert_eq!(version(&p, "timing"), 1, "older versions show the same picture");
+        let path = temp("timing");
+        save(&p, &path).unwrap();
+        let q = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let l = &q.shots[0].layers;
+        let timing: Vec<Timing> = l.iter().map(|l| l.timing).collect();
+        assert_eq!(timing, [Timing::Follows(l[1].id), Timing::Free, Timing::Locked, Timing::Free]);
+        assert!(l[0].same_timing(&l[1]) && q.has_followers());
     }
 
     /// The version a project is written in.

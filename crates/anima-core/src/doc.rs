@@ -19,6 +19,7 @@ use crate::image::{Image, TILE};
 use crate::regions;
 use crate::render;
 use crate::sound::Sound;
+use crate::timing::Timing;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -183,6 +184,7 @@ pub struct Layer {
     pub coloring: Option<Coloring>,
     /// Id of the [`Group`] it was put into. See [`Shot::group_of`].
     pub group: Option<u64>,
+    pub timing: Timing,
 }
 
 impl Layer {
@@ -212,6 +214,7 @@ impl Layer {
             open: true,
             coloring: None,
             group: None,
+            timing: Timing::Free,
         }
     }
 
@@ -474,8 +477,12 @@ fn duplicate_layers(layers: &[Arc<Layer>]) -> Vec<Layer> {
     out
 }
 
-/// Points a colouring layer at the copies of its lines, where there are any.
+/// Points a layer at the copies of the lines it colours in, or of the layer it
+/// follows, where there are any.
 fn relink(l: &mut Layer, ids: &HashMap<u64, u64>) {
+    if let Timing::Follows(id) = &mut l.timing {
+        *id = ids.get(id).copied().unwrap_or(*id);
+    }
     if let Some(c) = &mut l.coloring {
         c.lines.iter_mut().for_each(|id| *id = ids.get(id).copied().unwrap_or(*id));
     }
@@ -702,25 +709,29 @@ impl Shot {
         true
     }
 
-    /// Splits layer `idx` at `frame`; the second half goes right above it.
-    pub fn split_layer(&mut self, idx: usize, frame: u32) -> bool {
+    /// Splits layer `idx` at `frame`, and with it those that follow it. The
+    /// second half goes right above it. Returns its place.
+    pub fn split_layer(&mut self, idx: usize, frame: u32) -> Option<usize> {
         if self.layers[idx].folder {
-            return false;
+            return None;
         }
-        match self.layer_mut(idx).split_at(frame) {
-            Some(tail) => {
-                // What coloured the whole layer now colours both halves.
-                let (id, new) = (self.layers[idx].id, tail.id);
-                for l in &mut self.layers {
-                    if l.coloring.as_ref().is_some_and(|c| c.lines.contains(&id)) {
-                        Arc::make_mut(l).coloring.as_mut().unwrap().lines.push(new);
-                    }
-                }
-                self.layers.insert(idx + 1, Arc::new(tail));
-                true
+        let tail = self.layer_mut(idx).split_at(frame)?;
+        // What coloured the whole layer now colours both halves.
+        let (id, new) = (self.layers[idx].id, tail.id);
+        for l in &mut self.layers {
+            if l.coloring.as_ref().is_some_and(|c| c.lines.contains(&id)) {
+                Arc::make_mut(l).coloring.as_mut().unwrap().lines.push(new);
             }
-            None => false,
         }
+        self.layers.insert(idx + 1, Arc::new(tail));
+        let followers: Vec<u64> =
+            self.layers.iter().filter(|l| l.timing == Timing::Follows(id)).map(|l| l.id).collect();
+        for f in followers {
+            if let Some(half) = self.find(f).and_then(|i| self.split_layer(i, frame)) {
+                self.layer_mut(half).timing = Timing::Follows(new);
+            }
+        }
+        self.find(new)
     }
 
     /// Adds a layer that colours in the lines of layer `idx`, right below it.
@@ -801,6 +812,7 @@ impl Shot {
             instances: flat.instances,
             pre: flat.pre,
             post: flat.post,
+            timing: Timing::Free,
             ..low.clone_meta()
         };
         self.layers[idx - 1] = Arc::new(merged);
@@ -826,6 +838,7 @@ impl Shot {
             instances: flat.instances,
             pre: flat.pre,
             post: flat.post,
+            timing: Timing::Free,
             ..folder.clone_meta()
         };
         self.layers.splice(span, [Arc::new(merged)]);
@@ -892,7 +905,7 @@ impl Shot {
             let made: Vec<_> = self.layers.iter().map(part).collect();
             let ids = self.layers.iter().zip(&made).filter_map(|(o, n)| Some((o.id, n.as_ref()?.id))).collect();
             let mut v: Vec<_> = made.into_iter().flatten().collect();
-            v.iter_mut().filter(|l| l.coloring.is_some()).for_each(|l| relink(Arc::make_mut(l), &ids));
+            v.iter_mut().for_each(|l| relink(Arc::make_mut(l), &ids));
             if v.iter().all(|l| l.folder) {
                 vec![Arc::new(Layer::new("Layer 1"))]
             } else {
@@ -1164,9 +1177,9 @@ mod tests {
     fn split_layer_partitions_time() {
         let mut shot = Shot::new("s");
         shot.layers = vec![Arc::new(Layer { post: Behavior::Repeat, ..layer(1, &[2, 2]) })];
-        assert!(!shot.clone().split_layer(0, 1));
-        assert!(!shot.clone().split_layer(0, 5));
-        assert!(shot.split_layer(0, 4));
+        assert!(shot.clone().split_layer(0, 1).is_none());
+        assert!(shot.clone().split_layer(0, 5).is_none());
+        assert_eq!(shot.split_layer(0, 4), Some(1));
         assert_eq!(sheet(&shot.layers[0], 6), [0, 1, 1, 2, 0, 0]);
         assert_eq!(shot.layers[1].start, 4);
         assert_eq!(shot.layers[1].post, Behavior::Repeat);
@@ -1218,7 +1231,7 @@ mod tests {
         assert_eq!(lines(&s), [s.layers[1].id]);
         let copy = s.duplicate();
         assert_eq!(lines(&copy), [copy.layers[1].id]);
-        assert!(s.split_layer(1, 4));
+        assert_eq!(s.split_layer(1, 4), Some(2));
         assert_eq!(lines(&s), [s.layers[1].id, s.layers[2].id]);
         let mut first = copy.clone();
         let second = first.split_at(4).unwrap();

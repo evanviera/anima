@@ -29,18 +29,21 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                                 | Cmd::ImportBrushes
                                 | Cmd::ProjectSettings
                                 | Cmd::Repeat
+                                | Cmd::CopyToLayer
                                 | Cmd::Clear
                                 | Cmd::InvertSelection
                                 | Cmd::SwapSpare
                                 | Cmd::Use(Tool::Hand)
                                 | Cmd::RemoveDrawing
-                                | Cmd::Shorter
+                                | Cmd::SetExposure
+                                | Cmd::SelectDrawings
                                 | Cmd::MarkAs(Mark::Fix)
                                 | Cmd::SelectForward
                                 | Cmd::LastFrame
                                 | Cmd::PreviewAround
                                 | Cmd::MovePegs
                                 | Cmd::CarryColors
+                                | Cmd::LockTiming
                                 | Cmd::SplitLayer
                                 | Cmd::ClipLayer
                                 | Cmd::LayerLight

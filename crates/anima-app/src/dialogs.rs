@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::files::{Pick, PickKind};
 use crate::prefs::NewProject;
-use crate::{shortcuts, theme};
+use crate::{shortcuts, theme, timing};
 use anima_core::export::{self, Progress, Range};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -67,6 +67,8 @@ pub enum Dialog {
     Unsaved(After),
     Recover(Vec<PathBuf>),
     Shortcuts(shortcuts::Editor),
+    Repeat(timing::Repeat),
+    Stretch(timing::Stretch),
     /// A report to read, such as what an import had to leave out.
     Notes {
         title: String,
@@ -75,7 +77,7 @@ pub enum Dialog {
 }
 
 /// What the buttons of a dialog decided.
-enum Outcome {
+pub enum Outcome {
     Stay,
     Close,
     Do(Box<dyn FnOnce(&mut App)>),
@@ -99,6 +101,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 true => Outcome::Close,
                 false => Outcome::Stay,
             },
+            Dialog::Repeat(r) => timing::repeat_dialog(ui, r, app),
+            Dialog::Stretch(s) => timing::stretch_dialog(ui, s, app),
             Dialog::Notes { title, lines } => notes(ui, title, lines),
         }
     });
@@ -118,7 +122,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn buttons(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
+pub fn buttons(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
     ui.add_space(4.0);
     button_row(ui, |ui| {
         let enter = enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.ctx().egui_wants_keyboard_input();

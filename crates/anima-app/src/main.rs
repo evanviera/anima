@@ -28,6 +28,7 @@ mod tablet;
 mod theme;
 mod thumbs;
 mod timeline;
+mod timing;
 mod transform_tool;
 
 use std::path::PathBuf;

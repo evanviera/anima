@@ -67,6 +67,24 @@ These are the keys of Anima's own layout. For the TVPaint layout press `F1` and 
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.
 
+## Timing
+
+| | |
+|---|---|
+| Type the exposure of the drawing or the selected ones | `Shift+E` |
+| Select all drawings of the layer | `Ctrl+Shift+A` |
+| Repeat drawings: loop, back and forth or random | `Ctrl+Shift+R` |
+| Stretch drawings to a length | `Ctrl+Shift+T` |
+| Duplicate the structure of a layer | `Ctrl+Shift+D` |
+| Paste over what is there | `Ctrl+Shift+V` |
+| Cut / copy the selection to a new layer | `Ctrl+Shift+X` / `Ctrl+Shift+C` |
+
+- **Duplicate structure** makes an empty layer with the same timing, for shadows, colour or clean-up. It *follows* the original: whatever you do to the timing there happens here as well, and each drawing stays with its counterpart. A chain by the name shows this; a click on it lets go. *Timing* in the layer's right-click menu has the other choices: a locked timing, or one that can be changed freely.
+- **Match timing** and **Follow timing**, in the same menu, are for layers that exist already.
+- While a layer is locked or follows, painting on it never splits or adds drawings. Pasted drawings go into the ones that are there.
+- **Dragging drawings** moves later ones along. Hold `Shift` while you drag to drop them over what is there instead. *Timing › Paste and drop over what is there* makes that the usual way.
+- **Join identical neighbours** makes one long drawing of several that look the same.
+
 ## Camera
 
 Every shot has a camera. Until you move it, it shows the whole paper, and nothing is different.

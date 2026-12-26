@@ -95,6 +95,15 @@ impl Image {
         self.tiles.is_empty()
     }
 
+    /// Whether both look the same, however they came about.
+    pub fn same_pixels(&self, o: &Image) -> bool {
+        let same = |a: &Arc<Tile>, b: &Arc<Tile>| a.id == b.id || a.px == b.px;
+        self.rev == o.rev
+            || (self.tiles.len() == o.tiles.len() && {
+                self.tiles.iter().zip(&o.tiles).all(|((k, a), (l, b))| k == l && same(a, b))
+            })
+    }
+
     /// Stores a tile, or removes it when it is `None` or fully transparent.
     pub fn set_tile(&mut self, key: TileKey, tile: Option<Arc<Tile>>) {
         self.rev = next_id();

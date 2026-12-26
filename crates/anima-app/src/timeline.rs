@@ -5,8 +5,8 @@ use crate::commands::{self, Cmd};
 use crate::light_table;
 use crate::sounds::{self, Place};
 use crate::theme::{self, Icon};
-use crate::{groups, keyrows, nodes};
-use anima_core::{Behavior, BlendMode, Instance, Layer, Mark};
+use crate::{groups, keyrows, nodes, timing};
+use anima_core::{Behavior, BlendMode, Instance, Layer, Mark, Timing};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -36,9 +36,11 @@ pub enum Drag {
         grab: i64,
         starts: Vec<(usize, u32)>,
     },
+    /// Drawings, and the frame they were taken at.
     Drawings {
         layer: usize,
         range: RangeInclusive<usize>,
+        grab: i64,
     },
     Layer {
         from: usize,
@@ -73,6 +75,10 @@ pub struct Timeline {
     pub cell: f32,
     /// Selected drawings of the current layer, if more than the current one.
     pub range: Option<RangeInclusive<usize>>,
+    /// The exposure is about to be typed.
+    pub type_exposure: bool,
+    /// What was chosen the last time drawings were repeated.
+    pub repeat: timing::Repeat,
     pub reveal_frame: bool,
     pub reveal_layer: bool,
     pub reveal_shot: bool,
@@ -89,6 +95,8 @@ impl Default for Timeline {
             scroll: Vec2::ZERO,
             cell: 20.0,
             range: None,
+            type_exposure: false,
+            repeat: timing::Repeat::default(),
             reveal_frame: false,
             reveal_layer: false,
             reveal_shot: false,
@@ -183,6 +191,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             commands::icon(app, ui, Cmd::SplitDrawing, Icon::Cut, 24.0);
             commands::icon(app, ui, Cmd::DeleteDrawing, Icon::Trash, 24.0);
             ui.add_space(4.0);
+            timing::exposure_field(app, ui);
             exposure_menu(app, ui);
             separator(ui);
 
@@ -221,39 +230,16 @@ fn separator(ui: &mut Ui) {
 
 fn exposure_menu(app: &mut App, ui: &mut Ui) {
     let r = ui.menu_button("Timing", |ui| {
-        for n in 1..=4u32 {
-            if ui.button(format!("On {n}s")).clicked() {
-                set_exposures(app, n);
-                ui.close();
-            }
-        }
+        timing::drawing_items(app, ui);
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("New drawings held for");
             ui.add(egui::DragValue::new(&mut app.prefs.exposure).range(1..=99));
         });
-        ui.separator();
-        commands::item(app, ui, Cmd::Longer);
-        commands::item(app, ui, Cmd::Shorter);
-        let layer = app.cursor.layer;
-        if ui.button("Reverse drawings").clicked() {
-            let range = app.timeline.range.clone();
-            app.edit_layer("Reverse", layer, |l| match range {
-                Some(r) => l.instances[r].reverse(),
-                None => l.reverse(),
-            });
-            ui.close();
-        }
+        ui.checkbox(&mut app.prefs.overwrite, "Paste and drop over what is there")
+            .on_hover_text("Off, later drawings make room. Hold Shift while dragging drawings for the other way.");
     });
     r.response.on_hover_text("Exposure of the selected drawings, or of the whole layer");
-}
-
-fn set_exposures(app: &mut App, n: u32) {
-    let (layer, range) = (app.cursor.layer, app.timeline.range.clone());
-    app.edit_layer("Set exposure", layer, |l| match range {
-        Some(r) => r.for_each(|i| l.set_exposure(i, n)),
-        None => l.set_all_exposures(n),
-    });
 }
 
 // ---- Shots --------------------------------------------------------------------
@@ -829,7 +815,7 @@ fn hit(app: &App, g: &Grid, pos: egui::Pos2) -> Option<(usize, Option<usize>)> {
 fn edge_at(app: &App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) -> Option<Drag> {
     let layer = g.rows[g.row(pos.y)?];
     let l = &app.shot().layers[layer];
-    if l.folder || l.locked {
+    if l.folder || l.locked || l.timing != Timing::Free {
         return None;
     }
     let reach = 5.0f32.min(g.cell * 0.3);
@@ -884,16 +870,17 @@ fn start_drag(app: &mut App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) -
     let slide = l.folder || mods.command || (inst.is_some() && l.instances.len() == 1);
     if slide {
         let span = if l.folder { s.span(layer) } else { layer..layer + 1 };
-        let starts: Vec<_> =
-            span.filter(|i| !s.layers[*i].folder && !s.layers[*i].locked).map(|i| (i, s.layers[i].start)).collect();
+        let moves = |l: &Layer| !l.folder && !l.locked && l.timing == Timing::Free;
+        let starts: Vec<_> = span.filter(|i| moves(&s.layers[*i])).map(|i| (i, s.layers[i].start)).collect();
         return (!starts.is_empty()).then(|| Drag::Slide { grab: g.frame(pos.x), starts });
     }
     let Some(i) = inst else { return Some(Drag::Scrub) };
-    if l.locked {
+    // Copies can be taken from a layer with a locked timing.
+    if l.locked || (l.timing != Timing::Free && !mods.alt) {
         return Some(Drag::Scrub);
     }
     let range = app.timeline.range.clone().filter(|r| r.contains(&i)).unwrap_or(i..=i);
-    Some(Drag::Drawings { layer, range })
+    Some(Drag::Drawings { layer, range, grab: g.frame(pos.x) })
 }
 
 fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers, done: bool) {
@@ -931,11 +918,35 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
                 c.frame = (grab + by).max(0) as u32;
             });
         }
-        Some(Drag::Drawings { layer, range }) => {
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        Some(Drag::Drawings { layer, range, grab }) => {
             let Some((to, _)) = hit(app, g, pos) else { return };
             let l = &app.shot().layers[to];
-            if l.folder || l.locked {
+            let fixed = app.shot().layers[layer].timing != Timing::Free && !mods.alt;
+            if l.folder || l.locked || l.timing != Timing::Free || fixed {
+                ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+                return;
+            }
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            if app.prefs.overwrite != mods.shift {
+                let from = &app.shot().layers[layer];
+                let by = g.frame(pos.x) - grab;
+                let at = (from.head(*range.start()) as i64 + by).max(0) as u32;
+                if !done {
+                    let row = g.rows.iter().position(|r| *r == to).unwrap_or(0);
+                    let len: u32 = from.instances[range].iter().map(|i| i.len).sum();
+                    let x = g.x(at as f32)..=g.x((at + len) as f32) - 1.0;
+                    let r = Rect::from_x_y_ranges(x, g.y(row) + 2.0..=g.y(row) + ROW - 2.0);
+                    let p = ui.painter_at(g.rect);
+                    p.rect(
+                        r,
+                        3.0,
+                        theme::ACCENT.gamma_multiply(0.3),
+                        Stroke::new(2.0, theme::ACCENT),
+                        StrokeKind::Inside,
+                    );
+                } else if by != 0 || to != layer {
+                    drop_over(app, layer, range, to, at, mods.alt);
+                }
                 return;
             }
             // The gap between two drawings nearest to the pointer.
@@ -978,6 +989,23 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
     }
 }
 
+/// Drops drawings on what is there, without moving anything else.
+fn drop_over(app: &mut App, from: usize, range: RangeInclusive<usize>, to: usize, frame: u32, copy: bool) {
+    app.edit_shot(if copy { "Copy drawings" } else { "Move drawings" }, |s, c| {
+        *c = anima_core::history::Cursor { layer: to, frame, ..*c };
+        let l = s.layer_mut(from);
+        if !copy && from == to && range.clone().count() == l.instances.len() {
+            l.start = frame;
+            return;
+        }
+        let list = match copy {
+            true => l.instances[range].iter().map(Instance::copy).collect(),
+            false => l.take_out(range),
+        };
+        s.layer_mut(to).overwrite(frame, list);
+    });
+}
+
 fn drawing_menu(app: &mut App, ui: &mut Ui) {
     if app.layer().folder {
         return layer_menu(app, ui, app.cursor.layer);
@@ -992,21 +1020,14 @@ fn drawing_menu(app: &mut App, ui: &mut Ui) {
         }
         ui.weak("The same again takes the mark away");
     });
-    for c in [Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::Clear] {
+    for c in [Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::PasteOver, Cmd::Clear, Cmd::CutToLayer, Cmd::CopyToLayer] {
         commands::item(app, ui, c);
     }
     ui.separator();
     commands::item(app, ui, Cmd::DeleteDrawing);
     commands::item(app, ui, Cmd::RemoveDrawing);
     ui.separator();
-    ui.menu_button("Set exposure", |ui| {
-        for n in 1..=4 {
-            if ui.button(format!("On {n}s")).clicked() {
-                set_exposures(app, n);
-                ui.close();
-            }
-        }
-    });
+    ui.menu_button("Timing", |ui| timing::drawing_items(app, ui));
     behaviour_menus(app, ui, app.cursor.layer);
     ui.separator();
     commands::item(app, ui, Cmd::SplitLayer);
@@ -1015,6 +1036,9 @@ fn drawing_menu(app: &mut App, ui: &mut Ui) {
 
 fn behaviour_menus(app: &mut App, ui: &mut Ui, idx: usize) {
     let l = &app.shot().layers[idx];
+    if l.timing != Timing::Free {
+        return;
+    }
     for (label, now, before) in [("Before the first drawing", l.pre, true), ("After the last drawing", l.post, false)] {
         ui.menu_button(label, |ui| {
             for b in Behavior::ALL {
@@ -1197,6 +1221,14 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
         Icon::Fill.paint(&p, square(x + 7.0, 15.0), theme::ACCENT);
         x += 18.0;
     }
+    if l.timing != Timing::Free {
+        let icon = if l.timing == Timing::Locked { Icon::Clock } else { Icon::Link };
+        let tip = app.timing_note(idx).unwrap_or_default();
+        if button(ui, square(x + 8.0, 18.0), "timing", icon, true, None, &tip) {
+            app.set_timing(idx, Timing::Free);
+        }
+        x += 20.0;
+    }
     if l.folder {
         let icon = if l.open { Icon::FolderOpen } else { Icon::Folder };
         if button(ui, square(x + 9.0, 20.0), "fold", icon, false, Some(theme::TEXT), "Open / close folder") {
@@ -1289,6 +1321,9 @@ fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
     }
     ui.separator();
     if !folder {
+        if app.shot().layers[idx].coloring.is_none() {
+            ui.menu_button("Timing", |ui| timing::layer_items(app, ui, idx));
+        }
         behaviour_menus(app, ui, idx);
         commands::item(app, ui, Cmd::SplitLayer);
         ui.separator();

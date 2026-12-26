@@ -22,7 +22,9 @@ use crate::timeline::Timeline;
 use crate::{canvas, dialogs, panels, timeline};
 use anima_core::camera;
 use anima_core::history::Cursor;
-use anima_core::{Behavior, Brush, History, IRect, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode};
+use anima_core::{
+    Behavior, Brush, History, IRect, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode, Timing,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -259,7 +261,13 @@ impl App {
     pub fn edit_keyed<R>(&mut self, label: &str, key: u64, f: impl FnOnce(&mut Project, &mut Cursor) -> R) -> R {
         self.commit_float();
         self.history.record(label, key, &self.project, self.cursor);
+        let before = self.project.has_followers().then(|| self.project.clone());
         let r = f(Arc::make_mut(&mut self.project), &mut self.cursor);
+        if let Some(before) = before {
+            for name in Arc::make_mut(&mut self.project).follow(&before) {
+                self.toast(format!("“{name}” has a timing of its own now"));
+            }
+        }
         self.after_change();
         r
     }
@@ -373,17 +381,22 @@ impl App {
                 return Ok(Target { layer, frame: since, prepare, image: l.instances[i].image.clone() });
             }
         }
+        let free = l.timing == Timing::Free;
         let (prepare, image) = match (l.locate(frame), l.resolve(frame)) {
             (Some((i, off)), _) => {
-                let split = off > 0 && self.prefs.auto_break;
+                let split = off > 0 && self.prefs.auto_break && free;
                 (if split { Prepare::SplitHold } else { Prepare::Nothing }, l.instances[i].image.clone())
             }
             // Before or after the drawings, where one is held or repeated:
             // what is painted on is what is seen.
             (None, Some(i)) => {
                 let held = if frame < l.start { l.pre } else { l.post } == Behavior::Hold;
-                let copy = held && self.prefs.auto_break;
+                let copy = held && self.prefs.auto_break && free;
                 (if copy { Prepare::NewDrawing } else { Prepare::Nothing }, l.instances[i].image.clone())
+            }
+            (None, None) if !free => {
+                let why = self.timing_note(layer).unwrap_or_default();
+                return Err(format!("There is no drawing here. {why}"));
             }
             (None, None) if self.prefs.auto_create => (Prepare::NewDrawing, Arc::new(Image::new())),
             (None, None) => return Err("There is no drawing here. Press N to add one.".into()),
@@ -519,6 +532,7 @@ impl App {
             Cmd::Mode(m) => self.mode == m,
             Cmd::MovePegs => self.pegs.on,
             Cmd::LayerLight => self.layer().light_table,
+            Cmd::LockTiming => self.layer().timing != Timing::Free,
             Cmd::PreviewAround => self.player.as_ref().is_some_and(|p| p.home().is_some()),
             Cmd::OnionSkin => self.prefs.onion.on,
             Cmd::Play => self.player.as_ref().is_some_and(|p| p.home().is_none()),
@@ -539,7 +553,7 @@ impl App {
         match cmd {
             Cmd::Undo => self.history.undo_label().is_some() || self.canvas.touched(),
             Cmd::Redo => self.history.redo_label().is_some(),
-            Cmd::Paste => self.clip.is_some(),
+            Cmd::Paste | Cmd::PasteOver => self.clip.is_some(),
             Cmd::Deselect | Cmd::InvertSelection => self.selection.is_some(),
             Cmd::Confirm => self.canvas.touched(),
             Cmd::ClearMarks => self.shot().marks.is_some(),
@@ -569,6 +583,18 @@ impl App {
             | Cmd::Cut
             | Cmd::Clear => !l.folder,
             Cmd::MergeDown => l.folder || self.cursor.layer > 0,
+            Cmd::CutToLayer
+            | Cmd::CopyToLayer
+            | Cmd::SetExposure
+            | Cmd::RepeatDrawings
+            | Cmd::Stretch
+            | Cmd::JoinSame
+            | Cmd::ReverseDrawings
+            | Cmd::SelectDrawings
+            | Cmd::DuplicateStructure
+            | Cmd::DuplicateStructureBelow
+            | Cmd::MatchBelow
+            | Cmd::LockTiming => !l.folder && l.coloring.is_none(),
             _ => true,
         }
     }
@@ -584,7 +610,7 @@ impl App {
 
     /// The same for commands about pictures, which also reach the drawing
     /// that is held or repeated here.
-    fn chosen_or_seen(&self) -> Option<std::ops::RangeInclusive<usize>> {
+    pub fn chosen_or_seen(&self) -> Option<std::ops::RangeInclusive<usize>> {
         self.chosen().or_else(|| self.layer().resolve(self.cursor.frame).map(|i| i..=i))
     }
 
@@ -668,7 +694,20 @@ impl App {
                 self.copy(ctx);
                 self.clear("Cut");
             }
-            Cmd::Paste => self.paste(),
+            Cmd::Paste => self.paste(self.prefs.overwrite),
+            Cmd::PasteOver
+            | Cmd::CutToLayer
+            | Cmd::CopyToLayer
+            | Cmd::SetExposure
+            | Cmd::RepeatDrawings
+            | Cmd::Stretch
+            | Cmd::JoinSame
+            | Cmd::ReverseDrawings
+            | Cmd::SelectDrawings
+            | Cmd::DuplicateStructure
+            | Cmd::DuplicateStructureBelow
+            | Cmd::MatchBelow
+            | Cmd::LockTiming => self.timing_command(cmd),
             Cmd::Clear | Cmd::DeleteDrawing if self.tool == Tool::Camera => {
                 // The keys in hand are those of the camera.
                 if self.shot().camera.key_at(frame as i32).is_some() {
@@ -748,7 +787,7 @@ impl App {
             }
 
             Cmd::NewDrawing => {
-                if self.unlocked() {
+                if self.timing_free() {
                     let hold = self.prefs.exposure.max(1);
                     self.edit_shot("New drawing", |s, c| {
                         let l = s.layer_mut(c.layer);
@@ -762,7 +801,7 @@ impl App {
                 }
             }
             Cmd::InsertDrawing => {
-                if self.unlocked() {
+                if self.timing_free() {
                     let hold = self.prefs.exposure.max(1);
                     self.edit_shot("Insert drawing", |s, c| {
                         let l = s.layer_mut(c.layer);
@@ -778,7 +817,7 @@ impl App {
                 }
             }
             Cmd::DuplicateDrawing => {
-                if let Some(r) = self.chosen().filter(|_| self.unlocked()) {
+                if let Some(r) = self.chosen().filter(|_| self.timing_free()) {
                     self.edit_shot("Duplicate drawing", |s, c| {
                         let l = s.layer_mut(c.layer);
                         let copies: Vec<_> = l.instances[r.clone()].iter().map(Instance::copy).collect();
@@ -790,7 +829,7 @@ impl App {
                 }
             }
             Cmd::SplitDrawing => {
-                if self.unlocked() {
+                if self.timing_free() {
                     if self.layer().locate(frame).is_some_and(|(_, off)| off > 0) {
                         self.edit_layer("Split drawing", layer, |l| l.split_instance(frame));
                     } else {
@@ -799,7 +838,7 @@ impl App {
                 }
             }
             Cmd::DeleteDrawing | Cmd::RemoveDrawing => {
-                if let Some(r) = self.chosen().filter(|_| self.unlocked()) {
+                if let Some(r) = self.chosen().filter(|_| self.timing_free()) {
                     let close = cmd == Cmd::RemoveDrawing;
                     self.edit_shot("Delete drawing", |s, c| {
                         let l = s.layer_mut(c.layer);
@@ -818,7 +857,7 @@ impl App {
                 }
             }
             Cmd::Longer | Cmd::Shorter => {
-                if let Some(r) = self.chosen().filter(|_| self.unlocked()) {
+                if let Some(r) = self.chosen().filter(|_| self.timing_free()) {
                     let keep = self.timeline.range.clone();
                     self.edit_shot("Change exposure", |s, c| {
                         let l = s.layer_mut(c.layer);
@@ -931,13 +970,11 @@ impl App {
                 c.layer = below;
             }),
             Cmd::SplitLayer => {
-                if self.unlocked() {
+                if self.timing_free() {
                     let l = self.layer();
                     if frame > l.start && frame < l.end() {
                         self.edit_shot("Split layer", |s, c| {
-                            if s.split_layer(c.layer, c.frame) {
-                                c.layer += 1;
-                            }
+                            c.layer = s.split_layer(c.layer, c.frame).unwrap_or(c.layer);
                         });
                     } else {
                         self.toast("Move the playhead inside the layer to split it");
@@ -1087,35 +1124,6 @@ impl App {
                 ctx.copy_text("Anima drawing".into());
             }
             None => self.toast("Nothing to copy here"),
-        }
-    }
-
-    fn paste(&mut self) {
-        match self.clip.clone() {
-            Some(Clip::Pixels(image)) => match self.target() {
-                Ok(t) => self.start_float(t, image, true),
-                Err(e) => self.toast(e),
-            },
-            Some(Clip::Drawings(list)) => {
-                if self.unlocked() {
-                    self.edit_shot("Paste drawings", |s, c| {
-                        let l = s.layer_mut(c.layer);
-                        if l.locate(c.frame).is_none() {
-                            // Hold the last drawing up to here, then append.
-                            l.new_drawing(c.frame);
-                            let (i, _) = l.locate(c.frame).unwrap();
-                            l.instances.splice(i..=i, list.iter().map(Instance::copy));
-                            return;
-                        }
-                        let (i, _) = l.locate(c.frame).unwrap();
-                        let at = i + 1;
-                        l.instances.splice(at..at, list.iter().map(Instance::copy));
-                        c.frame = l.head(at);
-                    });
-                    self.timeline.reveal_frame = true;
-                }
-            }
-            None => {}
         }
     }
 

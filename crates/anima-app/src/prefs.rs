@@ -177,6 +177,13 @@ impl Default for NewProject {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Structure {
+    Follow,
+    Lock,
+    Free,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -197,6 +204,10 @@ pub struct Prefs {
     pub auto_break: bool,
     /// New drawings start with this exposure.
     pub exposure: u32,
+    /// Pasting and dropping drawings replaces what is there.
+    pub overwrite: bool,
+    /// Who decides about the timing of a duplicated structure.
+    pub structure: Structure,
     pub loop_playback: bool,
     pub play_project: bool,
     /// Hear the sound while dragging the playhead.
@@ -224,6 +235,8 @@ impl Default for Prefs {
             auto_create: true,
             auto_break: false,
             exposure: 1,
+            overwrite: false,
+            structure: Structure::Follow,
             loop_playback: true,
             play_project: false,
             scrub_sound: true,

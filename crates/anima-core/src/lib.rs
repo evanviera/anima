@@ -2,6 +2,7 @@
 //!
 //! * [`image`]   sparse copy-on-write tiled bitmaps
 //! * [`doc`]     project / shot / layer / instance model and timeline edits
+//! * [`timing`]  repeating, stretching and following the timing of others
 //! * [`brush`]   brush presets and the stroke engine
 //! * [`abr`]     Photoshop brushes (`.abr`)
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
@@ -39,6 +40,7 @@ pub mod psd;
 pub mod regions;
 pub mod render;
 pub mod sound;
+pub mod timing;
 pub mod transform;
 pub mod tvpaint;
 
@@ -49,3 +51,4 @@ pub use geom::IRect;
 pub use history::History;
 pub use image::{Image, Px, Tile, TILE};
 pub use mask::Mask;
+pub use timing::Timing;
