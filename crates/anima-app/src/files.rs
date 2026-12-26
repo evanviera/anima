@@ -91,7 +91,12 @@ impl Files {
     }
 
     /// Like [`Files::background`], and tells the user that it is going on.
-    pub fn task(&mut self, label: String, progress: Option<Arc<Progress>>, work: impl FnOnce() -> Done + Send + 'static) {
+    pub fn task(
+        &mut self,
+        label: String,
+        progress: Option<Arc<Progress>>,
+        work: impl FnOnce() -> Done + Send + 'static,
+    ) {
         let id = self.next_id;
         self.next_id += 1;
         self.tasks.push(Task { id, label, progress });
@@ -340,8 +345,7 @@ impl App {
     }
 
     pub fn take_dropped_files(&mut self, ctx: &egui::Context) {
-        let paths: Vec<PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         self.open_paths(paths);
     }
 

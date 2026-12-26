@@ -68,7 +68,10 @@ pub enum Dialog {
     Recover(Vec<PathBuf>),
     Shortcuts,
     /// A report to read, such as what an import had to leave out.
-    Notes { title: String, lines: Vec<String> },
+    Notes {
+        title: String,
+        lines: Vec<String>,
+    },
 }
 
 /// What the buttons of a dialog decided.

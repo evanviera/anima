@@ -12,9 +12,8 @@ pub struct Player {
     pub from: Cursor,
     started: f64,
     whole_project: bool,
-    /// Measured pictures per second.
-    pub shown_fps: f32,
-    last_change: f64,
+    /// When the last pictures appeared, to measure the real frame rate.
+    shown: std::collections::VecDeque<f64>,
 }
 
 /// (shot, frame) of the `n`th picture, and how many there are.
@@ -48,9 +47,14 @@ impl Player {
             from: Cursor { frame, ..at },
             started: now,
             whole_project: prefs.play_project,
-            shown_fps: p.fps,
-            last_change: now,
+            shown: Default::default(),
         }
+    }
+
+    /// Measured pictures per second.
+    pub fn shown_fps(&self) -> Option<f64> {
+        let (first, last) = (self.shown.front()?, self.shown.back()?);
+        (self.shown.len() > 6).then(|| (self.shown.len() - 1) as f64 / (last - first).max(1e-3))
     }
 
     fn only(&self) -> Option<usize> {
@@ -58,11 +62,8 @@ impl Player {
     }
 
     fn offset(&self, p: &Project) -> u32 {
-        let before: u32 = if self.whole_project {
-            p.shots[..self.from.shot].iter().map(|s| s.range().len() as u32).sum()
-        } else {
-            0
-        };
+        let before: u32 =
+            if self.whole_project { p.shots[..self.from.shot].iter().map(|s| s.range().len() as u32).sum() } else { 0 };
         before + self.from.frame - p.shots[self.from.shot].range().start
     }
 }
@@ -83,9 +84,10 @@ impl App {
         }
         let (shot, frame) = locate(p, player.only(), at % n);
         if (shot, frame) != (self.cursor.shot, self.cursor.frame) {
-            let dt = (now - player.last_change).max(1e-3) as f32;
-            player.shown_fps += (1.0 / dt - player.shown_fps) * 0.1;
-            player.last_change = now;
+            player.shown.push_back(now);
+            if player.shown.len() > 48 {
+                player.shown.pop_front();
+            }
             if shot != self.cursor.shot {
                 self.cursor.shot = shot;
                 self.cursor.layer = 0;

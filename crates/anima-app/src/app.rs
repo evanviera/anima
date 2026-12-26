@@ -308,9 +308,8 @@ impl App {
     }
 
     pub fn set_selection(&mut self, mask: Option<Mask>) {
-        self.selection = mask
-            .filter(|m| !m.is_empty())
-            .map(|m| Selection { outline: canvas::outline(&m), mask: Arc::new(m) });
+        self.selection =
+            mask.filter(|m| !m.is_empty()).map(|m| Selection { outline: canvas::outline(&m), mask: Arc::new(m) });
     }
 
     /// The brush the current tool draws with.
@@ -370,11 +369,7 @@ impl App {
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(12, 7)).show(ui, |ui| {
                         ui.set_max_width(canvas.width().clamp(200.0, 560.0));
-                        ui.label(egui::RichText::new(&t.text).color(if t.error {
-                            theme::DANGER
-                        } else {
-                            theme::TEXT
-                        }));
+                        ui.label(egui::RichText::new(&t.text).color(if t.error { theme::DANGER } else { theme::TEXT }));
                     });
                 });
             at.y -= r.response.rect.height() + 6.0;

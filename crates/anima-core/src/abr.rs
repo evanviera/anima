@@ -9,6 +9,7 @@
 //! The parser never trusts sizes in the file. Whatever it cannot read is
 //! skipped and reported in [`Import::skipped`] instead of failing the import.
 
+use crate::adobe::*;
 use crate::brush::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,12 +22,10 @@ pub enum AbrError {
     Version(u16),
     #[error("the brush file contains no usable brushes")]
     Empty,
-    #[error("{0}")]
-    Data(&'static str),
+    #[error(transparent)]
+    Data(#[from] DataError),
 }
 
-type Res<T> = Result<T, AbrError>;
-const EOF: AbrError = AbrError::Data("unexpected end of data");
 /// Photoshop tops out at 5000 px.
 const MAX_TIP: i64 = 10_000;
 
@@ -38,7 +37,7 @@ pub struct Import {
 }
 
 /// `group` names the brushes' library group, normally the file name.
-pub fn import(data: &[u8], group: &str) -> Res<Import> {
+pub fn import(data: &[u8], group: &str) -> Result<Import, AbrError> {
     let mut r = Reader { d: data, at: 0 };
     let mut out = Import::default();
     match r.u16().map_err(|_| AbrError::NotAbr)? {
@@ -53,80 +52,12 @@ pub fn import(data: &[u8], group: &str) -> Res<Import> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------- reading
-
-struct Reader<'a> {
-    d: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn left(&self) -> usize {
-        self.d.len() - self.at
-    }
-    fn take(&mut self, n: usize) -> Res<&'a [u8]> {
-        if n > self.left() {
-            return Err(EOF);
-        }
-        self.at += n;
-        Ok(&self.d[self.at - n..self.at])
-    }
-    /// A sub-reader over the next `n` bytes (or what is left of them).
-    fn sub(&mut self, n: usize) -> Reader<'a> {
-        let n = n.min(self.left());
-        Reader { d: self.take(n).unwrap(), at: 0 }
-    }
-    fn arr<const N: usize>(&mut self) -> Res<[u8; N]> {
-        Ok(self.take(N)?.try_into().unwrap())
-    }
-    fn u8(&mut self) -> Res<u8> {
-        Ok(self.arr::<1>()?[0])
-    }
-    fn u16(&mut self) -> Res<u16> {
-        Ok(u16::from_be_bytes(self.arr()?))
-    }
-    fn i16(&mut self) -> Res<i16> {
-        Ok(i16::from_be_bytes(self.arr()?))
-    }
-    fn u32(&mut self) -> Res<u32> {
-        Ok(u32::from_be_bytes(self.arr()?))
-    }
-    fn i32(&mut self) -> Res<i32> {
-        Ok(i32::from_be_bytes(self.arr()?))
-    }
-    fn f64(&mut self) -> Res<f64> {
-        Ok(f64::from_be_bytes(self.arr()?))
-    }
-    fn tag(&mut self) -> Res<[u8; 4]> {
-        self.arr()
-    }
-    fn pascal(&mut self) -> Res<String> {
-        let n = self.u8()? as usize;
-        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
-    }
-    fn unicode(&mut self) -> Res<String> {
-        let n = self.u32()? as usize;
-        let raw = self.take(n.checked_mul(2).ok_or(EOF)?)?;
-        let units = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
-        let s: String = char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect();
-        Ok(s.trim_end_matches('\0').to_string())
-    }
-    /// Descriptor key: explicit string, or a four-character code.
-    fn key(&mut self) -> Res<String> {
-        let n = match self.u32()? as usize {
-            0 => 4,
-            n => n,
-        };
-        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
-    }
-}
-
 /// Top, left, bottom, right -> width, height.
 fn size(r: &mut Reader) -> Res<(usize, usize)> {
     let (t, l, b, rt) = (r.i32()? as i64, r.i32()? as i64, r.i32()? as i64, r.i32()? as i64);
     let (w, h) = (rt - l, b - t);
     if w <= 0 || h <= 0 || w > MAX_TIP || h > MAX_TIP {
-        return Err(AbrError::Data("bad bitmap size"));
+        return Err(DataError("bad bitmap size"));
     }
     Ok((w as usize, h as usize))
 }
@@ -136,7 +67,7 @@ fn channel(r: &mut Reader, w: usize, h: usize, depth: u16, rle: u8) -> Res<Vec<u
     let row = w * match depth {
         8 => 1,
         16 => 2,
-        _ => return Err(AbrError::Data("unsupported bit depth")),
+        _ => return Err(DataError("unsupported bit depth")),
     };
     let mut raw;
     match rle {
@@ -149,7 +80,7 @@ fn channel(r: &mut Reader, w: usize, h: usize, depth: u16, rle: u8) -> Res<Vec<u
                 raw.extend_from_slice(&line);
             }
         }
-        _ => return Err(AbrError::Data("unsupported compression")),
+        _ => return Err(DataError("unsupported compression")),
     }
     if depth == 8 {
         return Ok(raw);
@@ -158,26 +89,6 @@ fn channel(r: &mut Reader, w: usize, h: usize, depth: u16, rle: u8) -> Res<Vec<u
     let v: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
     let top = if v.iter().any(|v| *v > 32768) { 65535 } else { 32768 };
     Ok(v.iter().map(|v| ((*v as u32 * 255 + top / 2) / top) as u8).collect())
-}
-
-fn unpack_bits(src: &[u8], len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    let mut i = 0;
-    while i < src.len() && out.len() < len {
-        let n = src[i] as i8;
-        i += 1;
-        if n >= 0 {
-            let end = (i + n as usize + 1).min(src.len());
-            out.extend_from_slice(&src[i..end]);
-            i = end;
-        } else if n != -128 {
-            let Some(v) = src.get(i) else { break };
-            out.extend(std::iter::repeat_n(*v, 1 - n as isize as usize));
-            i += 1;
-        }
-    }
-    out.resize(len, 0);
-    out
 }
 
 fn bitmap(r: &mut Reader) -> Res<TipBitmap> {
@@ -224,7 +135,7 @@ fn legacy_brush(r: &mut Reader, kind: u16, version: u16) -> Res<(String, Shape)>
             let size = tip.width().max(tip.height()) as f32;
             Ok((name, Shape::sampled(Arc::new(tip), size, step(spacing))))
         }
-        _ => Err(AbrError::Data("unknown brush type")),
+        _ => Err(DataError("unknown brush type")),
     }
 }
 
@@ -242,7 +153,7 @@ fn step(spacing: f32) -> f32 {
 fn sections(r: &mut Reader, group: &str, out: &mut Import) -> Res<()> {
     let minor = r.u16()?;
     if !(1..=2).contains(&minor) {
-        return Err(AbrError::Data("unknown brush file sub-version"));
+        return Err(DataError("unknown brush file sub-version"));
     }
     let mut tips: Vec<(String, Arc<TipBitmap>)> = Vec::new();
     let mut patterns: HashMap<String, Arc<Pattern>> = HashMap::new();
@@ -315,7 +226,7 @@ fn sections(r: &mut Reader, group: &str, out: &mut Import) -> Res<()> {
 
 fn pattern(r: &mut Reader) -> Res<Pattern> {
     if r.u32()? != 1 {
-        return Err(AbrError::Data("unknown pattern version"));
+        return Err(DataError("unknown pattern version"));
     }
     let mode = r.u32()?;
     r.take(4)?; // size, repeated below
@@ -329,7 +240,7 @@ fn pattern(r: &mut Reader) -> Res<Pattern> {
         }
     }
     if r.u32()? != 3 {
-        return Err(AbrError::Data("unknown pattern layout"));
+        return Err(DataError("unknown pattern layout"));
     }
     r.u32()?; // length
     let (w, h) = size(r)?;
@@ -337,7 +248,7 @@ fn pattern(r: &mut Reader) -> Res<Pattern> {
     let colors = match mode {
         3 => 3,
         1 | 2 | 8 => 1,
-        _ => return Err(AbrError::Data("unsupported pattern colour mode")),
+        _ => return Err(DataError("unsupported pattern colour mode")),
     };
     let mut planes: Vec<Vec<u8>> = Vec::new();
     for _ in 0..slots {
@@ -355,7 +266,7 @@ fn pattern(r: &mut Reader) -> Res<Pattern> {
         c.u32()?; // depth, repeated below
         let (cw, ch) = size(&mut c)?;
         if (cw, ch) != (w, h) {
-            return Err(AbrError::Data("pattern channel size mismatch"));
+            return Err(DataError("pattern channel size mismatch"));
         }
         let (depth, rle) = (c.u16()?, c.u8()?);
         planes.push(channel(&mut c, w, h, depth, rle)?);
@@ -367,137 +278,9 @@ fn pattern(r: &mut Reader) -> Res<Pattern> {
             idx.iter().map(|i| luma(p[*i as usize * 3], p[*i as usize * 3 + 1], p[*i as usize * 3 + 2])).collect()
         }
         ([r, g, b], _) => (0..w * h).map(|i| luma(r[i], g[i], b[i])).collect(),
-        _ => return Err(AbrError::Data("pattern has no pixels")),
+        _ => return Err(DataError("pattern has no pixels")),
     };
     Ok(Pattern { id, name, w, h, data })
-}
-
-// ------------------------------------------------------------- descriptors
-
-enum Value {
-    Obj(Desc),
-    List(Vec<Value>),
-    Num(f64),
-    Bool(bool),
-    Text(String),
-    Enum(String),
-    Other,
-}
-
-struct Desc {
-    class: String,
-    items: Vec<(String, Value)>,
-}
-
-impl Desc {
-    fn get(&self, key: &str) -> Option<&Value> {
-        self.items.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-    }
-    fn num(&self, key: &str) -> Option<f32> {
-        match self.get(key)? {
-            Value::Num(v) if v.is_finite() => Some(*v as f32),
-            _ => None,
-        }
-    }
-    fn percent(&self, key: &str, default: f32) -> f32 {
-        self.num(key).map_or(default, |v| v / 100.0)
-    }
-    fn flag(&self, key: &str) -> bool {
-        matches!(self.get(key), Some(Value::Bool(true)))
-    }
-    fn text(&self, key: &str) -> Option<&str> {
-        match self.get(key)? {
-            Value::Text(t) => Some(t),
-            _ => None,
-        }
-    }
-    fn choice(&self, key: &str) -> &str {
-        match self.get(key) {
-            Some(Value::Enum(t)) => t,
-            _ => "",
-        }
-    }
-    fn obj(&self, key: &str) -> Option<&Desc> {
-        match self.get(key)? {
-            Value::Obj(d) => Some(d),
-            _ => None,
-        }
-    }
-    fn list(&self, key: &str) -> &[Value] {
-        match self.get(key) {
-            Some(Value::List(l)) => l,
-            _ => &[],
-        }
-    }
-}
-
-fn section_descriptor(r: &mut Reader) -> Res<Desc> {
-    if r.u32()? != 16 {
-        return Err(AbrError::Data("unknown descriptor version"));
-    }
-    descriptor(r, 0)
-}
-
-fn descriptor(r: &mut Reader, depth: u32) -> Res<Desc> {
-    if depth > 32 {
-        return Err(AbrError::Data("settings nested too deeply"));
-    }
-    r.unicode()?;
-    let class = r.key()?;
-    let count = r.u32()?;
-    let mut items = Vec::new();
-    for _ in 0..count {
-        let key = r.key()?;
-        let kind = r.tag()?;
-        items.push((key, value(r, &kind, depth)?));
-    }
-    Ok(Desc { class, items })
-}
-
-fn value(r: &mut Reader, kind: &[u8; 4], depth: u32) -> Res<Value> {
-    Ok(match kind {
-        b"Objc" | b"GlbO" => Value::Obj(descriptor(r, depth + 1)?),
-        b"VlLs" => {
-            if depth > 32 {
-                return Err(AbrError::Data("settings nested too deeply"));
-            }
-            let n = r.u32()?;
-            let mut v = Vec::new();
-            for _ in 0..n {
-                let kind = r.tag()?;
-                v.push(value(r, &kind, depth + 1)?);
-            }
-            Value::List(v)
-        }
-        b"doub" => Value::Num(r.f64()?),
-        b"UntF" => {
-            r.tag()?;
-            Value::Num(r.f64()?)
-        }
-        b"UnFl" => {
-            r.tag()?;
-            Value::Num(f32::from_be_bytes(r.arr()?) as f64)
-        }
-        b"long" => Value::Num(r.i32()? as f64),
-        b"comp" => Value::Num(i64::from_be_bytes(r.arr()?) as f64),
-        b"bool" => Value::Bool(r.u8()? != 0),
-        b"TEXT" => Value::Text(r.unicode()?),
-        b"enum" => {
-            r.key()?;
-            Value::Enum(r.key()?)
-        }
-        b"type" | b"GlbC" => {
-            r.unicode()?;
-            r.key()?;
-            Value::Other
-        }
-        b"tdta" | b"alis" | b"Pth " => {
-            let n = r.u32()? as usize;
-            r.take(n)?;
-            Value::Other
-        }
-        _ => return Err(AbrError::Data("unknown setting type")),
-    })
 }
 
 /// Folder path for each preset, in preset order.
@@ -550,7 +333,7 @@ fn shape(d: &Desc, tips: &HashMap<&str, &Arc<TipBitmap>>) -> Res<(Shape, bool)> 
     let tip = match d.class.as_str() {
         "sampledBrush" => {
             let id = d.text("sampledData").unwrap_or_default();
-            Tip::Sampled((*tips.get(id).ok_or(AbrError::Data("its brush tip is missing from the file"))?).clone())
+            Tip::Sampled((*tips.get(id).ok_or(DataError("its brush tip is missing from the file"))?).clone())
         }
         "computedBrush" => Tip::Round { hardness: d.percent("Hrdn", 1.0).clamp(0.0, 1.0) },
         // Simulated bristle and erodible tips: use a round stand-in.
@@ -558,7 +341,7 @@ fn shape(d: &Desc, tips: &HashMap<&str, &Arc<TipBitmap>>) -> Res<(Shape, bool)> 
             exact = false;
             Tip::Round { hardness: d.percent("dtipsHardness", 0.8).clamp(0.0, 1.0) }
         }
-        _ => return Err(AbrError::Data("unknown tip type")),
+        _ => return Err(DataError("unknown tip type")),
     };
     let spacing_on = d.get("Intr").is_none() || d.flag("Intr");
     let s = Shape {
@@ -590,7 +373,7 @@ fn preset(
     patterns: &HashMap<String, Arc<Pattern>>,
     notes: &mut Vec<String>,
 ) -> Res<Brush> {
-    let (tip, exact) = shape(d.obj("Brsh").ok_or(AbrError::Data("it has no tip"))?, tips)?;
+    let (tip, exact) = shape(d.obj("Brsh").ok_or(DataError("it has no tip"))?, tips)?;
     if !exact {
         notes.push(format!("“{name}”: simulated bristle/erodible tip replaced by a round one"));
     }
@@ -634,7 +417,7 @@ fn preset(
     }
 
     if let Some(dual) = d.obj("dualBrush").filter(|x| x.flag("useDualBrush")) {
-        match dual.obj("Brsh").ok_or(AbrError::Data("no tip")).and_then(|s| shape(s, tips)) {
+        match dual.obj("Brsh").ok_or(DataError("no tip")).and_then(|s| shape(s, tips)) {
             Ok((mut s, _)) => {
                 s.spacing = step(dual.percent("Spcn", s.spacing));
                 b.dual = Some(DualBrush { shape: s, scatter: scatter(dual), mode: mask_blend(dual.choice("BlnM")) });

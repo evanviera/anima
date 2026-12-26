@@ -138,11 +138,8 @@ impl Canvas {
     /// Next or previous step of the usual zoom percentages.
     pub fn zoom_step(&mut self, dir: i32) {
         let z = self.view.zoom;
-        let next = if dir > 0 {
-            ZOOMS.iter().find(|s| **s > z * 1.01)
-        } else {
-            ZOOMS.iter().rev().find(|s| **s < z * 0.99)
-        };
+        let next =
+            if dir > 0 { ZOOMS.iter().find(|s| **s > z * 1.01) } else { ZOOMS.iter().rev().find(|s| **s < z * 0.99) };
         if let Some(z) = next {
             self.zoom_to(*z);
         }
@@ -409,11 +406,8 @@ impl App {
     fn press(&mut self, m: &Move, button: PointerButton, keys: Keys) {
         let at = (m.sample.x, m.sample.y);
         if button == PointerButton::Middle || keys.space || (self.tool == Tool::Hand && !keys.rotate) {
-            self.canvas.gesture = if keys.ctrl {
-                Gesture::Zoom { start: m.pos, zoom: self.canvas.view.zoom }
-            } else {
-                Gesture::Pan
-            };
+            self.canvas.gesture =
+                if keys.ctrl { Gesture::Zoom { start: m.pos, zoom: self.canvas.view.zoom } } else { Gesture::Pan };
             return;
         }
         if keys.rotate {
@@ -892,7 +886,7 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         parts.push("Flipped".into());
     }
     if let Some(p) = &app.player {
-        parts.push(format!("{:.1} fps", p.shown_fps));
+        parts.push(p.shown_fps().map_or("Playing".into(), |f| format!("{f:.1} fps")));
     } else {
         parts.push(format!("{} × {}", app.project.width, app.project.height));
     }

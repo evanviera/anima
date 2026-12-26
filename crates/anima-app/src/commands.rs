@@ -218,7 +218,12 @@ impl Cmd {
     }
 
     pub fn shortcut(self, ctx: &egui::Context) -> String {
-        all().find(|e| e.0 == self).and_then(|e| e.2.first()).map_or(String::new(), |k| ctx.format_shortcut(k))
+        let Some(k) = all().find(|e| e.0 == self).and_then(|e| e.2.first()) else { return String::new() };
+        let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+        let names = if mac { egui::ModifierNames::SYMBOLS } else { egui::ModifierNames::NAMES };
+        let modifiers = names.format(&k.modifiers, mac);
+        let glue = if modifiers.is_empty() || mac { "" } else { "+" };
+        format!("{modifiers}{glue}{}", k.logical_key.symbol_or_name())
     }
 
     /// Label plus shortcut, for tooltips.
@@ -310,6 +315,5 @@ mod tests {
                 seen.push((*key, *cmd));
             }
         }
-
     }
 }

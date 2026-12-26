@@ -19,14 +19,30 @@ const SHOT: Vec2 = vec2(112.0, 58.0);
 enum Drag {
     Scrub,
     /// Right edge of a drawing: its exposure.
-    Exposure { layer: usize, idx: usize },
+    Exposure {
+        layer: usize,
+        idx: usize,
+    },
     /// Left edge of a drawing: the cut to the one before it.
-    Cut { layer: usize, idx: usize },
+    Cut {
+        layer: usize,
+        idx: usize,
+    },
     /// Whole layers in time: (layer, original start).
-    Slide { grab: i64, starts: Vec<(usize, u32)> },
-    Drawings { layer: usize, range: RangeInclusive<usize> },
-    Layer { from: usize },
-    Shot { from: usize },
+    Slide {
+        grab: i64,
+        starts: Vec<(usize, u32)>,
+    },
+    Drawings {
+        layer: usize,
+        range: RangeInclusive<usize>,
+    },
+    Layer {
+        from: usize,
+    },
+    Shot {
+        from: usize,
+    },
     MarkIn,
     MarkOut,
 }
@@ -47,6 +63,8 @@ pub struct Timeline {
     pub reveal_shot: bool,
     drag: Option<Drag>,
     drag_id: u64,
+    /// The current press has been dealt with.
+    pressed: bool,
     rename: Option<(Rename, String, bool)>,
 }
 
@@ -61,6 +79,7 @@ impl Default for Timeline {
             reveal_shot: false,
             drag: None,
             drag_id: 0,
+            pressed: false,
             rename: None,
         }
     }
@@ -234,7 +253,11 @@ fn light_table_settings(app: &mut App, ui: &mut Ui) {
         ui.end_row();
     });
     ui.checkbox(&mut o.tint, "Colour them");
-    ui.label(egui::RichText::new("The bulb on a layer keeps it on the light table\nwhile you draw on another one.").small().weak());
+    ui.label(
+        egui::RichText::new("The bulb on a layer keeps it on the light table\nwhile you draw on another one.")
+            .small()
+            .weak(),
+    );
 }
 
 // ---- Shots --------------------------------------------------------------------
@@ -336,13 +359,8 @@ fn shot_card(app: &mut App, ui: &Ui, rect: Rect, i: usize, r: &Response) {
         p.rect_stroke(card, 3.0, Stroke::new(1.0, theme::DIM), StrokeKind::Outside);
     }
     let y = rect.bottom() - 9.0;
-    let len = p.text(
-        pos2(rect.right(), y),
-        Align2::RIGHT_CENTER,
-        shot.range().len(),
-        FontId::proportional(10.0),
-        theme::DIM,
-    );
+    let len =
+        p.text(pos2(rect.right(), y), Align2::RIGHT_CENTER, shot.range().len(), FontId::proportional(10.0), theme::DIM);
     let color = if current { theme::TEXT } else { theme::DIM };
     let name = Rect::from_min_max(pos2(rect.left(), y - 8.0), pos2(len.left() - 4.0, y + 8.0));
     p.with_clip_rect(name.intersect(p.clip_rect())).text(
@@ -688,9 +706,10 @@ fn behaviours(p: &egui::Painter, g: &Grid, l: &Layer, end: u32, y: egui::Rangef,
             run = Some((f, i));
         }
     }
-    for (b, x, align) in
-        [(l.pre, g.x(l.start as f32) - 6.0, Align2::RIGHT_CENTER), (l.post, g.x(l.end() as f32) + 6.0, Align2::LEFT_CENTER)]
-    {
+    for (b, x, align) in [
+        (l.pre, g.x(l.start as f32) - 6.0, Align2::RIGHT_CENTER),
+        (l.post, g.x(l.end() as f32) + 6.0, Align2::LEFT_CENTER),
+    ] {
         if b != Behavior::None {
             p.text(pos2(x, y.center()), align, b.label(), FontId::proportional(10.0), theme::DIM);
         }
@@ -706,6 +725,7 @@ fn track_input(app: &mut App, ui: &mut Ui, g: &Grid) {
         let Some(pos) = origin else { return };
         press_track(app, g, pos, mods);
         app.timeline.drag_id += 1;
+        app.timeline.pressed = true;
     }
     if r.drag_started_by(egui::PointerButton::Primary) {
         app.timeline.drag = origin.and_then(|o| start_drag(app, g, o, mods));
@@ -727,8 +747,17 @@ fn track_input(app: &mut App, ui: &mut Ui, g: &Grid) {
         }
         app.timeline.drag = None;
     }
-    if r.clicked() && !mods.shift && !mods.command {
-        app.timeline.range = None;
+    if r.clicked() {
+        // A click can begin and end within a single frame.
+        if let (false, Some(pos)) = (app.timeline.pressed, r.interact_pointer_pos()) {
+            press_track(app, g, pos, mods);
+        }
+        if !mods.shift && !mods.command {
+            app.timeline.range = None;
+        }
+    }
+    if !r.is_pointer_button_down_on() {
+        app.timeline.pressed = false;
     }
     if r.double_clicked() {
         if let Some((_, None)) = r.interact_pointer_pos().and_then(|p| hit(app, g, p)) {
@@ -810,10 +839,8 @@ fn start_drag(app: &mut App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) -
     let slide = l.folder || mods.command || (inst.is_some() && l.instances.len() == 1);
     if slide {
         let span = if l.folder { s.span(layer) } else { layer..layer + 1 };
-        let starts: Vec<_> = span
-            .filter(|i| !s.layers[*i].folder && !s.layers[*i].locked)
-            .map(|i| (i, s.layers[i].start))
-            .collect();
+        let starts: Vec<_> =
+            span.filter(|i| !s.layers[*i].folder && !s.layers[*i].locked).map(|i| (i, s.layers[i].start)).collect();
         return (!starts.is_empty()).then(|| Drag::Slide { grab: g.frame(pos.x), starts });
     }
     let Some(i) = inst else { return Some(Drag::Scrub) };
@@ -936,7 +963,6 @@ fn drawing_menu(app: &mut App, ui: &mut Ui) {
 }
 
 fn behaviour_menus(app: &mut App, ui: &mut Ui, idx: usize) {
-
     let l = &app.shot().layers[idx];
     for (label, now, before) in [("Before the first drawing", l.pre, true), ("After the last drawing", l.post, false)] {
         ui.menu_button(label, |ui| {
@@ -1097,7 +1123,8 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
     };
 
     let eye = if l.visible { (Icon::Eye, theme::TEXT) } else { (Icon::EyeOff, theme::DIM.gamma_multiply(0.6)) };
-    if button(ui, square(rect.left() + 17.0, 20.0), "eye", eye.0, false, Some(eye.1), "Show / hide (Shift: only this)") {
+    if button(ui, square(rect.left() + 17.0, 20.0), "eye", eye.0, false, Some(eye.1), "Show / hide (Shift: only this)")
+    {
         let solo = ui.input(|i| i.modifiers.shift);
         app.edit_shot("Show / hide layer", |s, _| {
             if !solo {

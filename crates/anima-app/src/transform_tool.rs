@@ -99,8 +99,12 @@ impl Float {
                 // Pick the arrow closest to the direction on screen.
                 let d = self.handle((x, y), view) - self.handle((-x, -y), view);
                 let a = d.y.atan2(d.x).rem_euclid(std::f32::consts::PI) / (std::f32::consts::PI / 4.0);
-                [CursorIcon::ResizeHorizontal, CursorIcon::ResizeNwSe, CursorIcon::ResizeVertical, CursorIcon::ResizeNeSw]
-                    [a.round() as usize % 4]
+                [
+                    CursorIcon::ResizeHorizontal,
+                    CursorIcon::ResizeNwSe,
+                    CursorIcon::ResizeVertical,
+                    CursorIcon::ResizeNeSw,
+                ][a.round() as usize % 4]
             }
         }
     }

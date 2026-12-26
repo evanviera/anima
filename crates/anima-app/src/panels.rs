@@ -444,7 +444,8 @@ fn brush_row(app: &mut App, ui: &mut Ui, rect: Rect, b: &Arc<Brush>) {
     }
     if let Some(t) = app.library.preview(b) {
         let w = rect.width().min(PREVIEW.0 as f32);
-        let at = Rect::from_center_size(rect.center() + vec2(0.0, 6.0), vec2(w, w * PREVIEW.1 as f32 / PREVIEW.0 as f32));
+        let at =
+            Rect::from_center_size(rect.center() + vec2(0.0, 6.0), vec2(w, w * PREVIEW.1 as f32 / PREVIEW.0 as f32));
         let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
         p.image(t, at, theme::uv(), theme::TEXT.gamma_multiply(if on { 1.0 } else { 0.8 }));
     }

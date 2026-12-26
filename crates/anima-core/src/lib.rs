@@ -3,7 +3,8 @@
 //! * [`image`]   sparse copy-on-write tiled bitmaps
 //! * [`doc`]     project / shot / layer / instance model and timeline edits
 //! * [`brush`]   brush presets and the stroke engine
-//! * [`abr`]     Photoshop `.abr` import
+//! * [`abr`]     Photoshop brushes (`.abr`)
+//! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
 //! * [`file`]    the `.anima` project format
 //!
@@ -12,6 +13,7 @@
 //! on that: they simply hold on to a clone.
 
 pub mod abr;
+mod adobe;
 pub mod blend;
 pub mod brush;
 pub mod color;
@@ -23,6 +25,7 @@ pub mod geom;
 pub mod history;
 pub mod image;
 pub mod mask;
+pub mod psd;
 pub mod render;
 pub mod transform;
 
