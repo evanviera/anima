@@ -1,0 +1,368 @@
+//! Sound while playing and scrubbing. The picture sets the pace: what is heard
+//! is worked out from the same clock that chooses the frames, so the two can
+//! never drift apart.
+
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), path = "system.rs")]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), path = "alsa.rs")]
+mod output;
+
+use crate::app::App;
+use crate::files::workers;
+use anima_core::sound::{Clip, Mix};
+use std::ops::Range;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The sound may be this far off, in seconds, before it jumps to catch up.
+const SLACK: f64 = 0.035;
+/// How long the device is kept open after the last sound.
+const IDLE: Duration = Duration::from_secs(60);
+/// Samples to fade in or out, against clicks.
+const FADE: f32 = 256.0;
+const UNKNOWN: f64 = f64::NEG_INFINITY;
+
+struct Playing {
+    mix: Mix,
+    /// Time in the mix that is heard at `began`.
+    from: f64,
+    part: Range<f64>,
+    looped: bool,
+    began: Instant,
+    /// Seconds since `began` of the next sample. [`UNKNOWN`] at first, so that
+    /// the first samples are put in exactly the right place.
+    clock: f64,
+    gain: f32,
+    ending: bool,
+}
+
+struct State {
+    playing: Option<Playing>,
+    /// Somebody wants the device to be open.
+    wanted: bool,
+    used: Instant,
+    /// Time between handing over a sample and hearing it.
+    delay: f64,
+    error: Option<String>,
+}
+
+impl State {
+    /// The next samples for the device. The first one is heard in `delay`
+    /// seconds from `now`.
+    fn fill(&mut self, now: Instant, delay: f64, rate: u32, out: &mut [[f32; 2]]) {
+        out.fill([0.0; 2]);
+        self.delay += (delay.clamp(0.0, 0.5) - self.delay) * 0.2;
+        let Some(p) = &mut self.playing else { return };
+        self.used = now;
+        let since = match now.checked_duration_since(p.began) {
+            Some(d) => d.as_secs_f64(),
+            None => -(p.began - now).as_secs_f64(),
+        };
+        let want = since + delay;
+        if (p.clock - want).abs() > SLACK {
+            p.clock = want;
+            p.gain = 0.0;
+        }
+        let stopped = p.ending;
+        let (step, len) = (1.0 / rate as f64, (p.part.end - p.part.start).max(1e-3));
+        let mut done = ((-p.clock / step).ceil().max(0.0) as usize).min(out.len());
+        p.clock += done as f64 * step;
+        // Where the piece is over, counted from here; perhaps much later.
+        let end = match p.looped {
+            true => usize::MAX,
+            false => done + ((p.part.end - p.from - p.clock) / step).ceil().max(0.0) as usize,
+        };
+        while done < out.len() {
+            let mut t = p.from + p.clock;
+            if p.looped {
+                t = p.part.start + (t - p.part.start).rem_euclid(len);
+            }
+            let left = ((p.part.end - t) / step).ceil();
+            if left <= 0.0 && !p.looped {
+                p.ending = true;
+                break;
+            }
+            let n = (left.max(1.0) as usize).min(out.len() - done);
+            p.mix.render(t, rate, &mut out[done..done + n]);
+            p.clock += n as f64 * step;
+            done += n;
+        }
+        for (i, s) in out[..done].iter_mut().enumerate() {
+            let falls = stopped || i.saturating_add(FADE as usize) >= end;
+            p.gain = (p.gain + if falls { -1.0 } else { 1.0 } / FADE).clamp(0.0, 1.0);
+            *s = s.map(|v| v * p.gain);
+        }
+        if p.ending && (p.gain == 0.0 || done < out.len()) {
+            self.playing = None;
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.playing.is_none() && self.used.elapsed() > IDLE
+    }
+}
+
+/// What the program and the sound thread have in common.
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens the device when it is needed and closes it when it is not.
+    fn run(self: &Arc<Self>) {
+        loop {
+            let mut s = self.lock();
+            while !s.wanted {
+                s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
+            }
+            s.wanted = false;
+            s.used = Instant::now();
+            drop(s);
+            let result = output::run(self);
+            let mut s = self.lock();
+            if let Err(e) = result {
+                log::warn!("sound output: {e}");
+                // A device that was unplugged is replaced by the next one.
+                s.wanted = s.playing.is_some() && s.error.is_none();
+                s.error = Some(e);
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+pub struct Speaker {
+    shared: Arc<Shared>,
+    started: bool,
+}
+
+impl Default for Speaker {
+    fn default() -> Self {
+        let state = State { playing: None, wanted: false, used: Instant::now(), delay: 0.03, error: None };
+        Speaker { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new() }), started: false }
+    }
+}
+
+impl Speaker {
+    /// Opens the device, so that it is ready when playback starts.
+    fn warm_up(&mut self) {
+        if !self.started {
+            self.started = true;
+            let shared = self.shared.clone();
+            let thread = std::thread::Builder::new().name("sound".into());
+            if let Err(e) = thread.spawn(move || shared.run()) {
+                log::warn!("sound thread: {e}");
+            }
+        }
+        let mut s = self.shared.lock();
+        s.wanted = true;
+        s.used = Instant::now();
+        drop(s);
+        self.shared.wake.notify_all();
+    }
+
+    /// Starts at `from` seconds. Returns how long it takes until something is
+    /// heard, for the picture to wait.
+    fn play(&mut self, mix: Mix, from: f64, part: Range<f64>, looped: bool) -> f64 {
+        let mut s = self.shared.lock();
+        let delay = s.delay.min(0.2);
+        let began = Instant::now() + Duration::from_secs_f64(delay);
+        s.playing = Some(Playing { mix, from, part, looped, began, clock: UNKNOWN, gain: 0.0, ending: false });
+        s.error = None;
+        drop(s);
+        self.warm_up();
+        delay
+    }
+
+    /// Other sounds, at the same time.
+    fn change(&self, mix: Mix) {
+        if let Some(p) = &mut self.shared.lock().playing {
+            p.mix = mix;
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Some(p) = &mut self.shared.lock().playing {
+            p.ending = true;
+        }
+    }
+}
+
+/// Reads clips in the background, so that they are ready to be heard and seen.
+pub fn prepare(clips: Vec<Arc<Clip>>, ctx: &egui::Context) {
+    for clip in clips.into_iter().filter(|c| c.ready().is_none()) {
+        let ctx = ctx.clone();
+        workers().spawn(move || {
+            clip.audio();
+            ctx.request_repaint();
+        });
+    }
+}
+
+impl App {
+    /// Starts the sound that goes with the player.
+    pub fn play_sound(&mut self) {
+        let Some(p) = &mut self.player else { return };
+        let (mix, from, part) = p.sound(&self.project);
+        if mix.is_empty() {
+            return;
+        }
+        let looped = self.prefs.loop_playback || p.home().is_some();
+        let delay = self.speaker.play(mix, from, part, looped);
+        p.wait(delay);
+    }
+
+    /// After a change to the sounds while they are playing.
+    pub fn refresh_sound(&mut self) {
+        if let Some(p) = &self.player {
+            self.speaker.change(p.sound(&self.project).0);
+        }
+    }
+
+    /// Lets one hear the frame the playhead was dragged to.
+    pub fn scrub_sound(&mut self) {
+        if !self.prefs.scrub_sound || self.player.is_some() {
+            return;
+        }
+        let mix = Mix::shot(&self.project, self.cursor.shot);
+        if mix.is_empty() {
+            return;
+        }
+        let fps = self.project.fps.max(1.0) as f64;
+        let from = self.cursor.frame as f64 / fps;
+        self.speaker.play(mix, from, from..from + (1.0 / fps).max(0.07), false);
+    }
+
+    /// Reads all sounds of the project and opens the device if there are any.
+    pub fn prepare_sounds(&mut self) {
+        let p = &self.project;
+        let all = p.sounds.iter().chain(p.shots.iter().flat_map(|s| &s.sounds));
+        let clips: Vec<Arc<Clip>> = all.map(|s| s.clip.clone()).collect();
+        if !clips.is_empty() {
+            prepare(clips, &self.files.ctx);
+            self.speaker.warm_up();
+        }
+    }
+
+    pub fn report_sound_errors(&mut self) {
+        let error = self.speaker.shared.lock().error.take();
+        if let Some(e) = error {
+            self.error(format!("No sound: {e}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anima_core::sound::Sound;
+    use anima_core::{Instance, Layer, Project};
+
+    /// A second of sound that gets louder and louder.
+    fn ramp() -> Mix {
+        let mut wav = Vec::new();
+        let n = 48_000u32;
+        wav.extend(b"RIFF");
+        wav.extend((36 + n * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(n.to_le_bytes());
+        wav.extend((n * 2).to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((n * 2).to_le_bytes());
+        wav.extend((0..n).flat_map(|i| ((i / 2) as i16).to_le_bytes()));
+        let mut p = Project::new("p", 8, 8, 24.0);
+        p.shot_mut(0).layers = vec![Arc::new(Layer::with_instances("a", 0, vec![Instance::blank(24)]))];
+        p.sounds.push(Sound::new(Arc::new(Clip::new("ramp", wav)), 0));
+        let mix = Mix::project(&p);
+        mix.prepare();
+        mix
+    }
+
+    /// Time in the ramp that a sample comes from.
+    fn time(s: [f32; 2]) -> f64 {
+        s[0] as f64 * 32768.0 / 24_000.0
+    }
+
+    #[test]
+    fn sound_follows_the_clock() {
+        let began = Instant::now();
+        let at = |ms: u64| began + Duration::from_millis(ms);
+        let playing = Playing {
+            mix: ramp(),
+            from: 0.25,
+            part: 0.2..0.8,
+            looped: true,
+            began,
+            clock: UNKNOWN,
+            gain: 0.0,
+            ending: false,
+        };
+        let mut s = State { playing: Some(playing), wanted: false, used: began, delay: 0.0, error: None };
+        let mut out = vec![[0.0; 2]; 480];
+        let mut last = |s: &mut State, ms: u64, delay: f64| {
+            s.fill(at(ms), delay, 48_000, &mut out);
+            time(out[479])
+        };
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 2e-3, "{a} {b}");
+        close(last(&mut s, 0, 0.0), 0.26);
+        close(last(&mut s, 10, 0.0), 0.27);
+        // A little late: no jump. A lot: it catches up.
+        close(last(&mut s, 45, 0.0), 0.28);
+        close(last(&mut s, 200, 0.0), 0.46);
+        // The device needs some time as well.
+        close(last(&mut s, 210, 0.1), 0.57);
+        // Round and round: 0.25 + 0.65 is past the end.
+        close(last(&mut s, 640, 0.0), 0.3);
+        // It ends without a click, and stays silent.
+        s.playing.as_mut().unwrap().ending = true;
+        close(last(&mut s, 650, 0.0), 0.0);
+        assert!(s.playing.is_none());
+    }
+
+    #[test]
+    fn pieces_fade_out_across_buffers() {
+        let began = Instant::now();
+        let part = 0.5..0.52; // two buffers exactly
+        let (clock, gain) = (UNKNOWN, 0.0);
+        let playing = Playing { mix: ramp(), from: 0.5, part, looped: false, began, clock, gain, ending: false };
+        let mut s = State { playing: Some(playing), wanted: false, used: began, delay: 0.0, error: None };
+        let mut heard = Vec::new();
+        for ms in [0, 10, 20] {
+            let mut out = vec![[0.0; 2]; 480];
+            s.fill(began + Duration::from_millis(ms), 0.0, 48_000, &mut out);
+            heard.extend(out);
+        }
+        assert!(s.playing.is_none());
+        let jump = heard.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.003, "a click: {jump}");
+        assert!((time(heard[480]) - 0.51).abs() < 2e-3);
+    }
+
+    #[test]
+    fn a_short_piece_ends_by_itself() {
+        let began = Instant::now() + Duration::from_millis(5);
+        let playing = Playing {
+            mix: ramp(),
+            from: 0.5,
+            part: 0.5..0.52,
+            looped: false,
+            began,
+            clock: UNKNOWN,
+            gain: 1.0,
+            ending: false,
+        };
+        let mut s = State { playing: Some(playing), wanted: false, used: began, delay: 0.0, error: None };
+        let mut out = vec![[0.0; 2]; 1440];
+        s.fill(began - Duration::from_millis(5), 0.0, 48_000, &mut out);
+        assert_eq!(out[230], [0.0; 2], "not yet");
+        assert!((time(out[720]) - 0.51).abs() < 2e-3, "{}", time(out[720]));
+        assert!(out[1199][0].abs() < 0.01, "faded out");
+        assert_eq!(out[1210], [0.0; 2], "over");
+        assert!(s.playing.is_none());
+    }
+}

@@ -69,7 +69,7 @@ fn picture(seed: u32, r: IRect) -> Arc<Image> {
 }
 
 fn job(p: &Project) -> Job {
-    let steps = render::steps(&p.shots[0].layers, 0, None);
+    let steps = render::steps(&p.shots[0].layers, 0, None, &|_| None);
     let paper = p.background.map_or([0.0; 4], |b| [b[0], b[1], b[2], 255].map(|c| c as f32 / 255.0));
     Job { width: p.width, height: p.height, paper, ops: steps.iter().map(Op::from).collect(), ..Default::default() }
 }

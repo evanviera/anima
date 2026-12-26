@@ -2,13 +2,15 @@
 
 use crate::app::App;
 use crate::commands::{self, Cmd};
+use crate::light_table;
+use crate::sounds::{self, Place};
 use crate::theme::{self, Icon};
-use anima_core::{Behavior, BlendMode, Instance, Layer};
+use anima_core::{Behavior, BlendMode, Instance, Layer, Mark};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-const ROW: f32 = 34.0;
+pub const ROW: f32 = 34.0;
 const HEADER: f32 = 246.0;
 const RULER: f32 = 26.0;
 const SHOT: Vec2 = vec2(112.0, 58.0);
@@ -16,7 +18,7 @@ const SHOT: Vec2 = vec2(112.0, 58.0);
 /// What is being dragged. Positions are absolute, so that repeating an edit
 /// with every pointer move gives the same result.
 #[derive(Clone)]
-enum Drag {
+pub enum Drag {
     Scrub,
     /// Right edge of a drawing: its exposure.
     Exposure {
@@ -45,6 +47,12 @@ enum Drag {
     },
     MarkIn,
     MarkOut,
+    /// A sound: its id, the frame it was taken at and where it began.
+    Sound {
+        id: u64,
+        grab: i64,
+        start: i64,
+    },
 }
 
 enum Rename {
@@ -61,8 +69,8 @@ pub struct Timeline {
     pub reveal_frame: bool,
     pub reveal_layer: bool,
     pub reveal_shot: bool,
-    drag: Option<Drag>,
-    drag_id: u64,
+    pub drag: Option<Drag>,
+    pub drag_id: u64,
     /// The current press has been dealt with.
     pressed: bool,
     rename: Option<(Rename, String, bool)>,
@@ -92,12 +100,12 @@ impl App {
         (0..s.layers.len()).rev().filter(|i| s.unfolded(*i)).collect()
     }
 
-    fn rename_layer(&mut self, idx: usize) {
+    pub fn rename_layer(&mut self, idx: usize) {
         let l = &self.shot().layers[idx];
         self.timeline.rename = Some((Rename::Layer(l.id), l.name.clone(), true));
     }
 
-    fn drag_key(&self) -> u64 {
+    pub fn drag_key(&self) -> u64 {
         0xD0_0000_0000 + self.timeline.drag_id
     }
 }
@@ -171,7 +179,11 @@ fn transport(app: &mut App, ui: &mut Ui) {
             separator(ui);
 
             commands::icon(app, ui, Cmd::OnionSkin, Icon::Light, 24.0);
-            ui.menu_button("Light table", |ui| light_table_settings(app, ui));
+            let config =
+                egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let menu = |text: &str| egui::containers::menu::MenuButton::new(text.to_owned()).config(config.clone());
+            menu("Light table").ui(ui, |ui| light_table::settings(app, ui));
+            menu("Flip").ui(ui, |ui| light_table::flip_settings(app, ui));
             separator(ui);
 
             ui.checkbox(&mut app.prefs.auto_create, "Auto new")
@@ -233,31 +245,6 @@ fn set_exposures(app: &mut App, n: u32) {
         Some(r) => r.for_each(|i| l.set_exposure(i, n)),
         None => l.set_all_exposures(n),
     });
-}
-
-fn light_table_settings(app: &mut App, ui: &mut Ui) {
-    let o = &mut app.prefs.onion;
-    ui.set_min_width(230.0);
-    ui.checkbox(&mut o.on, "Show neighbouring drawings");
-    egui::Grid::new("onion").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-        for (label, count, color) in
-            [("Before", &mut o.prev, &mut o.prev_color), ("After", &mut o.next, &mut o.next_color)]
-        {
-            ui.label(label);
-            ui.add(egui::Slider::new(count, 0..=8));
-            ui.color_edit_button_srgb(color);
-            ui.end_row();
-        }
-        ui.label("Opacity");
-        ui.add(egui::Slider::new(&mut o.opacity, 0.05..=1.0).show_value(false));
-        ui.end_row();
-    });
-    ui.checkbox(&mut o.tint, "Colour them");
-    ui.label(
-        egui::RichText::new("The bulb on a layer keeps it on the light table\nwhile you draw on another one.")
-            .small()
-            .weak(),
-    );
 }
 
 // ---- Shots --------------------------------------------------------------------
@@ -386,21 +373,23 @@ fn shot_menu(app: &mut App, ui: &mut Ui) {
 // ---- Tracks -------------------------------------------------------------------
 
 /// Geometry of the track area for one frame.
-struct Grid {
-    rect: Rect,
+pub struct Grid {
+    pub rect: Rect,
     scroll: Vec2,
     cell: f32,
-    rows: Vec<usize>,
+    pub rows: Vec<usize>,
+    /// These have rows below the layers.
+    pub sounds: Vec<Place>,
 }
 
 impl Grid {
-    fn x(&self, frame: f32) -> f32 {
+    pub fn x(&self, frame: f32) -> f32 {
         self.rect.left() + frame * self.cell - self.scroll.x
     }
-    fn y(&self, row: usize) -> f32 {
+    pub fn y(&self, row: usize) -> f32 {
         self.rect.top() + row as f32 * ROW - self.scroll.y
     }
-    fn frame(&self, x: f32) -> i64 {
+    pub fn frame(&self, x: f32) -> i64 {
         ((x - self.rect.left() + self.scroll.x) / self.cell).floor() as i64
     }
     /// Nearest line between two frames.
@@ -426,12 +415,14 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     let body = Rect::from_min_max(pos2(split, ruler.bottom()), area.max);
 
     let rows = app.timeline_rows();
-    navigate(app, ui, area, body, rows.len());
-    let grid = Grid { rect: body, scroll: app.timeline.scroll, cell: app.timeline.cell, rows };
+    let sounds = app.sound_rows();
+    navigate(app, ui, area, body, rows.len() + sounds.len());
+    let grid = Grid { rect: body, scroll: app.timeline.scroll, cell: app.timeline.cell, rows, sounds };
 
     ui.painter().rect_filled(body, 0.0, theme::SUNKEN);
     paint_tracks(app, ui, &grid);
     track_input(app, ui, &grid);
+    sounds::input(app, ui, &grid);
     paint_ruler(app, ui, &grid, ruler);
     headers(app, ui, &grid, heads);
     layer_bar(app, ui, corner);
@@ -583,7 +574,7 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
             }),
             _ => {
                 app.stop();
-                app.go_to_frame(f);
+                scrub_to(app, f);
             }
         }
     }
@@ -592,6 +583,13 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
             commands::item(app, ui, c);
         }
     });
+}
+
+fn scrub_to(app: &mut App, frame: u32) {
+    if frame != app.cursor.frame {
+        app.go_to_frame(frame);
+        app.scrub_sound();
+    }
 }
 
 fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
@@ -667,6 +665,9 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
                     }
                 }
             }
+            if inst.mark != Mark::None {
+                paint_mark(&p, r, inst.mark);
+            }
             if selected {
                 p.rect_filled(r, 3.0, theme::ACCENT.gamma_multiply(0.25));
             }
@@ -675,6 +676,8 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
             }
         }
     }
+
+    sounds::paint(app, ui, g);
 
     // Outside of what plays.
     let shade = Color32::from_black_alpha(70);
@@ -685,6 +688,31 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
     let x = g.x(app.cursor.frame as f32);
     p.rect_filled(Rect::from_x_y_ranges(x..=x + g.cell.max(1.5), y), 0.0, theme::ACCENT.gamma_multiply(0.13));
     p.vline(x, y, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)));
+}
+
+/// Badge in the corner of a drawing: a circle for keys, a triangle for
+/// breakdowns, a dash for in-betweens and a dot for those that need work.
+fn paint_mark(p: &egui::Painter, r: Rect, mark: Mark) {
+    let k = (r.width() / 2.0 - 0.5).clamp(1.5, 5.0);
+    let c = pos2(r.right() - k - 1.0, r.top() + k + 1.0);
+    let edge = Stroke::new(1.0, Color32::from_black_alpha(200));
+    match mark {
+        Mark::None => {}
+        Mark::Key => {
+            p.circle(c, k, Color32::WHITE, edge);
+            p.circle_stroke(c, k * 0.62, Stroke::new(1.3, theme::DANGER));
+        }
+        Mark::Breakdown => {
+            let points = [(0.0, -1.0), (1.0, 0.8), (-1.0, 0.8)].map(|(x, y)| c + vec2(x, y) * k);
+            p.add(egui::Shape::convex_polygon(points.to_vec(), Color32::from_rgb(110, 180, 250), edge));
+        }
+        Mark::Inbetween => {
+            p.rect(Rect::from_center_size(c, vec2(k * 2.0, 3.5)), 1.0, Color32::WHITE, edge, StrokeKind::Outside);
+        }
+        Mark::Fix => {
+            p.circle(c, k, theme::DANGER, edge);
+        }
+    }
 }
 
 /// Shows what the layer does before its first and after its last drawing.
@@ -910,7 +938,7 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
                 let from = s.layer_mut(layer);
                 let mut at = gap;
                 let moved: Vec<Instance> = if mods.alt {
-                    from.instances[range].iter().map(|i| Instance::new(i.image.clone(), i.len)).collect()
+                    from.instances[range].iter().map(Instance::copy).collect()
                 } else {
                     let n = range.clone().count();
                     if to == layer && gap > *range.end() {
@@ -928,7 +956,7 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
                 *c = anima_core::history::Cursor { layer: to, frame: l.head(at), ..*c };
             });
         }
-        Some(Drag::Scrub) => app.go_to_frame(g.frame(pos.x).clamp(0, 99_999) as u32),
+        Some(Drag::Scrub) => scrub_to(app, g.frame(pos.x).clamp(0, 99_999) as u32),
         _ => {}
     }
 }
@@ -937,10 +965,16 @@ fn drawing_menu(app: &mut App, ui: &mut Ui) {
     if app.layer().folder {
         return layer_menu(app, ui, app.cursor.layer);
     }
-    for c in [Cmd::NewDrawing, Cmd::DuplicateDrawing, Cmd::SplitDrawing] {
+    for c in [Cmd::NewDrawing, Cmd::InsertDrawing, Cmd::DuplicateDrawing, Cmd::SplitDrawing] {
         commands::item(app, ui, c);
     }
     ui.separator();
+    ui.menu_button("Mark as", |ui| {
+        for m in [Mark::Key, Mark::Breakdown, Mark::Inbetween, Mark::Fix] {
+            commands::item(app, ui, Cmd::MarkAs(m));
+        }
+        ui.weak("The same again takes the mark away");
+    });
     for c in [Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::Clear] {
         commands::item(app, ui, c);
     }
@@ -1069,6 +1103,8 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
         }
     }
 
+    sounds::headers(app, ui, g, area);
+
     // Reordering.
     let Some(Drag::Layer { from }) = app.timeline.drag else { return };
     let Some(pos) = ui.input(|i| i.pointer.latest_pos()) else { return };
@@ -1127,22 +1163,11 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
     {
         let solo = ui.input(|i| i.modifiers.shift);
         app.edit_shot("Show / hide layer", |s, _| {
-            if !solo {
-                let l = s.layer_mut(idx);
-                l.visible = !l.visible;
-                return;
+            if solo {
+                return crate::app::show_only(s, idx);
             }
-            // Everything but this layer and the folders around it.
-            let mut keep: Vec<usize> = s.span(idx).collect();
-            let mut at = idx;
-            while let Some(p) = s.parent(at) {
-                keep.push(p);
-                at = p;
-            }
-            let others: Vec<usize> = (0..s.layers.len()).filter(|i| !keep.contains(i)).collect();
-            let hide = others.iter().any(|i| s.layers[*i].visible);
-            others.iter().for_each(|i| s.layer_mut(*i).visible = !hide);
-            keep.iter().for_each(|i| s.layer_mut(*i).visible = true);
+            let l = s.layer_mut(idx);
+            l.visible = !l.visible;
         });
     }
 
@@ -1150,6 +1175,10 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
     if l.clip {
         Icon::Clip.paint(&p, square(x + 6.0, 14.0), theme::ACCENT);
         x += 16.0;
+    }
+    if l.coloring.is_some() {
+        Icon::Fill.paint(&p, square(x + 7.0, 15.0), theme::ACCENT);
+        x += 18.0;
     }
     if l.folder {
         let icon = if l.open { Icon::FolderOpen } else { Icon::Folder };
@@ -1224,6 +1253,13 @@ fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
     }
     commands::item(app, ui, Cmd::MergeDown);
     commands::item(app, ui, Cmd::ClipLayer);
+    commands::item(app, ui, Cmd::SoloLayer);
+    ui.separator();
+    if app.shot().layers[idx].coloring.is_some() {
+        colouring_menu(app, ui, idx);
+    } else {
+        commands::item(app, ui, Cmd::NewColorLayer);
+    }
     ui.separator();
     if !folder {
         behaviour_menus(app, ui, idx);
@@ -1243,4 +1279,30 @@ fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
             }
         }
     });
+}
+
+/// For layers that colour in lines.
+fn colouring_menu(app: &mut App, ui: &mut Ui, idx: usize) {
+    commands::item(app, ui, Cmd::CarryColors);
+    ui.menu_button("Lines from", |ui| {
+        let shot = app.project.shots[app.cursor.shot].clone();
+        let now = shot.layers[idx].coloring.as_ref().map_or(Vec::new(), |c| c.lines.clone());
+        for l in shot.layers.iter().rev().filter(|l| l.coloring.is_none()) {
+            let mut on = now.contains(&l.id);
+            if ui.checkbox(&mut on, &l.name).changed() {
+                app.edit_layer("Choose lines", idx, |c| {
+                    if let Some(c) = &mut c.coloring {
+                        c.lines.retain(|i| *i != l.id);
+                        c.lines.extend(on.then_some(l.id));
+                    }
+                });
+            }
+        }
+    });
+    let tip = "Keeps the colours as they are now, as drawings to paint on";
+    if ui.button("Turn into a normal layer").on_hover_text(tip).clicked() {
+        let canvas = app.project.canvas();
+        app.edit_shot("Turn into a normal layer", |s, _| s.bake_coloring(idx, canvas));
+        ui.close();
+    }
 }

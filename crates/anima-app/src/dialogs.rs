@@ -1,10 +1,9 @@
 //! Modal dialogs.
 
 use crate::app::App;
-use crate::commands::TABLE;
 use crate::files::{Pick, PickKind};
 use crate::prefs::NewProject;
-use crate::theme;
+use crate::{shortcuts, theme};
 use anima_core::export::{self, Progress, Range};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -67,7 +66,7 @@ pub enum Dialog {
     Export(Export),
     Unsaved(After),
     Recover(Vec<PathBuf>),
-    Shortcuts,
+    Shortcuts(shortcuts::Editor),
     /// A report to read, such as what an import had to leave out.
     Notes {
         title: String,
@@ -96,7 +95,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Export(e) => export_dialog(ui, e, app),
             Dialog::Unsaved(after) => unsaved(ui, after),
             Dialog::Recover(files) => recover(ui, files),
-            Dialog::Shortcuts => shortcuts(ui),
+            Dialog::Shortcuts(e) => match shortcuts::show(ui, e, app) {
+                true => Outcome::Close,
+                false => Outcome::Stay,
+            },
             Dialog::Notes { title, lines } => notes(ui, title, lines),
         }
     });
@@ -383,69 +385,6 @@ fn recover(ui: &mut Ui, files: &[PathBuf]) -> Outcome {
         out = Outcome::Close;
     }
     out
-}
-
-fn shortcuts(ui: &mut Ui) -> Outcome {
-    ui.heading("Keyboard and mouse");
-    ui.set_min_width(760.0);
-    egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-        ui.columns(3, |cols| {
-            for (i, (section, list)) in TABLE.iter().enumerate() {
-                let ui = &mut cols[[0, 0, 1, 1, 2, 0, 2][i]];
-                theme::title(ui, section);
-                egui::Grid::new(*section).num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                    for (cmd, label, keys) in *list {
-                        if keys.is_empty() {
-                            continue;
-                        }
-                        ui.label(RichText::new(cmd.shortcut(ui.ctx())).monospace().size(11.0).color(theme::ACCENT));
-                        ui.label(RichText::new(*label).size(11.5));
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(8.0);
-            }
-            let ui = &mut cols[2];
-            theme::title(ui, "On the canvas");
-            egui::Grid::new("mouse").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                for (key, what) in [
-                    ("Right button", "Erase with the current brush"),
-                    ("Shift + click", "Straight line from the last stroke"),
-                    ("Alt", "Pick a colour"),
-                    ("Wheel", "Zoom"),
-                    ("Space + drag", "Pan"),
-                    ("Ctrl + Space", "Zoom by dragging"),
-                    ("R + drag", "Rotate the paper"),
-                ] {
-                    ui.label(RichText::new(key).monospace().size(11.0).color(theme::ACCENT));
-                    ui.label(RichText::new(what).size(11.5));
-                    ui.end_row();
-                }
-            });
-            ui.add_space(8.0);
-            theme::title(ui, "In the timeline");
-            egui::Grid::new("timeline").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                for (key, what) in [
-                    ("Drag an edge", "Change how long a drawing is held"),
-                    ("Alt + edge", "Move only the cut"),
-                    ("Drag a drawing", "Reorder it, or move it to another layer"),
-                    ("Alt + drag", "Copy it there"),
-                    ("Ctrl + drag", "Move the whole layer in time"),
-                    ("Shift + click", "Select several drawings"),
-                    ("Ctrl + wheel", "Zoom the timeline"),
-                ] {
-                    ui.label(RichText::new(key).monospace().size(11.0).color(theme::ACCENT));
-                    ui.label(RichText::new(what).size(11.5));
-                    ui.end_row();
-                }
-            });
-        });
-    });
-    if ui.button("Close").clicked() {
-        Outcome::Close
-    } else {
-        Outcome::Stay
-    }
 }
 
 fn notes(ui: &mut Ui, title: &str, lines: &[String]) -> Outcome {

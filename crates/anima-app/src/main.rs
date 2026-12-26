@@ -1,15 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod canvas;
+mod colors;
 mod commands;
 mod dialogs;
 mod files;
+mod flip;
 mod gpu;
+mod keys;
 mod library;
+mod light_table;
 mod panels;
+mod pegs;
 mod player;
 mod prefs;
+mod repeat;
+mod shortcuts;
+mod sounds;
 mod tablet;
 mod theme;
 mod thumbs;
@@ -31,7 +40,7 @@ fn main() -> eframe::Result {
                 return Ok(());
             }
             Some("--help" | "-h") => {
-                println!("Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr and picture files.");
+                println!("Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr, picture and sound files.");
                 return Ok(());
             }
             _ => open.push(std::path::absolute(&arg).unwrap_or(arg.into())),

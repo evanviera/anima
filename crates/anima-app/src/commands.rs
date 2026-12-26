@@ -1,7 +1,9 @@
 //! Every command in one table: menus, buttons, tooltips and shortcuts are all
 //! generated from it.
 
-use crate::app::{App, Tool};
+use crate::app::{App, Form, Tool};
+use crate::keys::{self, Keymap};
+use anima_core::{Mark, StrokeMode};
 use egui::{Key, KeyboardShortcut, Modifiers};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -14,12 +16,14 @@ pub enum Cmd {
     ImportPictures,
     ImportPhotoshop,
     ImportTvpaint,
+    ImportSound,
     ImportBrushes,
     ProjectSettings,
     Quit,
 
     Undo,
     Redo,
+    Repeat,
     Cut,
     Copy,
     Paste,
@@ -27,44 +31,67 @@ pub enum Cmd {
     SelectAll,
     Deselect,
     InvertSelection,
+    CopyToSpare,
+    SwapSpare,
     Confirm,
     Cancel,
 
     Use(Tool),
+    /// A shape, and whether it is filled.
+    Shape(Form, bool),
+    Mode(StrokeMode),
     Bigger,
     Smaller,
     SwapColors,
+    BrushFromDrawing,
 
     NewDrawing,
+    InsertDrawing,
     DuplicateDrawing,
     SplitDrawing,
     DeleteDrawing,
     RemoveDrawing,
     Longer,
     Shorter,
+    MarkAs(Mark),
     PrevDrawing,
     NextDrawing,
+    PrevKey,
+    NextKey,
+    SelectBack,
+    SelectForward,
     PrevFrame,
     NextFrame,
     FirstFrame,
     LastFrame,
     Play,
+    PreviewAround,
     OnionSkin,
+    MovePegs,
     MarkIn,
     MarkOut,
     ClearMarks,
 
     NewLayer,
+    NewColorLayer,
+    CarryColors,
     NewFolder,
     GroupLayer,
     DuplicateLayer,
     DeleteLayer,
+    RenameLayer,
     SplitLayer,
     MergeDown,
     ClipLayer,
     ToggleLayer,
+    SoloLayer,
+    ShowAllLayers,
+    LayerLight,
     LayerUp,
     LayerDown,
+    MoveLayerUp,
+    MoveLayerDown,
+    PickLayer,
 
     NewShot,
     DuplicateShot,
@@ -78,9 +105,17 @@ pub enum Cmd {
     ZoomIn,
     ZoomOut,
     FlipView,
+    RotateLeft,
+    RotateRight,
     ResetRotation,
     HidePanels,
     Shortcuts,
+
+    // These work while the key is held down.
+    Flip,
+    Pan,
+    Zoom,
+    Rotate,
 }
 
 const N: Modifiers = Modifiers::NONE;
@@ -109,6 +144,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (ImportPictures, "Import pictures as a layer…", &[k(C, Key::I)]),
             (ImportPhotoshop, "Import Photoshop file as layers…", &[]),
             (ImportTvpaint, "Import TVPaint project…", &[]),
+            (ImportSound, "Import sound…", &[]),
             (ImportBrushes, "Import Photoshop brushes…", &[]),
             (ProjectSettings, "Project settings…", &[]),
             (Quit, "Quit", &[k(C, Key::Q)]),
@@ -119,13 +155,16 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
         &[
             (Undo, "Undo", &[k(C, Key::Z)]),
             (Redo, "Redo", &[k(CS, Key::Z), k(C, Key::Y)]),
+            (Repeat, "Repeat last action", &[k(N, Key::Enter)]),
             (Cut, "Cut", &[k(C, Key::X)]),
             (Copy, "Copy", &[k(C, Key::C)]),
             (Paste, "Paste", &[k(C, Key::V)]),
-            (Clear, "Clear", &[k(N, Key::Delete), k(N, Key::Backspace)]),
+            (Clear, "Clear drawing or selection", &[k(N, Key::Delete), k(N, Key::Backspace)]),
             (SelectAll, "Select all", &[k(C, Key::A)]),
             (Deselect, "Deselect", &[k(C, Key::D)]),
             (InvertSelection, "Invert selection", &[k(CS, Key::I)]),
+            (CopyToSpare, "Copy drawing to the spare page", &[k(S, Key::J)]),
+            (SwapSpare, "Swap drawing with the spare page", &[k(N, Key::J)]),
             (Confirm, "Apply transform", &[]),
             (Cancel, "Cancel", &[k(N, Key::Escape)]),
         ],
@@ -135,55 +174,79 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
         &[
             (Use(Tool::Brush), "Brush", &[k(N, Key::B)]),
             (Use(Tool::Eraser), "Eraser", &[k(N, Key::E)]),
+            (Use(Tool::Smudge), "Smudge", &[k(N, Key::S)]),
             (Use(Tool::Line), "Line", &[k(N, Key::U)]),
+            (Use(Tool::Shape), "Shape", &[k(N, Key::A)]),
             (Use(Tool::Fill), "Fill", &[k(N, Key::G)]),
             (Use(Tool::Picker), "Colour picker (hold Alt)", &[k(N, Key::I)]),
             (Use(Tool::Rect), "Rectangle selection", &[k(N, Key::M)]),
             (Use(Tool::Lasso), "Lasso selection", &[k(N, Key::L)]),
             (Use(Tool::Transform), "Move and transform", &[k(N, Key::V)]),
-            (Use(Tool::Hand), "Pan (hold Space)", &[k(N, Key::H)]),
+            (Use(Tool::Pegs), "Shift and trace", &[k(N, Key::Q)]),
+            (Use(Tool::Hand), "Pan", &[k(N, Key::H)]),
             (Bigger, "Bigger brush", &[k(N, Key::CloseBracket)]),
             (Smaller, "Smaller brush", &[k(N, Key::OpenBracket)]),
             (SwapColors, "Swap colours", &[k(N, Key::X)]),
+            (BrushFromDrawing, "Brush from drawing or selection", &[k(C, Key::B)]),
         ],
     ),
     (
         "Animation",
         &[
             (NewDrawing, "New drawing", &[k(N, Key::N)]),
+            (InsertDrawing, "Insert a drawing before this one", &[k(S, Key::N)]),
             (DuplicateDrawing, "Duplicate drawing", &[k(N, Key::D)]),
             (SplitDrawing, "Split drawing here", &[k(N, Key::K)]),
             (DeleteDrawing, "Delete drawing, keep timing", &[k(S, Key::Delete), k(S, Key::Backspace)]),
             (RemoveDrawing, "Delete drawing, close gap", &[k(C, Key::Delete), k(C, Key::Backspace)]),
-            (Longer, "Hold one frame longer", &[k(N, Key::Equals), k(N, Key::Plus), k(S, Key::Plus)]),
+            (Longer, "Hold one frame longer", &[k(N, Key::Equals), k(N, Key::Plus)]),
             (Shorter, "Hold one frame shorter", &[k(N, Key::Minus)]),
+            (MarkAs(Mark::Key), "Mark as key", &[k(N, Key::Num1)]),
+            (MarkAs(Mark::Breakdown), "Mark as breakdown", &[k(N, Key::Num2)]),
+            (MarkAs(Mark::Inbetween), "Mark as in-between", &[k(N, Key::Num3)]),
+            (MarkAs(Mark::Fix), "Mark to fix", &[k(N, Key::Num4)]),
             (PrevDrawing, "Previous drawing", &[k(N, Key::Comma)]),
             (NextDrawing, "Next drawing", &[k(N, Key::Period)]),
+            (PrevKey, "Previous key", &[k(S, Key::Comma)]),
+            (NextKey, "Next key", &[k(S, Key::Period)]),
+            (SelectBack, "Select one more drawing to the left", &[k(S, Key::ArrowLeft)]),
+            (SelectForward, "Select one more drawing to the right", &[k(S, Key::ArrowRight)]),
             (PrevFrame, "Previous frame", &[k(N, Key::ArrowLeft)]),
             (NextFrame, "Next frame", &[k(N, Key::ArrowRight)]),
             (FirstFrame, "First frame", &[k(N, Key::Home)]),
             (LastFrame, "Last frame", &[k(N, Key::End)]),
-            (Play, "Play / stop", &[k(N, Key::Enter)]),
+            (Play, "Play / stop", &[k(N, Key::P), k(S, Key::Space)]),
+            (PreviewAround, "Play the drawings around this one", &[k(N, Key::W)]),
             (OnionSkin, "Light table (onion skin)", &[k(N, Key::O)]),
+            (MovePegs, "Use shifted light table drawings", &[k(S, Key::Q)]),
             (MarkIn, "Mark in", &[k(S, Key::I)]),
             (MarkOut, "Mark out", &[k(S, Key::O)]),
-            (ClearMarks, "Clear marks", &[k(S, Key::X)]),
+            (ClearMarks, "Clear in and out", &[k(S, Key::X)]),
         ],
     ),
     (
         "Layer",
         &[
             (NewLayer, "New layer", &[k(CS, Key::N)]),
+            (NewColorLayer, "New colour layer for these lines", &[]),
+            (CarryColors, "Carry colour marks to the next drawings", &[]),
             (NewFolder, "New folder", &[]),
             (GroupLayer, "Put layer in a folder", &[k(C, Key::G)]),
             (DuplicateLayer, "Duplicate layer", &[k(C, Key::J)]),
             (DeleteLayer, "Delete layer", &[k(CS, Key::Delete), k(CS, Key::Backspace)]),
+            (RenameLayer, "Rename layer", &[k(C, Key::R)]),
             (SplitLayer, "Split layer here", &[k(S, Key::K)]),
             (MergeDown, "Merge down / flatten folder", &[k(C, Key::E)]),
             (ClipLayer, "Clip to layer below", &[k(CS, Key::G)]),
             (ToggleLayer, "Show / hide layer", &[k(S, Key::H)]),
+            (SoloLayer, "Show only this layer", &[]),
+            (ShowAllLayers, "Show all layers", &[]),
+            (LayerLight, "Keep layer on the light table", &[k(C, Key::L)]),
             (LayerUp, "Layer above", &[k(N, Key::ArrowUp)]),
             (LayerDown, "Layer below", &[k(N, Key::ArrowDown)]),
+            (MoveLayerUp, "Move layer up", &[k(C, Key::ArrowUp)]),
+            (MoveLayerDown, "Move layer down", &[k(C, Key::ArrowDown)]),
+            (PickLayer, "Go to the layer under the pointer", &[k(S, Key::V)]),
         ],
     ),
     (
@@ -202,37 +265,66 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
         &[
             (FitView, "Fit in window", &[k(C, Key::Num0)]),
             (ActualSize, "Actual pixels", &[k(C, Key::Num1)]),
-            (ZoomIn, "Zoom in", &[k(C, Key::Equals), k(C, Key::Plus), k(CS, Key::Plus)]),
+            (ZoomIn, "Zoom in", &[k(C, Key::Equals), k(C, Key::Plus)]),
             (ZoomOut, "Zoom out", &[k(C, Key::Minus)]),
             (FlipView, "Flip view", &[k(N, Key::F)]),
+            (RotateLeft, "Turn left by 15°", &[k(S, Key::PageDown)]),
+            (RotateRight, "Turn right by 15°", &[k(S, Key::PageUp)]),
             (ResetRotation, "Reset rotation", &[k(S, Key::R)]),
             (HidePanels, "Hide panels", &[k(N, Key::Tab)]),
-            (Shortcuts, "Keyboard shortcuts", &[k(N, Key::F1)]),
+            (Shortcuts, "Keyboard shortcuts…", &[k(N, Key::F1)]),
+        ],
+    ),
+    (
+        HELD,
+        &[
+            (Flip, "Flip: tap, or hold and move the pen", &[k(N, Key::Z)]),
+            (Pan, "Pan", &[k(N, Key::Space)]),
+            (Zoom, "Zoom by dragging", &[k(C, Key::Space)]),
+            (Rotate, "Rotate the paper", &[k(N, Key::R)]),
+        ],
+    ),
+    (
+        PAINT,
+        &[
+            (Mode(StrokeMode::Color), "Paint normally", &[k(N, Key::F2)]),
+            (Mode(StrokeMode::Behind), "Paint behind", &[k(N, Key::F3)]),
+            (Mode(StrokeMode::Erase), "Paint: erase", &[k(N, Key::F4)]),
+            (Mode(StrokeMode::Shade), "Paint: shade", &[k(N, Key::F5)]),
+            (Mode(StrokeMode::Light), "Paint: light", &[k(N, Key::F6)]),
+            (Mode(StrokeMode::Recolor), "Paint: recolour", &[k(N, Key::F7)]),
+            (Mode(StrokeMode::Smudge), "Paint: smudge", &[k(N, Key::F8)]),
+            (Shape(Form::Free, true), "Filled freehand shape", &[]),
+            (Shape(Form::Free, false), "Closed freehand line", &[]),
+            (Shape(Form::Rect, true), "Filled rectangle", &[]),
+            (Shape(Form::Rect, false), "Rectangle", &[]),
+            (Shape(Form::Ellipse, true), "Filled ellipse", &[]),
+            (Shape(Form::Ellipse, false), "Ellipse", &[]),
         ],
     ),
 ];
+
+/// Sections without a menu: the first needs a key, the second is in the
+/// options of the tools.
+pub const HELD: &str = "Hold the key";
+pub const PAINT: &str = "Paint modes and shapes";
 
 fn all() -> impl Iterator<Item = &'static (Cmd, &'static str, &'static [KeyboardShortcut])> {
     TABLE.iter().flat_map(|(_, list)| list.iter())
 }
 
 impl Cmd {
+    /// Name in the preferences file.
+    pub fn id(self) -> String {
+        format!("{self:?}")
+    }
+
     pub fn label(self) -> &'static str {
         all().find(|e| e.0 == self).map_or("", |e| e.1)
     }
 
     pub fn shortcut(self, ctx: &egui::Context) -> String {
-        let Some(k) = all().find(|e| e.0 == self).and_then(|e| e.2.first()) else { return String::new() };
-        let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-        let names = if mac { egui::ModifierNames::SYMBOLS } else { egui::ModifierNames::NAMES };
-        let modifiers = names.format(&k.modifiers, mac);
-        let glue = if modifiers.is_empty() || mac { "" } else { "+" };
-        // The fonts have no arrows for these.
-        let key = match k.logical_key {
-            key @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) => key.name(),
-            key => key.symbol_or_name(),
-        };
-        format!("{modifiers}{glue}{key}")
+        Keymap::get(ctx).of(self).first().map_or(String::new(), |k| keys::shown(k, ctx))
     }
 
     /// Label plus shortcut, for tooltips.
@@ -254,13 +346,24 @@ impl Cmd {
                 | Shorter
                 | PrevDrawing
                 | NextDrawing
+                | PrevKey
+                | NextKey
+                | SelectBack
+                | SelectForward
                 | PrevFrame
                 | NextFrame
                 | LayerUp
                 | LayerDown
+                | RotateLeft
+                | RotateRight
                 | ZoomIn
                 | ZoomOut
         )
+    }
+
+    /// Held keys are looked at where they matter instead of being run.
+    pub fn is_held(self) -> bool {
+        matches!(self, Flip | Pan | Zoom | Rotate)
     }
 }
 
@@ -269,21 +372,22 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Cmd> {
     if ctx.egui_wants_keyboard_input() {
         return Vec::new();
     }
-    let find = |key: Key, m: Modifiers| {
-        all().find(|e| e.2.iter().any(|s| s.logical_key == key && m.matches_exact(s.modifiers))).map(|e| e.0)
-    };
+    let map = Keymap::get(ctx);
     ctx.input(|i| {
         i.events
             .iter()
             .filter_map(|e| match e {
-                egui::Event::Copy => Some(Copy),
-                egui::Event::Cut => Some(Cut),
-                egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(Paste),
+                egui::Event::Copy => map.find(Key::C, C).or(Some(Copy)),
+                // Windows turns Shift + Delete into this as well.
+                egui::Event::Cut if i.modifiers.shift && !i.modifiers.command => map.find(Key::Delete, S),
+                egui::Event::Cut => map.find(Key::X, C).or(Some(Cut)),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => map.find(Key::V, C).or(Some(Paste)),
                 egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => {
-                    find(*key, *modifiers).filter(|c| !repeat || c.repeats())
+                    map.find(*key, *modifiers).filter(|c| !repeat || c.repeats())
                 }
                 _ => None,
             })
+            .filter(|c| !c.is_held())
             .collect()
     })
 }
@@ -306,23 +410,5 @@ pub fn icon(app: &mut App, ui: &mut egui::Ui, cmd: Cmd, icon: crate::theme::Icon
     let r = ui.add_enabled_ui(enabled, |ui| crate::theme::icon_button(ui, icon, size, on, &tip)).inner;
     if r.clicked() {
         app.run(cmd, ui.ctx());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shortcuts_are_unique() {
-        let mut seen: Vec<(KeyboardShortcut, Cmd)> = Vec::new();
-        for (cmd, _, keys) in all() {
-            for key in *keys {
-                if let Some((_, other)) = seen.iter().find(|(k, _)| k == key) {
-                    panic!("{key:?} is used by {other:?} and {cmd:?}");
-                }
-                seen.push((*key, *cmd));
-            }
-        }
     }
 }

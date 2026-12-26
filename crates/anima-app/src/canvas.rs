@@ -1,14 +1,17 @@
 //! The drawing area: view navigation, pen input, painting and overlays.
 
-use crate::app::{App, Prepare, Target, Tool};
+use crate::app::{App, Form, Target, Tool};
+use crate::commands::Cmd;
 use crate::gpu::{CanvasCallback, DrawItem, Job, Op, ViewUniform};
+use crate::keys::Keymap;
+use crate::repeat::{stroke_label, Action};
 use crate::theme;
-use crate::transform_tool::{self, Float, Grab};
+use crate::transform_tool::{Float, Grab};
+use anima_core::brush::Path;
 use anima_core::color::unpremultiply;
-use anima_core::fill::{flood, FillOptions};
 use anima_core::geom::Affine;
 use anima_core::render::{self, Step};
-use anima_core::{BlendMode, IRect, Image, InputSample, Mask, Stroke, StrokeMode, StrokeParams};
+use anima_core::{BlendMode, IRect, Image, InputSample, Mask, Stroke};
 use egui::{pos2, vec2, Color32, CursorIcon, Key, PointerButton, Pos2, Rect, Shape, Vec2};
 use std::sync::Arc;
 
@@ -51,18 +54,54 @@ struct Painting {
     stroke: Stroke,
     target: Target,
     image: Arc<Image>,
-    label: &'static str,
+    /// Whose brush it is painted with.
+    tool: Tool,
+    erase: bool,
     changed: bool,
     last: (f32, f32),
 }
 
-/// A straight line that follows the pointer until it is released.
+/// A straight line or a shape that follows the pointer until it is released.
 struct Ruled {
+    /// None for a line.
+    shape: Option<(Form, bool)>,
     from: (f32, f32),
     to: (f32, f32),
+    /// `from` is the middle and not a corner.
+    centered: bool,
+    /// The way of the pointer, for freehand shapes.
+    points: Vec<(f32, f32)>,
+    erase: bool,
+    seed: u64,
     target: Target,
     image: Arc<Image>,
-    params: StrokeParams,
+}
+
+impl Ruled {
+    fn action(&self) -> Option<Action> {
+        let Some((form, filled)) = self.shape else {
+            let path = Path::line([self.from, self.to]);
+            return Some(Action::Stroke { path, tool: Tool::Line, erase: self.erase });
+        };
+        let (b, d) = (self.to, (self.to.0 - self.from.0, self.to.1 - self.from.1));
+        let a = if self.centered { (self.from.0 - d.0, self.from.1 - d.1) } else { self.from };
+        let points = match form {
+            Form::Free => self.points.clone(),
+            Form::Rect => {
+                let (a, b) = ((a.0.round(), a.1.round()), (b.0.round(), b.1.round()));
+                vec![a, (b.0, a.1), b, (a.0, b.1)]
+            }
+            Form::Ellipse => {
+                let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let (rx, ry) = ((b.0 - a.0) / 2.0, (b.1 - a.1) / 2.0);
+                let n = (rx.abs().max(ry.abs()) as usize).clamp(24, 720);
+                let at = |i: usize| (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+                (0..n).map(at).map(|(sin, cos)| (cx + rx * cos, cy + ry * sin)).collect()
+            }
+        };
+        let flat = form != Form::Free && (d.0.abs() < 1.0 || d.1.abs() < 1.0);
+        (points.len() > 2 && !flat).then_some(Action::Shape { points, filled, erase: self.erase })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,12 +116,27 @@ enum Gesture {
     Paint(Box<Painting>),
     Ruled(Box<Ruled>),
     Pan,
-    Zoom { start: Pos2, zoom: f32 },
-    Rotate { start: f32, rot: f32 },
+    Zoom {
+        start: Pos2,
+        zoom: f32,
+    },
+    Rotate {
+        start: f32,
+        rot: f32,
+    },
     Pick,
-    Rect { from: (f32, f32), to: (f32, f32), how: Combine },
-    Lasso { points: Vec<(f32, f32)>, how: Combine },
+    Rect {
+        from: (f32, f32),
+        to: (f32, f32),
+        how: Combine,
+    },
+    Lasso {
+        points: Vec<(f32, f32)>,
+        how: Combine,
+    },
     Transform(Grab),
+    /// A drawing on the light table, by its id.
+    Peg(u64, Grab),
 }
 
 pub struct Canvas {
@@ -126,6 +180,12 @@ impl Canvas {
         !matches!(self.gesture, Gesture::None)
     }
 
+    /// Every stroke of a brush with random variations looks different.
+    pub fn next_seed(&mut self) -> u64 {
+        self.strokes += 1;
+        self.strokes
+    }
+
     /// There is a transform or paste that has not been applied yet.
     pub fn touched(&self) -> bool {
         self.float.as_ref().is_some_and(|f| f.touched)
@@ -159,6 +219,12 @@ impl Canvas {
         let rot = (rot + PI).rem_euclid(TAU) - PI;
         // Snap to upright.
         self.view.rot = if rot.abs() < 0.035 { 0.0 } else { rot };
+    }
+
+    /// Turns the paper on screen, clockwise.
+    pub fn turn(&mut self, degrees: f32) {
+        let by = degrees.to_radians();
+        self.rotate_to(self.view.rot + if self.view.flip { -by } else { by });
     }
 
     fn pan_by(&mut self, delta: Vec2, ppp: f32) {
@@ -233,138 +299,66 @@ struct Keys {
     shift: bool,
     alt: bool,
     ctrl: bool,
-    space: bool,
+    /// Keys that are held down for this.
+    pan: bool,
+    zoom: bool,
     rotate: bool,
 }
 
 impl App {
-    fn stroke_params(&mut self, erase: bool) -> StrokeParams {
-        self.canvas.strokes += 1;
-        let l = self.layer();
-        let mode = match self.mode {
-            _ if erase => StrokeMode::Erase,
-            StrokeMode::Color | StrokeMode::Behind if l.alpha_lock => StrokeMode::Recolor,
-            m => m,
-        };
-        StrokeParams {
-            color: self.prefs.fg,
-            background: self.prefs.bg,
-            mode,
-            clip: self.project.canvas(),
-            selection: self.selection.as_ref().map(|s| s.mask.clone()),
-            seed: self.canvas.strokes,
-        }
-    }
-
-    /// The target drawing, or a message for the user.
-    fn paint_target(&mut self, erase: bool) -> Option<Target> {
-        match self.target() {
-            Ok(_) if erase && self.layer().alpha_lock => {
-                self.toast("Transparency is locked on this layer, so nothing can be erased");
-                None
-            }
-            Ok(t) if erase && t.prepare == Prepare::NewDrawing && t.image.is_blank() => None,
-            Ok(t) => Some(t),
-            Err(e) => {
-                self.toast(e);
-                None
-            }
-        }
-    }
-
     fn begin_stroke(&mut self, m: &Move, erase: bool, keys: Keys) {
         let Some(target) = self.paint_target(erase) else { return };
-        let params = self.stroke_params(erase);
-        let at = (m.sample.x, m.sample.y);
-        if self.tool == Tool::Line && !erase {
-            let image = target.image.clone();
-            self.canvas.gesture = Gesture::Ruled(Box::new(Ruled { from: at, to: at, target, image, params }));
-            self.redraw_ruled();
-            return;
-        }
-        let brush = if erase && self.tool != Tool::Eraser && m.eraser { &self.eraser } else { self.active_brush() };
-        let mut stroke = Stroke::new(brush, params, target.image.clone());
+        let tool = if m.eraser { Tool::Eraser } else { self.tool };
+        let seed = self.canvas.next_seed();
+        let params = self.stroke_params(tool, erase, seed);
+        let mut stroke = Stroke::new(self.brush_of(tool), params, target.image.clone());
         if let (true, Some(from)) = (keys.shift, self.canvas.last_point) {
             let s = InputSample { x: from.0, y: from.1, ..m.sample };
             stroke.push(InputSample { time: m.sample.time - 0.1, ..s });
         }
         stroke.push(m.sample);
-        let label = if erase { "Erase" } else { "Brush stroke" };
-        if !erase {
+        if !erase && tool != Tool::Smudge {
             self.remember_color();
         }
-        let image = target.image.clone();
+        let (image, last) = (target.image.clone(), (m.sample.x, m.sample.y));
         self.canvas.gesture =
-            Gesture::Paint(Box::new(Painting { stroke, target, image, label, changed: false, last: at }));
+            Gesture::Paint(Box::new(Painting { stroke, target, image, tool, erase, changed: false, last }));
+    }
+
+    fn begin_ruled(&mut self, at: (f32, f32), erase: bool) {
+        let Some(target) = self.paint_target(erase) else { return };
+        let (image, seed) = (target.image.clone(), self.canvas.next_seed());
+        let shape = (self.tool == Tool::Shape).then_some(self.shape);
+        let (from, to, points) = (at, at, vec![at]);
+        self.canvas.gesture =
+            Gesture::Ruled(Box::new(Ruled { shape, from, to, centered: false, points, erase, seed, target, image }));
+        self.redraw_ruled();
     }
 
     fn remember_color(&mut self) {
         self.prefs.add_color(self.prefs.fg.map(anima_core::color::to_u8));
     }
 
-    /// Draws the whole line again from where it started.
+    /// Draws the whole line or shape again.
     fn redraw_ruled(&mut self) {
-        let brush = self.brush.clone();
+        let Gesture::Ruled(r) = &self.canvas.gesture else { return };
+        let image = r.action().and_then(|a| self.work(&a, r.seed).1(r.target.frame, &r.target.image));
         let Gesture::Ruled(r) = &mut self.canvas.gesture else { return };
         let old: Vec<u64> = r.image.tiles().map(|(_, t)| t.id()).collect();
         let kept: std::collections::HashSet<u64> = r.target.image.tiles().map(|(_, t)| t.id()).collect();
         self.canvas.retired.extend(old.into_iter().filter(|t| !kept.contains(t)));
-        let mut stroke = Stroke::new(&brush, r.params.clone(), r.target.image.clone());
-        let sample =
-            |p: (f32, f32), time| InputSample { x: p.0, y: p.1, pressure: 1.0, time, ..InputSample::default() };
-        stroke.push(sample(r.from, 0.0));
-        stroke.push(sample(r.to, 0.1));
-        stroke.finish();
-        let mut image = (*r.target.image).clone();
-        stroke.render(&mut image);
-        r.image = Arc::new(image);
+        r.image = image.map_or_else(|| r.target.image.clone(), Arc::new);
     }
 
-    fn fill_at(&mut self, x: f32, y: f32) {
-        let Some(target) = self.paint_target(false) else { return };
-        let canvas = self.project.canvas();
+    fn fill_at(&mut self, x: f32, y: f32, erase: bool) {
+        let Some(target) = self.paint_target(erase) else { return };
         let (x, y) = (x.floor() as i32, y.floor() as i32);
-        if !canvas.contains(x, y) {
-            return;
-        }
-        let f = self.prefs.fill.clone();
-        let px = if f.all_layers {
-            render::compose(&self.project, self.shot(), self.cursor.frame, false)
-        } else {
-            target.image.read_rect(canvas)
-        };
-        let o = FillOptions {
-            tolerance: f.tolerance,
-            expand: f.expand,
-            close_gaps: f.close_gaps,
-            contiguous: f.contiguous,
-        };
-        let Some(mask) = flood(&px, canvas.width() as usize, canvas.height() as usize, x, y, &o) else { return };
-        let mode = if self.layer().alpha_lock {
-            StrokeMode::Recolor
-        } else if f.behind {
-            StrokeMode::Behind
-        } else {
-            StrokeMode::Color
-        };
-        let (rgb, sel) = (self.prefs.fg, self.selection.as_ref().map(|s| s.mask.clone()));
-        let mut image = (*target.image).clone();
-        image.update_tiles(mask.bounds(), |key, px| {
-            let r = anima_core::image::tile_rect(key);
-            let w = r.width();
-            for (i, p) in px.iter_mut().enumerate() {
-                let (x, y) = (r.x0 + i as i32 % w, r.y0 + i as i32 / w);
-                let mut a = mask.get(x, y) as f32 / 255.0;
-                if let Some(s) = &sel {
-                    a *= s.get(x, y) as f32 / 255.0;
-                }
-                if a > 0.0 {
-                    *p = mode.apply(*p, rgb, a);
-                }
+        if self.project.canvas().contains(x, y) {
+            if !erase {
+                self.remember_color();
             }
-        });
-        self.remember_color();
-        self.commit_drawing("Fill", &target, image);
+            self.act(Action::Fill { x, y, erase }, &target);
+        }
     }
 
     fn pick_color(&mut self, x: f32, y: f32) {
@@ -372,11 +366,27 @@ impl App {
         if !self.project.canvas().contains(x, y) {
             return;
         }
-        let steps = render::steps(&self.shot().layers, self.cursor.frame, None);
+        let steps = render::steps(&self.shot().layers, self.cursor.frame, None, &|i| self.colored(i));
         let p = unpremultiply(render::sample(&steps, x, y, self.project.background));
         if p[3] > 0 {
             self.set_color([p[0], p[1], p[2]].map(|c| c as f32 / 255.0));
         }
+    }
+
+    /// The topmost layer with paint under the pointer.
+    pub fn layer_under_pointer(&self) -> Option<usize> {
+        let p = self.canvas.pointer.filter(|p| self.canvas.rect.contains(*p))?;
+        let (x, y) = self.canvas.to_canvas(p, self.files.ctx.pixels_per_point());
+        let (x, y) = (x.floor() as i32, y.floor() as i32);
+        let steps = render::steps(&self.shot().layers, self.cursor.frame, None, &|i| self.colored(i));
+        // Lines are thin, so look around a little before going deeper.
+        steps.iter().rev().find_map(|s| match s {
+            Step::Draw { layer, image, .. } => {
+                let hit = (-2..=2).any(|dy| (-2..=2).any(|dx| image.get(x + dx, y + dy)[3] > 40));
+                hit.then_some(*layer)
+            }
+            _ => None,
+        })
     }
 
     fn combine_selection(&mut self, new: Mask, how: Combine) {
@@ -405,9 +415,14 @@ impl App {
 
     fn press(&mut self, m: &Move, button: PointerButton, keys: Keys) {
         let at = (m.sample.x, m.sample.y);
-        if button == PointerButton::Middle || keys.space || (self.tool == Tool::Hand && !keys.rotate) {
+        if self.flip.is_some() {
+            return;
+        }
+        let hand = button == PointerButton::Middle || (self.tool == Tool::Hand && !keys.rotate);
+        if hand || keys.pan || keys.zoom {
+            let zoom = keys.zoom || (hand && keys.ctrl);
             self.canvas.gesture =
-                if keys.ctrl { Gesture::Zoom { start: m.pos, zoom: self.canvas.view.zoom } } else { Gesture::Pan };
+                if zoom { Gesture::Zoom { start: m.pos, zoom: self.canvas.view.zoom } } else { Gesture::Pan };
             return;
         }
         if keys.rotate {
@@ -416,8 +431,7 @@ impl App {
             return;
         }
         self.stop();
-        let picks = self.tool.paints() || self.tool == Tool::Fill;
-        if button == PointerButton::Primary && (self.tool == Tool::Picker || (keys.alt && picks)) {
+        if button == PointerButton::Primary && (self.tool == Tool::Picker || (keys.alt && picks(self.tool))) {
             self.canvas.gesture = Gesture::Pick;
             self.pick_color(at.0, at.1);
             return;
@@ -428,11 +442,14 @@ impl App {
             _ => Combine::Replace,
         };
         // As in TVPaint, the right button erases with the current brush.
-        let erase = self.tool == Tool::Eraser || button == PointerButton::Secondary || m.eraser;
+        let right = button == PointerButton::Secondary && self.tool != Tool::Smudge;
+        let erase = self.tool == Tool::Eraser || right || m.eraser;
         match self.tool {
-            Tool::Brush | Tool::Eraser | Tool::Line => self.begin_stroke(m, erase, keys),
+            Tool::Line if !m.eraser => self.begin_ruled(at, erase),
+            Tool::Shape => self.begin_ruled(at, erase),
+            Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line => self.begin_stroke(m, erase, keys),
+            Tool::Fill => self.fill_at(at.0, at.1, erase),
             _ if button != PointerButton::Primary => {}
-            Tool::Fill => self.fill_at(at.0, at.1),
             Tool::Rect => self.canvas.gesture = Gesture::Rect { from: at, to: at, how },
             Tool::Lasso => self.canvas.gesture = Gesture::Lasso { points: vec![at], how },
             Tool::Transform => {
@@ -446,6 +463,14 @@ impl App {
                 let view = self.canvas.view.to_screen(self.canvas.rect, ppp);
                 if let Some(f) = &self.canvas.float {
                     self.canvas.gesture = Gesture::Transform(f.grab(m.pos, at, &view));
+                }
+            }
+            Tool::Pegs => {
+                (self.prefs.onion.on, self.pegs.on) = (true, true);
+                let view = self.canvas.view.to_screen(self.canvas.rect, self.files.ctx.pixels_per_point());
+                match self.grab_peg(m.pos, at, &view) {
+                    Some((id, grab)) => self.canvas.gesture = Gesture::Peg(id, grab),
+                    None => self.toast("There are no other drawings on the light table here"),
                 }
             }
             Tool::Picker | Tool::Hand => {}
@@ -464,7 +489,18 @@ impl App {
             }
             Gesture::Ruled(r) => {
                 let mut to = at;
-                if keys.shift {
+                if let Some((form, _)) = r.shape {
+                    if keys.shift && form != Form::Free {
+                        // A square or a circle.
+                        let (dx, dy) = (at.0 - r.from.0, at.1 - r.from.1);
+                        let size = dx.abs().max(dy.abs());
+                        to = (r.from.0 + size.copysign(dx), r.from.1 + size.copysign(dy));
+                    }
+                    r.centered = keys.alt;
+                    if r.points.last().is_none_or(|l| (l.0 - at.0).hypot(l.1 - at.1) > 0.7) {
+                        r.points.push(at);
+                    }
+                } else if keys.shift {
                     // Steps of 15 degrees.
                     let (dx, dy) = (at.0 - r.from.0, at.1 - r.from.1);
                     let step = std::f32::consts::PI / 12.0;
@@ -494,8 +530,12 @@ impl App {
             }
             Gesture::Transform(grab) => {
                 if let Some(f) = &mut self.canvas.float {
-                    f.drag(grab, m.pos, at, keys.shift, keys.alt);
+                    f.drag(grab, at, keys.shift, keys.alt);
                 }
+            }
+            Gesture::Peg(id, grab) => {
+                let (id, grab) = (*id, *grab);
+                self.drag_peg(id, &grab, at, keys.shift, keys.alt);
             }
         }
     }
@@ -511,13 +551,25 @@ impl App {
                 self.canvas.last_point = Some(p.last);
                 if p.changed {
                     let image = Arc::try_unwrap(p.image).unwrap_or_else(|a| (*a).clone());
-                    self.commit_drawing(p.label, &p.target, image);
+                    self.commit_drawing(stroke_label(p.stroke.mode()), &p.target, image);
                 }
+                let path = p.stroke.take_path();
+                self.last_action = Some(Arc::new(Action::Stroke { path, tool: p.tool, erase: p.erase }));
             }
             Gesture::Ruled(r) => {
-                self.canvas.last_point = Some(r.to);
-                self.remember_color();
-                self.commit_drawing("Line", &r.target, (*r.image).clone());
+                let Some(action) = r.action() else { return };
+                if r.shape.is_none() {
+                    self.canvas.last_point = Some(r.to);
+                }
+                if !r.erase {
+                    self.remember_color();
+                }
+                // Pointer events of this very frame may not be drawn yet.
+                let (label, work) = self.work(&action, r.seed);
+                if let Some(image) = work(r.target.frame, &r.target.image) {
+                    self.commit_drawing(label, &r.target, image);
+                }
+                self.last_action = Some(Arc::new(action));
             }
             Gesture::Rect { from, to, how } => {
                 let r = IRect::new(
@@ -607,7 +659,12 @@ impl App {
             match e {
                 egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let fine = unit == egui::MouseWheelUnit::Point;
-                    if fine && !modifiers.command {
+                    let sizes = modifiers.shift || (self.prefs.wheel_resizes && !modifiers.command);
+                    if !fine && sizes {
+                        // Some systems turn the wheel sideways with Shift.
+                        let up = delta.x + delta.y > 0.0;
+                        self.run(if up { Cmd::Bigger } else { Cmd::Smaller }, ui.ctx());
+                    } else if fine && !modifiers.command {
                         self.canvas.pan_by(delta, ppp);
                     } else if delta.y != 0.0 {
                         let steps = if fine { delta.y / 60.0 } else { delta.y.clamp(-4.0, 4.0) };
@@ -622,55 +679,44 @@ impl App {
     }
 }
 
-/// Neighbouring drawings of the layers on the light table, furthest first.
+/// Tools that pick a colour while Alt is held.
+fn picks(tool: Tool) -> bool {
+    (tool.paints() && tool != Tool::Smudge) || matches!(tool, Tool::Fill | Tool::Shape)
+}
+
+/// Neighbouring drawings of a layer on the light table, furthest first.
 fn ghosts(app: &App, idx: usize) -> Vec<Op> {
-    let o = &app.prefs.onion;
+    let (o, clip) = (&app.prefs.onion, app.project.canvas());
     let l = &app.shot().layers[idx];
-    let frame = app.cursor.frame;
-    let n = l.instances.len();
-    let (before, after) = match l.locate(frame) {
-        Some((i, _)) => (i, i + 1),
-        None if frame < l.start => (0, 0),
-        None => (n, n),
-    };
-    let current = l.resolve(frame).map(|i| l.instances[i].image.rev());
-    let mut out = Vec::new();
-    let mut add = |i: usize, k: u32, of: u32, color: [u8; 3]| {
-        let image = &l.instances[i].image;
-        if image.is_blank() || Some(image.rev()) == current {
-            return;
-        }
-        let c = color.map(|c| c as f32 / 255.0);
-        out.push(Op::Draw(DrawItem {
-            image: image.clone(),
-            opacity: o.opacity * l.opacity * (1.0 - k as f32 / of as f32 * 0.8),
+    let ghost = |(i, step, strength): (usize, i32, f32)| {
+        let c = if step < 0 { o.prev_color } else { o.next_color }.map(|c| c as f32 / 255.0);
+        Op::Draw(DrawItem {
+            image: app.pegs.shown(&l.instances[i], clip),
+            opacity: strength * l.opacity,
             blend: BlendMode::Normal,
             atop: false,
-            tint: [c[0], c[1], c[2], if o.tint { 0.85 } else { 0.0 }],
-        }));
+            tint: [c[0], c[1], c[2], if o.table.tint { 0.85 } else { 0.0 }],
+        })
     };
-    for k in (0..o.prev.max(o.next)).rev() {
-        if k < o.prev && before > k as usize {
-            add(before - 1 - k as usize, k, o.prev, o.prev_color);
-        }
-        if k < o.next && after + (k as usize) < n {
-            add(after + k as usize, k, o.next, o.next_color);
-        }
-    }
-    out
+    app.neighbours(idx).into_iter().rev().map(ghost).collect()
 }
 
 fn job(app: &mut App) -> Job {
     let p = &app.project;
     let shot = app.shot();
     let live = app.canvas.live();
-    let steps = render::steps(&shot.layers, app.cursor.frame, live);
+    let steps = render::steps(&shot.layers, app.cursor.frame, live, &|i| app.colored(i));
     let mut ops: Vec<Op> = Vec::with_capacity(steps.len());
-    let light = app.prefs.onion.on && app.player.is_none();
+    let still = app.player.is_none() && app.flip.is_none();
+    let light = app.prefs.onion.on && still;
+    let mut front: Vec<Op> = Vec::new();
     let mut lit: Vec<usize> = (0..shot.layers.len())
         .filter(|i| light && (*i == app.cursor.layer || shot.layers[*i].light_table))
-        .filter(|i| !shot.layers[*i].folder && shot.shown(*i))
+        .filter(|i| !shot.layers[*i].folder && shot.layers[*i].coloring.is_none() && shot.shown(*i))
         .collect();
+    if app.prefs.onion.table.in_front {
+        lit.drain(..).for_each(|l| front.extend(ghosts(app, l)));
+    }
     for s in &steps {
         if let Step::Draw { layer, .. } = s {
             if let Some(at) = lit.iter().position(|l| l == layer) {
@@ -682,6 +728,17 @@ fn job(app: &mut App) -> Job {
     // Layers with nothing at this frame still show their neighbours.
     for l in lit {
         ops.extend(ghosts(app, l));
+    }
+    ops.append(&mut front);
+    // The marks of a colour layer, a little darker than what they turn into.
+    let (current, l) = (app.cursor.layer, app.layer());
+    if l.coloring.is_some() && still && shot.shown(current) {
+        let stored = l.resolve(app.cursor.frame).map(|i| &l.instances[i].image);
+        if let Some(image) = live.map(|l| l.1).or(stored).filter(|i| !i.is_blank()) {
+            let (image, blend) = (image.clone(), BlendMode::Normal);
+            let tint = [0.0, 0.0, 0.0, 0.3];
+            ops.push(Op::Draw(DrawItem { image, opacity: 0.9, blend, atop: false, tint }));
+        }
     }
     let paper = p.background.map_or([0.0; 4], |c| {
         let c = c.map(|c| c as f32 / 255.0);
@@ -720,12 +777,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
 
     // ---- Pointer ----
     let typing = ctx.egui_wants_keyboard_input();
+    let map = Keymap::get(&ctx);
     let keys = ctx.input(|i| Keys {
         shift: i.modifiers.shift,
         alt: i.modifiers.alt,
         ctrl: i.modifiers.command,
-        space: i.key_down(Key::Space) && !typing,
-        rotate: i.key_down(Key::R) && !i.modifiers.shift && !typing,
+        pan: !typing && map.held(i, Cmd::Pan),
+        zoom: !typing && map.held(i, Cmd::Zoom),
+        rotate: !typing && map.held(i, Cmd::Rotate),
     });
     if ctx.input(|i| i.key_pressed(Key::Escape)) && app.canvas.busy() {
         app.canvas.gesture = Gesture::None;
@@ -825,7 +884,11 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
         _ => {}
     }
     if let Some(f) = app.canvas.float.as_ref().filter(|_| app.tool == Tool::Transform) {
-        transform_tool::paint(f, painter, m);
+        f.paint(painter, m);
+    }
+    let peg = app.pegged().filter(|_| app.tool == Tool::Pegs && app.prefs.onion.on && app.player.is_none());
+    if let Some((_, rig)) = &peg {
+        rig.paint(painter, m);
     }
 
     // Brush outline and mouse cursor.
@@ -836,8 +899,8 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
     if sizing {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(app.canvas.show_brush_until - now + 0.01));
     }
-    let panning = keys.space || app.tool == Tool::Hand || matches!(app.canvas.gesture, Gesture::Pan);
-    let picking = app.tool == Tool::Picker || (keys.alt && (app.tool.paints() || app.tool == Tool::Fill));
+    let panning = keys.pan || keys.zoom || app.tool == Tool::Hand || matches!(app.canvas.gesture, Gesture::Pan);
+    let picking = app.tool == Tool::Picker || (keys.alt && picks(app.tool));
     let shape = &app.active_brush().shape;
     let k = (m.det().abs()).sqrt();
     let radius = shape.size * k * 0.5;
@@ -863,6 +926,7 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
             _ if panning => CursorIcon::Grab,
             _ if keys.rotate => CursorIcon::AllScroll,
             Tool::Transform => app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m)),
+            Tool::Pegs => peg.map_or(CursorIcon::Grab, |(_, rig)| rig.cursor(p, m)),
             _ if show_brush && radius > 5.0 => CursorIcon::None,
             _ => CursorIcon::Crosshair,
         };
@@ -882,6 +946,9 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     }
     if v.flip {
         parts.push("Flipped".into());
+    }
+    if app.pegs.on && app.pegs.any_moved() && app.prefs.onion.on {
+        parts.push("Shifted light table".into());
     }
     if let Some(p) = &app.player {
         parts.push(p.shown_fps().map_or("Playing".into(), |f| format!("{f:.1} fps")));

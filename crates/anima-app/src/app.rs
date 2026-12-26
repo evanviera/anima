@@ -1,18 +1,24 @@
 //! Application state, and what every command does to it.
 
+use crate::audio::Speaker;
 use crate::canvas::Canvas;
+use crate::colors::Colors;
 use crate::commands::{self, Cmd};
 use crate::dialogs::{After, Dialog};
 use crate::files::{Files, Recovery};
+use crate::flip::Flipping;
+use crate::keys::{KeyPrefs, Keymap};
 use crate::library::Library;
+use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
+use crate::repeat::Action;
 use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
 use crate::{canvas, dialogs, panels, timeline};
 use anima_core::history::Cursor;
-use anima_core::{Behavior, Brush, History, Image, Instance, Layer, Mask, Project, Shot, StrokeMode};
+use anima_core::{Behavior, Brush, History, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,31 +26,46 @@ use std::sync::Arc;
 pub enum Tool {
     Brush,
     Eraser,
+    Smudge,
     Line,
+    Shape,
     Fill,
     Picker,
     Rect,
     Lasso,
     Transform,
+    /// Moves light table drawings, not the ones on the layer.
+    Pegs,
     Hand,
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 9] = [
+    pub const ALL: [(Tool, Icon); 12] = [
         (Tool::Brush, Icon::Brush),
         (Tool::Eraser, Icon::Eraser),
+        (Tool::Smudge, Icon::Smudge),
         (Tool::Line, Icon::Line),
+        (Tool::Shape, Icon::Shape),
         (Tool::Fill, Icon::Fill),
         (Tool::Picker, Icon::Picker),
         (Tool::Rect, Icon::Rect),
         (Tool::Lasso, Icon::Lasso),
         (Tool::Transform, Icon::Move),
+        (Tool::Pegs, Icon::Pegs),
         (Tool::Hand, Icon::Hand),
     ];
 
     pub fn paints(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Line)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line)
     }
+}
+
+/// What the shape tool draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Form {
+    Free,
+    Rect,
+    Ellipse,
 }
 
 pub struct Selection {
@@ -114,7 +135,10 @@ pub struct App {
     pub tool: Tool,
     pub brush: Brush,
     pub eraser: Brush,
+    pub smudge: Brush,
     pub mode: StrokeMode,
+    /// The shape, and whether it is filled.
+    pub shape: (Form, bool),
     /// Hue and saturation survive a trip through black.
     pub hsv: [f32; 3],
 
@@ -126,11 +150,19 @@ pub struct App {
     /// The transform tool changes every drawing of the layer.
     pub transform_all: bool,
     pub clip: Option<Clip>,
+    /// A page to put a drawing aside.
+    spare: Arc<Image>,
+    /// For "repeat last action".
+    pub last_action: Option<Arc<Action>>,
+    pub flip: Option<Flipping>,
+    pub pegs: Pegs,
+    pub colors: Colors,
+    pub speaker: Speaker,
 
     pub files: Files,
     pub dialog: Option<Dialog>,
     pub hide_panels: bool,
-    tab_pressed: bool,
+    tab_pressed: Option<egui::Modifiers>,
     toasts: Vec<Toast>,
     title: String,
     closing: bool,
@@ -140,6 +172,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext, open: Vec<PathBuf>) -> App {
         theme::apply(&cc.egui_ctx);
         let prefs = Prefs::load();
+        Keymap::new(&prefs.keys).install(&cc.egui_ctx);
         let n = &prefs.new;
         let mut project = Project::new("Untitled", n.width, n.height, n.fps);
         project.background = n.background;
@@ -155,9 +188,11 @@ impl App {
             path: None,
             brush: library.starting_brush().clone(),
             eraser: library.starting_eraser(),
+            smudge: Brush::smudge(),
             library,
             tool: Tool::Brush,
             mode: StrokeMode::Color,
+            shape: (Form::Free, true),
             hsv: anima_core::color::rgb_to_hsv(prefs.fg),
             prefs,
             canvas: Canvas::default(),
@@ -167,10 +202,16 @@ impl App {
             selection: None,
             transform_all: false,
             clip: None,
+            spare: Arc::new(Image::new()),
+            last_action: None,
+            flip: None,
+            pegs: Pegs::default(),
+            colors: Colors::default(),
+            speaker: Speaker::default(),
             files,
             dialog: None,
             hide_panels: false,
-            tab_pressed: false,
+            tab_pressed: None,
             toasts: Vec::new(),
             title: String::new(),
             closing: false,
@@ -233,6 +274,7 @@ impl App {
         c.layer = c.layer.min(p.shots[c.shot].layers.len() - 1);
         self.timeline.range = None;
         self.canvas.float = None;
+        self.refresh_sound();
     }
 
     /// Replaces the whole document.
@@ -241,6 +283,9 @@ impl App {
         self.canvas = Canvas::default();
         self.timeline = Timeline::default();
         self.selection = None;
+        self.flip = None;
+        self.pegs = Pegs::default();
+        self.colors = Colors::default();
         self.project = Arc::new(project);
         self.saved = self.project.clone();
         self.path = path;
@@ -248,6 +293,12 @@ impl App {
         self.cursor = Cursor::default();
         self.cursor.layer = self.first_paint_layer();
         self.files.recovered = None;
+        self.prepare_sounds();
+    }
+
+    pub fn set_keys(&mut self, keys: KeyPrefs) {
+        self.prefs.keys = keys;
+        Keymap::new(&self.prefs.keys).install(&self.files.ctx);
     }
 
     pub fn first_paint_layer(&self) -> usize {
@@ -298,6 +349,15 @@ impl App {
         if !self.shot().shown(layer) {
             return Err(format!("“{}” is hidden", l.name));
         }
+        if l.coloring.is_some() {
+            // Marks belong to the lines they are painted on: they count from
+            // the frame on where these lines appear.
+            if let Some((i, _)) = l.locate(frame) {
+                let since = self.lines_since(layer, frame).max(l.head(i));
+                let prepare = if since > l.head(i) { Prepare::SplitHold } else { Prepare::Nothing };
+                return Ok(Target { layer, frame: since, prepare, image: l.instances[i].image.clone() });
+            }
+        }
         let (prepare, image) = match (l.locate(frame), l.resolve(frame)) {
             (Some((i, off)), _) => {
                 let split = off > 0 && self.prefs.auto_break;
@@ -342,17 +402,13 @@ impl App {
 
     /// The brush the current tool draws with.
     pub fn active_brush(&self) -> &Brush {
-        if self.tool == Tool::Eraser {
-            &self.eraser
-        } else {
-            &self.brush
-        }
+        self.brush_of(self.tool)
     }
     pub fn active_brush_mut(&mut self) -> &mut Brush {
-        if self.tool == Tool::Eraser {
-            &mut self.eraser
-        } else {
-            &mut self.brush
+        match self.tool {
+            Tool::Eraser => &mut self.eraser,
+            Tool::Smudge => &mut self.smudge,
+            _ => &mut self.brush,
         }
     }
 
@@ -410,12 +466,17 @@ impl App {
     // ---- Playback ---------------------------------------------------------
 
     pub fn stop(&mut self) {
-        self.player = None;
+        let Some(p) = self.player.take() else { return };
+        self.speaker.stop();
+        if let Some(home) = p.home() {
+            self.cursor = home;
+            self.timeline.reveal_frame = true;
+        }
     }
 
     pub fn toggle_play(&mut self) {
-        if self.player.take().is_some() {
-            return;
+        if self.player.is_some() {
+            return self.stop();
         }
         self.commit_float();
         let now = self.files.ctx.input(|i| i.time);
@@ -423,6 +484,7 @@ impl App {
         if let Some(p) = &self.player {
             self.cursor.frame = p.from.frame;
         }
+        self.play_sound();
     }
 
     // ---- Commands ---------------------------------------------------------
@@ -430,8 +492,13 @@ impl App {
     pub fn is_on(&self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Use(t) => self.tool == t,
+            Cmd::Shape(form, filled) => self.tool == Tool::Shape && self.shape == (form, filled),
+            Cmd::Mode(m) => self.mode == m,
+            Cmd::MovePegs => self.pegs.on,
+            Cmd::LayerLight => self.layer().light_table,
+            Cmd::PreviewAround => self.player.as_ref().is_some_and(|p| p.home().is_some()),
             Cmd::OnionSkin => self.prefs.onion.on,
-            Cmd::Play => self.player.is_some(),
+            Cmd::Play => self.player.as_ref().is_some_and(|p| p.home().is_none()),
             Cmd::FlipView => self.canvas.view.flip,
             Cmd::HidePanels => self.hide_panels,
             Cmd::ClipLayer => self.layer().clip,
@@ -451,8 +518,16 @@ impl App {
             Cmd::DeleteShot => self.project.shots.len() > 1,
             Cmd::PrevShot => self.cursor.shot > 0,
             Cmd::NextShot => self.cursor.shot + 1 < self.project.shots.len(),
+            Cmd::MovePegs => self.pegs.on || self.pegs.any_moved(),
+            Cmd::NewColorLayer => l.coloring.is_none(),
+            Cmd::CarryColors => l.coloring.is_some(),
             Cmd::SplitDrawing
             | Cmd::SplitLayer
+            | Cmd::InsertDrawing
+            | Cmd::MarkAs(_)
+            | Cmd::CopyToSpare
+            | Cmd::SwapSpare
+            | Cmd::BrushFromDrawing
             | Cmd::NewDrawing
             | Cmd::DuplicateDrawing
             | Cmd::DeleteDrawing
@@ -469,7 +544,7 @@ impl App {
 
     /// Instances the timing commands act on: the selected range, or the
     /// drawing under the playhead.
-    fn chosen(&self) -> Option<std::ops::RangeInclusive<usize>> {
+    pub fn chosen(&self) -> Option<std::ops::RangeInclusive<usize>> {
         if let Some(r) = &self.timeline.range {
             return Some(r.clone());
         }
@@ -482,7 +557,7 @@ impl App {
         self.chosen().or_else(|| self.layer().resolve(self.cursor.frame).map(|i| i..=i))
     }
 
-    fn unlocked(&mut self) -> bool {
+    pub fn unlocked(&mut self) -> bool {
         let l = self.layer();
         if l.folder {
             self.toast("Folders have no drawings of their own");
@@ -497,10 +572,25 @@ impl App {
     }
 
     pub fn run(&mut self, cmd: Cmd, ctx: &egui::Context) {
-        if self.canvas.busy() || !self.can(cmd) {
+        if self.canvas.busy() || self.flip.is_some() || !self.can(cmd) {
             return;
         }
-        if self.player.is_some() && !matches!(cmd, Cmd::Play | Cmd::OnionSkin | Cmd::HidePanels) {
+        let goes_on = matches!(
+            cmd,
+            Cmd::Play
+                | Cmd::PreviewAround
+                | Cmd::OnionSkin
+                | Cmd::HidePanels
+                | Cmd::FitView
+                | Cmd::ActualSize
+                | Cmd::ZoomIn
+                | Cmd::ZoomOut
+                | Cmd::FlipView
+                | Cmd::RotateLeft
+                | Cmd::RotateRight
+                | Cmd::ResetRotation
+        );
+        if self.player.is_some() && !goes_on {
             self.stop();
         }
         let (layer, frame) = (self.cursor.layer, self.cursor.frame);
@@ -513,10 +603,11 @@ impl App {
             Cmd::ImportPictures => self.pick_pictures(),
             Cmd::ImportPhotoshop => self.pick_photoshop(),
             Cmd::ImportTvpaint => self.pick_tvpaint(),
+            Cmd::ImportSound => self.pick_sound(),
             Cmd::ImportBrushes => self.pick_brushes(),
             Cmd::ProjectSettings => self.dialog = Some(Dialog::Settings(dialogs::Settings::new(&self.project))),
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
+            Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts(Default::default())),
 
             Cmd::Undo => {
                 if self.cancel_float() {
@@ -534,13 +625,27 @@ impl App {
                     self.toast(format!("Redo {}", label.to_lowercase()));
                 }
             }
+            Cmd::Repeat => self.repeat(),
             Cmd::Copy => self.copy(ctx),
             Cmd::Cut => {
                 self.copy(ctx);
                 self.clear("Cut");
             }
             Cmd::Paste => self.paste(),
-            Cmd::Clear => self.clear("Clear"),
+            Cmd::Clear => {
+                self.clear("Clear");
+                self.last_action = Some(Arc::new(Action::Clear));
+            }
+            Cmd::CopyToSpare | Cmd::SwapSpare => {
+                let Some(t) = self.paint_target(false) else { return };
+                let page = std::mem::replace(&mut self.spare, t.image.clone());
+                if cmd == Cmd::SwapSpare {
+                    self.commit_drawing("Swap with the spare page", &t, (*page).clone());
+                    self.toast("Swapped with the spare page");
+                } else {
+                    self.toast("Copied to the spare page");
+                }
+            }
             Cmd::SelectAll => self.set_selection(Some(Mask::full(self.project.canvas()))),
             Cmd::Deselect => self.selection = None,
             Cmd::InvertSelection => {
@@ -570,6 +675,19 @@ impl App {
                 }
                 self.tool = tool;
             }
+            Cmd::Shape(form, filled) => {
+                self.commit_float();
+                (self.tool, self.shape) = (Tool::Shape, (form, filled));
+            }
+            Cmd::Mode(mode) => {
+                self.mode = mode;
+                if !matches!(self.tool, Tool::Brush | Tool::Line | Tool::Shape) {
+                    self.commit_float();
+                    self.tool = Tool::Brush;
+                }
+                self.toast(format!("Paint mode: {}", mode.label()));
+            }
+            Cmd::BrushFromDrawing => self.brush_from_drawing(),
             Cmd::Bigger | Cmd::Smaller => {
                 let b = self.active_brush_mut();
                 let s = b.shape.size;
@@ -598,12 +716,27 @@ impl App {
                     self.timeline.reveal_frame = true;
                 }
             }
+            Cmd::InsertDrawing => {
+                if self.unlocked() {
+                    let hold = self.prefs.exposure.max(1);
+                    self.edit_shot("Insert drawing", |s, c| {
+                        let l = s.layer_mut(c.layer);
+                        c.frame = match l.locate(c.frame) {
+                            Some((i, _)) => {
+                                l.instances.insert(i, Instance::blank(hold));
+                                l.head(i)
+                            }
+                            None => l.new_drawing(c.frame),
+                        };
+                    });
+                    self.timeline.reveal_frame = true;
+                }
+            }
             Cmd::DuplicateDrawing => {
                 if let Some(r) = self.chosen().filter(|_| self.unlocked()) {
                     self.edit_shot("Duplicate drawing", |s, c| {
                         let l = s.layer_mut(c.layer);
-                        let copies: Vec<_> =
-                            l.instances[r.clone()].iter().map(|i| Instance::new(i.image.clone(), i.len)).collect();
+                        let copies: Vec<_> = l.instances[r.clone()].iter().map(Instance::copy).collect();
                         let at = r.end() + 1;
                         l.instances.splice(at..at, copies);
                         c.frame = l.head(at);
@@ -657,6 +790,43 @@ impl App {
                     self.timeline.range = keep;
                 }
             }
+            Cmd::MarkAs(mark) => {
+                if let Some(r) = self.chosen_or_seen().filter(|_| self.unlocked()) {
+                    let keep = self.timeline.range.clone();
+                    self.edit_layer("Mark drawing", layer, |l| {
+                        let list = &mut l.instances[r];
+                        // The same key takes it away again.
+                        let new = if list.iter().all(|i| i.mark == mark) { Mark::None } else { mark };
+                        list.iter_mut().for_each(|i| i.mark = new);
+                    });
+                    self.timeline.range = keep;
+                }
+            }
+            Cmd::PrevKey | Cmd::NextKey => {
+                let l = self.layer();
+                let list = l.instances.iter().enumerate();
+                let keys: Vec<u32> = list.filter(|(_, i)| i.mark == Mark::Key).map(|(i, _)| l.head(i)).collect();
+                let to = match cmd == Cmd::PrevKey {
+                    // Without any keys, all drawings count.
+                    true if keys.is_empty() => l.prev_head(frame),
+                    false if keys.is_empty() => l.next_head(frame),
+                    true => keys.into_iter().rev().find(|k| *k < frame),
+                    false => keys.into_iter().find(|k| *k > frame),
+                };
+                if let Some(f) = to {
+                    self.go_to_frame(f);
+                }
+            }
+            Cmd::SelectBack | Cmd::SelectForward => {
+                let l = self.layer();
+                let Some((i, _)) = l.locate(frame) else { return };
+                let to = if cmd == Cmd::SelectBack { i.saturating_sub(1) } else { (i + 1).min(l.instances.len() - 1) };
+                let (f, range) = (l.head(to), self.timeline.range.clone().unwrap_or(i..=i));
+                // The end that is not under the playhead stays.
+                let anchor = if *range.start() == i { *range.end() } else { *range.start() };
+                self.go_to_frame(f);
+                self.timeline.range = Some(anchor.min(to)..=anchor.max(to));
+            }
             Cmd::PrevDrawing => {
                 if let Some(f) = self.layer().prev_head(frame) {
                     self.go_to_frame(f);
@@ -678,7 +848,9 @@ impl App {
                     self.toggle_play();
                 }
             }
+            Cmd::PreviewAround => self.preview_around(),
             Cmd::OnionSkin => self.prefs.onion.on = !self.prefs.onion.on,
+            Cmd::MovePegs => self.pegs.on = !self.pegs.on,
             Cmd::MarkIn => self.edit_shot("Mark in", |s, c| {
                 let end = s.marks.map_or(s.len() - 1, |m| m.1);
                 s.marks = Some((c.frame, end.max(c.frame)));
@@ -693,6 +865,15 @@ impl App {
                 self.edit_shot("New layer", |s, c| c.layer = s.insert_above(c.layer, Layer::new(s.free_layer_name())));
                 self.timeline.reveal_layer = true;
             }
+            Cmd::NewColorLayer => {
+                self.edit_shot("New colour layer", |s, c| {
+                    let name = format!("{} colour", s.layers[c.layer].name);
+                    c.layer = s.insert_coloring(c.layer, name);
+                });
+                self.timeline.reveal_layer = true;
+                self.toast("Paint rough marks: each area between the lines takes the colour of its mark");
+            }
+            Cmd::CarryColors => self.carry_colors(),
             Cmd::NewFolder => {
                 self.edit_shot("New folder", |s, c| c.layer = s.insert_above(c.layer, Layer::folder("Folder")));
                 self.timeline.reveal_layer = true;
@@ -720,14 +901,15 @@ impl App {
             }
             Cmd::MergeDown => {
                 let folder = self.layer().folder;
+                let canvas = self.project.canvas();
                 let ok = self.edit_shot(if folder { "Flatten folder" } else { "Merge down" }, |s, c| {
                     if folder {
                         let start = s.span(c.layer).start;
-                        let ok = s.flatten_folder(c.layer);
+                        let ok = s.flatten_folder(c.layer, canvas);
                         c.layer = if ok { start } else { c.layer };
                         ok
                     } else {
-                        let ok = s.merge_down(c.layer);
+                        let ok = s.merge_down(c.layer, canvas);
                         c.layer -= ok as usize;
                         ok
                     }
@@ -739,6 +921,27 @@ impl App {
             }
             Cmd::ClipLayer => self.edit_layer("Clip layer", layer, |l| l.clip = !l.clip),
             Cmd::ToggleLayer => self.edit_layer("Show / hide layer", layer, |l| l.visible = !l.visible),
+            Cmd::RenameLayer => self.rename_layer(layer),
+            Cmd::SoloLayer => self.edit_shot("Show only this layer", |s, c| show_only(s, c.layer)),
+            Cmd::ShowAllLayers => self.edit_shot("Show all layers", |s, _| {
+                (0..s.layers.len()).for_each(|i| s.layer_mut(i).visible = true);
+            }),
+            Cmd::LayerLight => self.tweak_layer(layer, |l| l.light_table = !l.light_table),
+            Cmd::MoveLayerUp | Cmd::MoveLayerDown => {
+                if let Some((gap, depth)) = step_layer(self.shot(), layer, cmd == Cmd::MoveLayerUp) {
+                    self.edit_shot("Move layer", |s, c| c.layer = s.move_layer(c.layer, gap, depth));
+                    self.timeline.reveal_layer = true;
+                }
+            }
+            Cmd::PickLayer => match self.layer_under_pointer() {
+                Some(l) => {
+                    self.go_to_layer(l);
+                    self.timeline.reveal_layer = true;
+                    let text = format!("Layer “{}”", self.layer().name);
+                    self.toast(text);
+                }
+                None => self.toast("Point at a drawing to go to its layer"),
+            },
             Cmd::LayerUp | Cmd::LayerDown => {
                 let rows = self.timeline_rows();
                 if let Some(at) = rows.iter().position(|r| *r == layer) {
@@ -792,8 +995,12 @@ impl App {
             Cmd::ZoomIn => self.canvas.zoom_step(1),
             Cmd::ZoomOut => self.canvas.zoom_step(-1),
             Cmd::FlipView => self.canvas.view.flip = !self.canvas.view.flip,
+            Cmd::RotateLeft => self.canvas.turn(-15.0),
+            Cmd::RotateRight => self.canvas.turn(15.0),
             Cmd::ResetRotation => self.canvas.view.rot = 0.0,
             Cmd::HidePanels => self.hide_panels = !self.hide_panels,
+
+            Cmd::Flip | Cmd::Pan | Cmd::Zoom | Cmd::Rotate => {}
         }
     }
 
@@ -839,12 +1046,12 @@ impl App {
                             // Hold the last drawing up to here, then append.
                             l.new_drawing(c.frame);
                             let (i, _) = l.locate(c.frame).unwrap();
-                            l.instances.splice(i..=i, list.iter().map(|d| Instance::new(d.image.clone(), d.len)));
+                            l.instances.splice(i..=i, list.iter().map(Instance::copy));
                             return;
                         }
                         let (i, _) = l.locate(c.frame).unwrap();
                         let at = i + 1;
-                        l.instances.splice(at..at, list.iter().map(|d| Instance::new(d.image.clone(), d.len)));
+                        l.instances.splice(at..at, list.iter().map(Instance::copy));
                         c.frame = l.head(at);
                     });
                     self.timeline.reveal_frame = true;
@@ -874,6 +1081,23 @@ impl App {
                 });
             }
         });
+    }
+
+    /// Turns the selection or the drawing into a brush of its own.
+    fn brush_from_drawing(&mut self) {
+        let l = self.layer();
+        let Some(image) = l.resolve(self.cursor.frame).map(|i| l.instances[i].image.clone()) else {
+            return self.toast("There is no drawing here");
+        };
+        let part = self.selection.as_ref().map(|s| s.mask.cut(&image).0);
+        let Some(brush) = Brush::from_drawing("My brush", part.as_ref().unwrap_or(&image)) else {
+            return self.toast("There is nothing here to make a brush of");
+        };
+        self.library.save_preset(&brush);
+        self.brush = self.library.current.as_deref().cloned().unwrap_or(brush);
+        self.commit_float();
+        self.tool = Tool::Brush;
+        self.toast("Made a brush and put it under your presets");
     }
 
     /// Changes the picture size, keeping the drawings centred.
@@ -916,13 +1140,43 @@ impl App {
     }
 }
 
+/// Hides all other layers, or shows them again if they are hidden already.
+pub fn show_only(s: &mut Shot, idx: usize) {
+    let mut keep: Vec<usize> = s.span(idx).collect();
+    let mut at = idx;
+    while let Some(p) = s.parent(at) {
+        keep.push(p);
+        at = p;
+    }
+    let others: Vec<usize> = (0..s.layers.len()).filter(|i| !keep.contains(i)).collect();
+    let hide = others.iter().any(|i| s.layers[*i].visible);
+    others.iter().for_each(|i| s.layer_mut(*i).visible = !hide);
+    keep.iter().for_each(|i| s.layer_mut(*i).visible = true);
+}
+
+/// Where a layer goes when it is moved by one place: (gap, depth).
+fn step_layer(s: &Shot, idx: usize, up: bool) -> Option<(usize, u8)> {
+    let (span, depth) = (s.span(idx), s.layers[idx].depth);
+    if up {
+        let next = s.layers[span.end..].iter().position(|l| l.depth <= depth)? + span.end;
+        // The next one is either beside it or the folder it is in.
+        Some((next + 1, s.layers[next].depth.min(depth)))
+    } else {
+        let below = span.start.checked_sub(1)?;
+        match s.layers[below].depth {
+            d if d >= depth => Some((s.span(below).start, depth)),
+            d => Some((span.start, d)),
+        }
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // Tab hides the panels; do not let it wander through the widgets.
+        // Tab is a key like any other; do not let it wander through the widgets.
         if self.dialog.is_none() && !ctx.egui_wants_keyboard_input() {
             raw.events.retain(|e| match e {
-                egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if modifiers.is_none() => {
-                    self.tab_pressed |= *pressed;
+                egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if !modifiers.command => {
+                    self.tab_pressed = pressed.then_some(*modifiers).or(self.tab_pressed);
                     false
                 }
                 _ => true,
@@ -943,10 +1197,12 @@ impl eframe::App for App {
             for cmd in commands::pressed(&ctx) {
                 self.run(cmd, &ctx);
             }
-            if std::mem::take(&mut self.tab_pressed) {
-                self.run(Cmd::HidePanels, &ctx);
+            let tab = self.tab_pressed.take().and_then(|m| Keymap::get(&ctx).find(egui::Key::Tab, m));
+            if let Some(cmd) = tab {
+                self.run(cmd, &ctx);
             }
         }
+        self.update_flip(&ctx);
         self.advance_playback(&ctx);
 
         if !self.hide_panels {
@@ -976,6 +1232,7 @@ impl eframe::App for App {
             }
         }
         self.update_title(&ctx);
+        self.report_sound_errors();
     }
 
     fn on_exit(&mut self) {
@@ -986,5 +1243,34 @@ impl eframe::App for App {
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         theme::CANVAS.to_normalized_gamma_f32()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_step_through_folders() {
+        // From the bottom: a, (b, c) in f, d.
+        let mut s = Shot::new("s");
+        let inside = |n: &str| Layer { depth: 1, ..Layer::new(n) };
+        s.set_layers(
+            [Layer::new("a"), inside("b"), inside("c"), Layer::folder("f"), Layer::new("d")].map(Arc::new).into(),
+        );
+        let names = |s: &Shot| s.layers.iter().map(|l| format!("{}{}", l.name, l.depth)).collect::<Vec<_>>().join(" ");
+        assert_eq!(names(&s), "a0 b1 c1 f0 d0");
+        let step = |s: &Shot, i: usize, up: bool| {
+            let mut s = s.clone();
+            step_layer(&s, i, up).map(|(gap, depth)| s.move_layer(i, gap, depth));
+            names(&s)
+        };
+        assert_eq!(step(&s, 1, true), "a0 c1 b1 f0 d0");
+        assert_eq!(step(&s, 2, true), "a0 b1 f0 c0 d0", "out of the folder");
+        assert_eq!(step(&s, 1, false), "a0 b0 c1 f0 d0", "out of the folder");
+        assert_eq!(step(&s, 3, true), "a0 d0 b1 c1 f0");
+        assert_eq!(step(&s, 4, false), "a0 d0 b1 c1 f0", "past the whole folder");
+        assert_eq!(step(&s, 4, true), names(&s));
+        assert_eq!(step(&s, 0, false), names(&s));
     }
 }

@@ -38,10 +38,10 @@ pub enum Op {
     Pop { opacity: f32, blend: BlendMode, atop: bool },
 }
 
-impl From<&Step<'_>> for Op {
+impl From<&Step> for Op {
     fn from(s: &Step) -> Op {
         match *s {
-            Step::Draw { image, opacity, blend, atop, .. } => {
+            Step::Draw { ref image, opacity, blend, atop, .. } => {
                 Op::Draw(DrawItem { image: image.clone(), opacity, blend, atop, tint: [0.0; 4] })
             }
             Step::Push { copy } => Op::Push { copy },

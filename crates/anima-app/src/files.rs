@@ -1,10 +1,12 @@
 //! Everything that touches the disk, always off the UI thread.
 
 use crate::app::App;
+use crate::commands::Cmd;
 use crate::dialogs::{After, Dialog};
-use crate::prefs;
+use crate::{keys, prefs};
 use anima_core::export::Progress;
 use anima_core::history::Cursor;
+use anima_core::sound::{self, Clip, Sound};
 use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -69,7 +71,24 @@ const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
 fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if TVPAINT.contains(&extension(path).as_str()) {
-        let i = tvpaint::import(&data, &stem(path), progress).map_err(|e| e.to_string())?;
+        let mut i = tvpaint::import(&data, &stem(path), progress).map_err(|e| e.to_string())?;
+        for s in &i.sounds {
+            // Where it was, or next to the project.
+            let near = path.with_file_name(s.name());
+            let clip = Clip::read(Path::new(&s.path)).or_else(|_| Clip::read(&near));
+            match clip {
+                Ok(clip) => {
+                    let start = (s.offset * i.project.fps as f64).round() as i64;
+                    let sound = Sound::new(Arc::new(clip), start);
+                    i.project.sounds.push(Sound { volume: s.volume, muted: s.muted, ..sound });
+                }
+                Err(_) => i.notes.push(format!(
+                    "The sound “{}” is not part of the TVPaint file. Drop it on the window to add it, or put it next to \
+                     the project and import again.",
+                    s.name()
+                )),
+            }
+        }
         return Ok((i.project, i.notes));
     }
     let i = psd::import(&data).map_err(|e| e.to_string())?;
@@ -430,6 +449,69 @@ impl App {
         });
     }
 
+    pub fn pick_sound(&mut self) {
+        self.pick(Pick {
+            title: "Import sound".into(),
+            kind: PickKind::OpenMany,
+            filters: vec![("Sound", sound::EXTENSIONS.to_vec())],
+            then: Box::new(|app, paths| paths.into_iter().for_each(|p| app.import_sound(p))),
+        });
+    }
+
+    pub fn import_sound(&mut self, path: PathBuf) {
+        let shot = self.shot().id;
+        self.files.task(format!("Importing {}", stem(&path)), None, move || {
+            let r = Clip::read(&path);
+            Box::new(move |app| match r {
+                Ok(clip) => {
+                    let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
+                    app.go_to_shot(s);
+                    app.add_sound(clip);
+                    app.toast(format!("Added {} below the layers", stem(&path)));
+                }
+                Err(e) => app.error(format!("Could not import {}: {e}", path.display())),
+            })
+        });
+    }
+
+    pub fn pick_keys(&mut self) {
+        self.pick(Pick {
+            title: "Import TVPaint keys".into(),
+            kind: PickKind::Open,
+            filters: vec![("TVPaint keyboard files", vec!["cfg"])],
+            then: Box::new(|app, mut paths| app.import_keys(paths.remove(0))),
+        });
+    }
+
+    pub fn import_keys(&mut self, path: PathBuf) {
+        let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|data| keys::read_tvpaint(&data));
+        match r {
+            Ok(k) => {
+                self.set_keys(k.keys);
+                self.prefs.wheel_resizes |= k.wheel_resizes;
+                self.prefs.save();
+                let mut lines = vec![format!("{} keys from the file work in Anima now.", k.known)];
+                if k.wheel_resizes {
+                    lines.push(
+                        "The mouse wheel changes the size of the brush, as in TVPaint. Ctrl + wheel zooms.".into(),
+                    );
+                }
+                if !k.unknown.is_empty() {
+                    lines.push(
+                        "There is nothing like these here yet, so their keys do what they do in the TVPaint style:"
+                            .into(),
+                    );
+                    let list: Vec<String> = k.unknown.iter().map(|(f, k)| format!("{f} ({k})")).collect();
+                    lines.push(list.join(", "));
+                }
+                let key = Cmd::Shortcuts.shortcut(&self.files.ctx);
+                lines.push(format!("Every key can be changed under View, Keyboard shortcuts ({key})."));
+                self.dialog = Some(Dialog::Notes { title: "TVPaint keys".into(), lines });
+            }
+            Err(e) => self.error(format!("Could not import {}: {e}", path.display())),
+        }
+    }
+
     pub fn pick_brushes(&mut self) {
         self.pick(Pick {
             title: "Import Photoshop brushes".into(),
@@ -476,6 +558,8 @@ impl App {
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),
+                "cfg" => self.import_keys(path),
+                e if sound::EXTENSIONS.contains(&e) => self.import_sound(path),
                 e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),
                 e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),
                 _ => self.error(format!("Anima cannot open {}", path.display())),
