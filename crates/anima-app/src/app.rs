@@ -12,7 +12,7 @@ use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
 use crate::{canvas, dialogs, panels, timeline};
 use anima_core::history::Cursor;
-use anima_core::{Brush, History, Image, Instance, Layer, Mask, Project, Shot, StrokeMode};
+use anima_core::{Behavior, Brush, History, Image, Instance, Layer, Mask, Project, Shot, StrokeMode};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -82,7 +82,26 @@ struct Toast {
     until: f64,
 }
 
+/// With `ANIMA_STATS=1`, reports how long frames take on the CPU.
+struct FrameTimes(Vec<f32>);
+
+impl FrameTimes {
+    fn new() -> Option<FrameTimes> {
+        std::env::var_os("ANIMA_STATS").map(|_| FrameTimes(Vec::new()))
+    }
+
+    fn add(&mut self, seconds: f32) {
+        self.0.push(seconds * 1000.0);
+        if self.0.len() == 120 {
+            self.0.sort_by(f32::total_cmp);
+            eprintln!("frame ms: median {:.2}, 95% {:.2}, worst {:.2}", self.0[60], self.0[114], self.0[119]);
+            self.0.clear();
+        }
+    }
+}
+
 pub struct App {
+    frame_times: Option<FrameTimes>,
     pub project: Arc<Project>,
     pub cursor: Cursor,
     pub history: History,
@@ -128,6 +147,7 @@ impl App {
         let files = Files::new(cc.egui_ctx.clone());
         let library = Library::new(&files);
         let mut app = App {
+            frame_times: FrameTimes::new(),
             saved: project.clone(),
             project,
             cursor: Cursor::default(),
@@ -277,13 +297,20 @@ impl App {
         if !self.shot().shown(layer) {
             return Err(format!("“{}” is hidden", l.name));
         }
-        let (prepare, image) = match l.locate(frame) {
-            Some((i, off)) => {
+        let (prepare, image) = match (l.locate(frame), l.resolve(frame)) {
+            (Some((i, off)), _) => {
                 let split = off > 0 && self.prefs.auto_break;
                 (if split { Prepare::SplitHold } else { Prepare::Nothing }, l.instances[i].image.clone())
             }
-            None if self.prefs.auto_create => (Prepare::NewDrawing, Arc::new(Image::new())),
-            None => return Err("There is no drawing here. Press N to add one.".into()),
+            // Before or after the drawings, where one is held or repeated:
+            // what is painted on is what is seen.
+            (None, Some(i)) => {
+                let held = if frame < l.start { l.pre } else { l.post } == Behavior::Hold;
+                let copy = held && self.prefs.auto_break;
+                (if copy { Prepare::NewDrawing } else { Prepare::Nothing }, l.instances[i].image.clone())
+            }
+            (None, None) if self.prefs.auto_create => (Prepare::NewDrawing, Arc::new(Image::new())),
+            (None, None) => return Err("There is no drawing here. Press N to add one.".into()),
         };
         Ok(Target { layer, frame, prepare, image })
     }
@@ -301,7 +328,7 @@ impl App {
                     l.split_instance(target.frame);
                 }
             }
-            if let Some((i, _)) = l.locate(target.frame) {
+            if let Some(i) = l.resolve(target.frame) {
                 l.instances[i].image = Arc::new(image);
             }
         });
@@ -448,6 +475,12 @@ impl App {
         self.layer().locate(self.cursor.frame).map(|(i, _)| i..=i)
     }
 
+    /// The same for commands about pictures, which also reach the drawing
+    /// that is held or repeated here.
+    fn chosen_or_seen(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        self.chosen().or_else(|| self.layer().resolve(self.cursor.frame).map(|i| i..=i))
+    }
+
     fn unlocked(&mut self) -> bool {
         let l = self.layer();
         if l.folder {
@@ -472,11 +505,13 @@ impl App {
         let (layer, frame) = (self.cursor.layer, self.cursor.frame);
         match cmd {
             Cmd::New => self.dialog = Some(Dialog::New(self.prefs.new.clone())),
-            Cmd::Open => self.ask_then(After::Open(None)),
+            Cmd::Open => self.ask_then(After::Open(Vec::new())),
             Cmd::Save => self.save(None),
             Cmd::SaveAs => self.save_as(None),
             Cmd::Export => self.dialog = Some(Dialog::Export(dialogs::Export::new(self))),
             Cmd::ImportPictures => self.pick_pictures(),
+            Cmd::ImportPhotoshop => self.pick_photoshop(),
+            Cmd::ImportTvpaint => self.pick_tvpaint(),
             Cmd::ImportBrushes => self.pick_brushes(),
             Cmd::ProjectSettings => self.dialog = Some(Dialog::Settings(dialogs::Settings::new(&self.project))),
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -767,10 +802,10 @@ impl App {
         let l = self.layer();
         let clip = if let Some(f) = self.canvas.float.as_ref().filter(|f| f.touched) {
             Some(Clip::Pixels(f.preview.clone()))
-        } else if let (Some(sel), Some((i, _))) = (&self.selection, l.locate(self.cursor.frame)) {
+        } else if let (Some(sel), Some(i)) = (&self.selection, l.resolve(self.cursor.frame)) {
             Some(Clip::Pixels(Arc::new(sel.mask.cut(&l.instances[i].image).0)))
         } else {
-            self.chosen().map(|r| Clip::Drawings(l.instances[r].to_vec()))
+            self.chosen_or_seen().map(|r| Clip::Drawings(l.instances[r].to_vec()))
         };
         match clip {
             Some(Clip::Pixels(i)) if i.is_blank() => self.toast("Nothing to copy here"),
@@ -826,7 +861,7 @@ impl App {
         if !self.unlocked() {
             return;
         }
-        let Some(r) = self.chosen() else { return };
+        let Some(r) = self.chosen_or_seen() else { return };
         let mask = self.selection.as_ref().map(|s| s.mask.clone());
         self.edit_shot(label, |s, c| {
             let l = s.layer_mut(c.layer);
@@ -896,6 +931,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let (Some(times), Some(t)) = (&mut self.frame_times, frame.info().cpu_usage) {
+            times.add(t);
+        }
         self.finish_jobs(&ctx);
         self.thumbs.begin_frame(&ctx);
         self.library.poll(&ctx);

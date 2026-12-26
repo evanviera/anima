@@ -257,8 +257,13 @@ pub fn flatten_image(steps: &[Step]) -> Image {
 /// Box-filtered reduction of a drawing's `canvas` area to `tw` x `th`.
 /// Averages every pixel, so thin line art stays visible.
 pub fn thumbnail(image: &Image, canvas: IRect, tw: usize, th: usize) -> Vec<Px> {
-    let mut sum = vec![[0u32; 5]; tw * th];
     let (cw, ch) = (canvas.width().max(1) as usize, canvas.height().max(1) as usize);
+    if cw < tw || ch < th {
+        // Tiny canvases are enlarged instead.
+        let at = |i: usize| image.get(canvas.x0 + (i % tw * cw / tw) as i32, canvas.y0 + (i / tw * ch / th) as i32);
+        return (0..tw * th).map(at).collect();
+    }
+    let mut sum = vec![[0u32; 4]; tw * th];
     let column: Vec<u32> = (0..cw).map(|x| (x * tw / cw) as u32).collect();
     let mut counts_x = vec![0u32; tw];
     column.iter().for_each(|c| counts_x[*c as usize] += 1);
@@ -331,6 +336,8 @@ mod tests {
         let t = thumbnail(&img, IRect::from_size(200, 200), 4, 4);
         assert_eq!(t[0], [0, 0, 0, 255]);
         assert_eq!(t[3], [0; 4]);
+        let t = thumbnail(&img, IRect::from_size(101, 2), 202, 2);
+        assert_eq!((t[199], t[200]), ([0, 0, 0, 255], [0; 4]));
     }
 
     fn paint(name: &str, c: Px, r: IRect) -> Layer {

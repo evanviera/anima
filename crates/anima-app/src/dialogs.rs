@@ -15,7 +15,8 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub enum After {
     New(NewProject),
-    Open(Option<PathBuf>),
+    /// A project, and files to import into it. None to ask for one.
+    Open(Vec<PathBuf>),
     Quit,
 }
 
@@ -83,7 +84,10 @@ enum Outcome {
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(mut dialog) = app.dialog.take() else { return };
-    let modal = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(18);
+    // An id each, or a dialog would start out with the size of the last one.
+    let kind = std::mem::discriminant(&dialog);
+    let modal = Modal::new(Id::unique(("dialog", kind))).frame(frame).show(ctx, |ui| {
         ui.set_min_width(340.0);
         ui.spacing_mut().item_spacing.y = 8.0;
         match &mut dialog {
@@ -114,14 +118,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 fn buttons(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
     ui.add_space(4.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    button_row(ui, |ui| {
         let enter = enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.ctx().egui_wants_keyboard_input();
         let main = egui::Button::new(RichText::new(ok).color(egui::Color32::BLACK)).fill(theme::ACCENT);
         let ok = ui.add_enabled(enabled, main).clicked() || enter;
         let cancel = ui.button("Cancel").clicked();
         ok.then_some(true).or(cancel.then_some(false))
     })
-    .inner
+}
+
+/// Lays out buttons from the right.
+fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = egui::vec2(ui.min_rect().width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add).inner
 }
 
 fn size_fields(ui: &mut Ui, n: &mut NewProject, presets: bool) {
@@ -322,7 +331,7 @@ fn unsaved(ui: &mut Ui, after: &After) -> Outcome {
     ui.label("This project has changes that are not saved yet.");
     let mut out = Outcome::Stay;
     ui.add_space(4.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    button_row(ui, |ui| {
         let save = egui::Button::new(RichText::new("Save").color(egui::Color32::BLACK)).fill(theme::ACCENT);
         if ui.add(save).clicked() {
             let after = after.clone();

@@ -122,14 +122,7 @@ pub enum Icon {
     Folder,
     FolderOpen,
     Clip,
-    Swap,
-    Undo,
-    Redo,
-    Flip,
     Alpha,
-    Close,
-    Search,
-    Reset,
 }
 
 impl Icon {
@@ -163,14 +156,7 @@ impl Icon {
             Icon::Folder => "M 3 18.5 L 3 6 L 9.5 6 L 11.5 8.5 L 21 8.5 L 21 18.5 Z",
             Icon::FolderOpen => "M 3 18.5 L 3 6 L 9.5 6 L 11.5 8.5 L 18.5 8.5 L 18.5 11 M 3 18.5 L 6 11 L 22 11 L 19 18.5 Z",
             Icon::Clip => "M 16 4 L 16 9 C 16 12 14 13 11 13 L 7 13 M 10.5 9 L 6.5 13 L 10.5 17 M 4 20 L 20 20",
-            Icon::Swap => "M 6 15 C 6 9 9 6 15 6 M 12.5 3.5 L 15.5 6 L 12.5 8.5 M 3.5 12.5 L 6 15.5 L 8.5 12.5",
-            Icon::Undo => "M 8 5 L 4 9 L 8 13 M 4 9 L 14 9 C 21.5 9 21.5 19 14 19 L 9 19",
-            Icon::Redo => "M 16 5 L 20 9 L 16 13 M 20 9 L 10 9 C 2.5 9 2.5 19 10 19 L 15 19",
-            Icon::Flip => "M 12 3 L 12 21 M 9 7 L 9 17 L 3 17 Z M 15 7 L 15 17 L 21 17 Z",
             Icon::Alpha => "M 4 4 L 20 4 L 20 20 L 4 20 Z F M 4 4 L 12 4 L 12 12 L 4 12 Z F M 12 12 L 20 12 L 20 20 L 12 20 Z",
-            Icon::Close => "M 6 6 L 18 18 M 18 6 L 6 18",
-            Icon::Search => "O 10.5 10.5 6 M 15 15 L 20 20",
-            Icon::Reset => "M 6 6 L 6 10.5 L 10.5 10.5 M 6.3 10 C 9 4 19 5.5 19 12.5 C 19 19.5 9.5 21 6 15.5",
         }
     }
 
@@ -257,19 +243,6 @@ pub fn paint_icon_button(ui: &Ui, icon: Icon, rect: Rect, response: &Response, o
 /// Small caps-like panel title.
 pub fn title(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(11.0).color(DIM).strong());
-}
-
-/// Checkerboard behind transparent thumbnails.
-pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
-    painter.rect_filled(rect, 0.0, Color32::from_gray(150));
-    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    let (cols, rows) = ((rect.width() / cell).ceil() as i32, (rect.height() / cell).ceil() as i32);
-    for y in 0..rows {
-        for x in (y % 2..cols).step_by(2) {
-            let at = rect.min + vec2(x as f32, y as f32) * cell;
-            painter.rect_filled(Rect::from_min_size(at, Vec2::splat(cell)), 0.0, Color32::from_gray(180));
-        }
-    }
 }
 
 pub fn uv() -> Rect {

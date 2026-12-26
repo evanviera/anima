@@ -158,7 +158,9 @@ struct Pass {
     draws: Vec<Draw>,
 }
 
+/// What the last frame took. Only the tests look at it.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct Stats {
     pub uploads: usize,
     pub tiles_drawn: usize,
@@ -614,6 +616,7 @@ impl CanvasGpu {
         }
     }
 
+    #[cfg(test)]
     pub fn canvas_texture(&self) -> Option<&wgpu::Texture> {
         self.target.as_ref().map(|t| &t.levels[0].texture)
     }

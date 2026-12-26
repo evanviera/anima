@@ -66,7 +66,7 @@ fn recent_menu(app: &mut App, ui: &mut Ui) {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
                 ui.close();
-                app.ask_then(After::Open(Some(path)));
+                app.ask_then(After::Open(vec![path]));
             }
         }
     });
@@ -165,7 +165,10 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
 fn brush_options(app: &mut App, ui: &mut Ui) {
     let eraser = app.tool == Tool::Eraser;
     let name = if eraser { "Eraser".to_owned() } else { app.brush.name.clone() };
-    ui.add_sized([110.0, 20.0], egui::Label::new(egui::RichText::new(name).strong()).truncate());
+    ui.allocate_ui_with_layout(egui::vec2(104.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(104.0);
+        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
+    });
     let b = app.active_brush_mut();
     let mut size = b.shape.size;
     if bar_slider(ui, "Size", &mut size, 1.0..=1000.0, true, " px") {

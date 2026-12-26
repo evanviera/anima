@@ -5,7 +5,7 @@ use crate::dialogs::{After, Dialog};
 use crate::prefs;
 use anima_core::export::Progress;
 use anima_core::history::Cursor;
-use anima_core::{abr, export, file, Project};
+use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -62,6 +62,22 @@ pub fn workers() -> &'static rayon::ThreadPool {
 }
 
 pub const PICTURES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+const PHOTOSHOP: [&str; 2] = ["psd", "psb"];
+const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
+
+/// A project made from another program's file, and what got lost on the way.
+fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if TVPAINT.contains(&extension(path).as_str()) {
+        let i = tvpaint::import(&data, &stem(path), progress).map_err(|e| e.to_string())?;
+        return Ok((i.project, i.notes));
+    }
+    let i = psd::import(&data).map_err(|e| e.to_string())?;
+    let mut p = Project::new(stem(path), i.width, i.height, 24.0);
+    p.background = None;
+    p.shot_mut(0).set_layers(i.layers.into_iter().map(Arc::new).collect());
+    Ok((p, i.notes))
+}
 
 impl Files {
     pub fn new(ctx: egui::Context) -> Files {
@@ -202,12 +218,20 @@ impl App {
                 self.prefs.new = n;
                 self.show_project(p, None);
             }
-            After::Open(Some(path)) => self.open_project(path),
-            After::Open(None) => self.pick(Pick {
+            After::Open(mut paths) if !paths.is_empty() => {
+                let first = paths.remove(0);
+                self.open_project(first, paths);
+            }
+            After::Open(_) => self.pick(Pick {
                 title: "Open".into(),
                 kind: PickKind::Open,
-                filters: vec![("Anima projects", vec![file::EXTENSION])],
-                then: Box::new(|app, paths| app.open_project(paths[0].clone())),
+                filters: vec![
+                    ("Everything Anima opens", [&[file::EXTENSION][..], &TVPAINT, &PHOTOSHOP].concat()),
+                    ("Anima projects", vec![file::EXTENSION]),
+                    ("TVPaint projects", TVPAINT.to_vec()),
+                    ("Photoshop files", PHOTOSHOP.to_vec()),
+                ],
+                then: Box::new(|app, mut paths| app.open_project(paths.remove(0), Vec::new())),
             }),
             After::Quit => {
                 let ctx = self.files.ctx.clone();
@@ -216,13 +240,19 @@ impl App {
         }
     }
 
-    pub fn open_project(&mut self, path: PathBuf) {
+    /// Opens a file as the project; `others` are imported once it is there.
+    pub fn open_project(&mut self, path: PathBuf, others: Vec<PathBuf>) {
+        let ext = extension(&path);
+        if TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str()) {
+            return self.open_converted(path, others);
+        }
         self.files.task(format!("Opening {}", stem(&path)), None, move || {
             let r = file::load(&path);
             Box::new(move |app| match r {
                 Ok(p) => {
                     app.prefs.add_recent(&path);
                     app.show_project(p, Some(path));
+                    app.open_paths(others);
                 }
                 Err(e) => {
                     app.prefs.recent.retain(|r| *r != path);
@@ -230,6 +260,45 @@ impl App {
                 }
             })
         });
+    }
+
+    fn open_converted(&mut self, path: PathBuf, others: Vec<PathBuf>) {
+        let progress = Arc::new(Progress::default());
+        let shown = TVPAINT.contains(&extension(&path).as_str()).then(|| progress.clone());
+        self.files.task(format!("Importing {}", stem(&path)), shown, move || {
+            let r = convert(&path, &progress);
+            Box::new(move |app| match r {
+                Ok((p, notes)) => {
+                    app.prefs.add_recent(&path);
+                    app.show_project(p, None);
+                    app.needs_saving();
+                    app.show_notes(&stem(&path), notes);
+                    app.open_paths(others);
+                }
+                Err(_) if progress.cancel.load(Ordering::Relaxed) => {}
+                Err(e) => app.error(format!("Could not open {}: {e}", path.display())),
+            })
+        });
+    }
+
+    /// Makes a project that came from elsewhere count as unsaved.
+    fn needs_saving(&mut self) {
+        self.saved = Arc::new(Project::clone(&self.project));
+    }
+
+    fn show_notes(&mut self, name: &str, lines: Vec<String>) {
+        if lines.is_empty() {
+            self.toast(format!("Imported {name}"));
+            return;
+        }
+        match &mut self.dialog {
+            // Several files at once share a report.
+            Some(Dialog::Notes { title, lines: all }) => {
+                title.push_str(&format!(", {name}"));
+                all.extend(lines);
+            }
+            d => *d = Some(Dialog::Notes { title: format!("Imported {name}"), lines }),
+        }
     }
 
     pub fn save(&mut self, after: Option<After>) {
@@ -309,6 +378,58 @@ impl App {
         });
     }
 
+    pub fn pick_photoshop(&mut self) {
+        self.pick(Pick {
+            title: "Import a Photoshop file into this shot".into(),
+            kind: PickKind::Open,
+            filters: vec![("Photoshop files", PHOTOSHOP.to_vec())],
+            then: Box::new(|app, paths| paths.into_iter().for_each(|p| app.import_photoshop(p))),
+        });
+    }
+
+    pub fn pick_tvpaint(&mut self) {
+        self.pick(Pick {
+            title: "Import a TVPaint project".into(),
+            kind: PickKind::Open,
+            filters: vec![("TVPaint projects", TVPAINT.to_vec())],
+            then: Box::new(|app, mut paths| app.ask_then(After::Open(vec![paths.remove(0)]))),
+        });
+    }
+
+    /// Adds the layers of a Photoshop file to the current shot, in a folder.
+    pub fn import_photoshop(&mut self, path: PathBuf) {
+        let (canvas, shot) = (self.project.canvas(), self.project.shots[self.cursor.shot].id);
+        self.files.task(format!("Importing {}", stem(&path)), None, move || {
+            let r = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|data| psd::import(&data).map_err(|e| e.to_string()))
+                .map(|i| {
+                    let (dx, dy) = ((canvas.width() - i.width as i32) / 2, (canvas.height() - i.height as i32) / 2);
+                    let mut layers = i.layers;
+                    if (dx, dy) != (0, 0) {
+                        for inst in layers.iter_mut().flat_map(|l| &mut l.instances) {
+                            inst.image = Arc::new(inst.image.translated(dx, dy));
+                        }
+                    }
+                    if layers.len() > 1 {
+                        layers.iter_mut().for_each(|l| l.depth = l.depth.saturating_add(1));
+                        layers.push(Layer::folder(stem(&path)));
+                    }
+                    (layers, i.notes)
+                });
+            Box::new(move |app| match r {
+                Ok((layers, notes)) => {
+                    let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
+                    app.go_to_shot(s);
+                    app.edit_shot("Import Photoshop file", |s, c| c.layer = s.insert_stack(c.layer, layers));
+                    app.timeline.reveal_layer = true;
+                    app.show_notes(&stem(&path), notes);
+                }
+                Err(e) => app.error(format!("Could not import {}: {e}", path.display())),
+            })
+        });
+    }
+
     pub fn pick_brushes(&mut self) {
         self.pick(Pick {
             title: "Import Photoshop brushes".into(),
@@ -351,15 +472,33 @@ impl App {
 
     /// Files dropped on the window or given on the command line.
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
-        let mut pictures = Vec::new();
+        let (mut projects, mut layers) = (Vec::new(), Vec::new());
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),
-                e if e == file::EXTENSION => self.ask_then(After::Open(Some(path))),
-                e if PICTURES.contains(&e) => pictures.push(path),
+                e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),
+                e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),
                 _ => self.error(format!("Anima cannot open {}", path.display())),
             }
         }
+        let is_photoshop = |p: &PathBuf| PHOTOSHOP.contains(&extension(p).as_str());
+        if projects.len() > 1 {
+            self.toast("One project at a time: only the first was opened");
+        }
+        if !projects.is_empty() {
+            projects.truncate(1);
+            projects.append(&mut layers);
+            return self.ask_then(After::Open(projects));
+        }
+        if self.path.is_none() && !self.dirty() {
+            // In place of an untouched new project, with a size of its own.
+            if let Some(i) = layers.iter().position(is_photoshop) {
+                let first = layers.remove(i);
+                return self.open_project(first, layers);
+            }
+        }
+        let (photoshop, pictures): (Vec<_>, Vec<_>) = layers.into_iter().partition(is_photoshop);
+        photoshop.into_iter().for_each(|p| self.import_photoshop(p));
         if !pictures.is_empty() {
             self.import_pictures(pictures);
         }
@@ -442,7 +581,7 @@ impl App {
                 Ok(p) => {
                     app.show_project(p, None);
                     // Unsaved until the user saves it somewhere.
-                    app.saved = Arc::new(Project::clone(&app.project));
+                    app.needs_saving();
                     app.files.recovered = Some(path);
                     app.cursor = Cursor { layer: app.first_paint_layer(), ..Default::default() };
                 }

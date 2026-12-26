@@ -21,13 +21,14 @@ use crate::adobe::{DataError, Reader, Res};
 use crate::blend::BlendMode;
 use crate::color::rgb_to_hsv;
 use crate::doc::{Behavior, Instance, Layer, Project, Shot, MAX_FRAME};
+use crate::export::Progress;
 use crate::geom::IRect;
 use crate::image::{tile_rect, tiles_in, Image, Px, Tile, TILE, TILE_LEN};
 use crate::render;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +39,8 @@ pub enum TvpError {
     Protected,
     #[error("the project contains no clips")]
     Empty,
+    #[error("cancelled")]
+    Cancelled,
     #[error(transparent)]
     Data(#[from] DataError),
 }
@@ -60,8 +63,8 @@ const CLIP_INFO: u32 = 0x3387e34a;
 const CLIP_DATA: u32 = 0x33871154;
 
 /// `name` is used if the project does not have one, normally the file name.
-/// `done` counts finished layers out of `total`.
-pub fn import(data: &[u8], name: &str, done: &AtomicUsize, total: &AtomicUsize) -> Result<Import, TvpError> {
+/// `progress` counts layers.
+pub fn import(data: &[u8], name: &str, progress: &Progress) -> Result<Import, TvpError> {
     let mut clips: Vec<Clip> = Vec::new();
     let mut info = Pairs::new();
     let (mut sounds, mut group_tags) = (Vec::new(), Vec::new());
@@ -109,18 +112,21 @@ pub fn import(data: &[u8], name: &str, done: &AtomicUsize, total: &AtomicUsize) 
     project.background = papers.iter().max_by_key(|p| p.1).and_then(|p| *p.0);
     let jobs: Vec<(usize, &RawLayer)> =
         clips.iter().enumerate().flat_map(|(i, c)| c.layers.iter().map(move |l| (i, l))).collect();
-    total.store(jobs.len(), Ordering::Relaxed);
+    progress.total.store(jobs.len() as u32, Ordering::Relaxed);
     let layers: Vec<(Layer, Report)> = jobs
         .par_iter()
         .with_max_len(1)
         .map(|(i, l)| {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return Err(TvpError::Cancelled);
+            }
             let c = &clips[*i];
             let offset = ((width as i32 - c.width as i32) / 2, (height as i32 - c.height as i32) / 2);
             let r = layer(l, c.width, c.height, offset);
-            done.fetch_add(1, Ordering::Relaxed);
-            r
+            progress.done.fetch_add(1, Ordering::Relaxed);
+            Ok(r)
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     let mut layers = layers.into_iter();
     project.shots.clear();
@@ -906,7 +912,7 @@ mod tests {
         project(&[clip(&marks, &[moving, still]), clip(&[("Name", "0020"), ("Hidden", "1"), ("Note", "hi")], &[])])
     }
     fn open(data: &[u8]) -> Result<Import, TvpError> {
-        import(data, "Test", &AtomicUsize::new(0), &AtomicUsize::new(0))
+        import(data, "Test", &Progress::default())
     }
 
     #[test]

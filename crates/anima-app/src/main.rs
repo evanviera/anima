@@ -31,7 +31,7 @@ fn main() -> eframe::Result {
                 return Ok(());
             }
             Some("--help" | "-h") => {
-                println!("Usage: anima [project.anima] [brushes.abr] [picture.png ...]");
+                println!("Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr and picture files.");
                 return Ok(());
             }
             _ => open.push(std::path::absolute(&arg).unwrap_or(arg.into())),

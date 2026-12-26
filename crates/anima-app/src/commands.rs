@@ -12,6 +12,8 @@ pub enum Cmd {
     SaveAs,
     Export,
     ImportPictures,
+    ImportPhotoshop,
+    ImportTvpaint,
     ImportBrushes,
     ProjectSettings,
     Quit,
@@ -105,6 +107,8 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (SaveAs, "Save as…", &[k(CS, Key::S)]),
             (Export, "Export…", &[k(CS, Key::E)]),
             (ImportPictures, "Import pictures as a layer…", &[k(C, Key::I)]),
+            (ImportPhotoshop, "Import Photoshop file as layers…", &[]),
+            (ImportTvpaint, "Import TVPaint project…", &[]),
             (ImportBrushes, "Import Photoshop brushes…", &[]),
             (ProjectSettings, "Project settings…", &[]),
             (Quit, "Quit", &[k(C, Key::Q)]),
@@ -223,7 +227,12 @@ impl Cmd {
         let names = if mac { egui::ModifierNames::SYMBOLS } else { egui::ModifierNames::NAMES };
         let modifiers = names.format(&k.modifiers, mac);
         let glue = if modifiers.is_empty() || mac { "" } else { "+" };
-        format!("{modifiers}{glue}{}", k.logical_key.symbol_or_name())
+        // The fonts have no arrows for these.
+        let key = match k.logical_key {
+            key @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) => key.name(),
+            key => key.symbol_or_name(),
+        };
+        format!("{modifiers}{glue}{key}")
     }
 
     /// Label plus shortcut, for tooltips.

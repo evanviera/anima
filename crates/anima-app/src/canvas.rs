@@ -263,7 +263,7 @@ impl App {
                 self.toast("Transparency is locked on this layer, so nothing can be erased");
                 None
             }
-            Ok(t) if erase && t.prepare == Prepare::NewDrawing => None,
+            Ok(t) if erase && t.prepare == Prepare::NewDrawing && t.image.is_blank() => None,
             Ok(t) => Some(t),
             Err(e) => {
                 self.toast(e);

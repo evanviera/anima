@@ -398,9 +398,10 @@ impl Shot {
         Shot { id: new_id(), layers: self.layers.iter().map(|l| Arc::new(l.duplicate())).collect(), ..self.clone() }
     }
 
-    /// Frames from 0 to the end of the longest layer.
+    /// Frames from 0 to the end of the longest layer, or to a later mark out.
     pub fn len(&self) -> u32 {
-        self.layers.iter().map(|l| l.end()).max().unwrap_or(1).max(1)
+        let marked = self.marks.map_or(1, |m| m.1 + 1);
+        self.layers.iter().map(|l| l.end()).max().unwrap_or(1).max(marked)
     }
     pub fn is_empty(&self) -> bool {
         false
@@ -466,6 +467,25 @@ impl Shot {
             }
             max = l.depth + l.folder as u8;
         }
+    }
+
+    /// Inserts a stack of layers (bottom to top) above `idx` the way
+    /// [`insert_above`](Self::insert_above) does. Returns the topmost one.
+    pub fn insert_stack(&mut self, idx: usize, stack: Vec<Layer>) -> usize {
+        let l = &self.layers[idx];
+        let inside = l.folder && l.open;
+        let depth = l.depth + inside as u8;
+        let at = if inside { idx } else { idx + 1 };
+        let n = stack.len();
+        self.layers.splice(
+            at..at,
+            stack.into_iter().map(|mut l| {
+                l.depth = l.depth.saturating_add(depth);
+                Arc::new(l)
+            }),
+        );
+        self.fix_depths();
+        (at + n).saturating_sub(1)
     }
 
     /// Inserts above `idx`, in the same folder. Into the folder if `idx` is an
@@ -745,6 +765,17 @@ mod tests {
     /// What is on screen for frames `0..n`, 0 meaning nothing.
     fn sheet(l: &Layer, n: u32) -> Vec<u8> {
         (0..n).map(|f| l.resolve(f).map_or(0, |i| l.instances[i].image.get(0, 0)[0])).collect()
+    }
+
+    #[test]
+    fn stacks_keep_their_folders() {
+        let mut s = Shot::new("s");
+        s.group(0, "Folder");
+        let inner = Layer { depth: 1, ..Layer::new("in") };
+        let at = s.insert_stack(1, vec![Layer::new("low"), inner, Layer::folder("f")]);
+        let got: Vec<_> = s.layers.iter().map(|l| (l.name.as_str(), l.depth)).collect();
+        assert_eq!(got, [("Layer 1", 1), ("low", 1), ("in", 2), ("f", 1), ("Folder", 0)]);
+        assert_eq!(at, 3);
     }
 
     #[test]
