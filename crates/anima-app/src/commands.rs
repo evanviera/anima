@@ -2,6 +2,7 @@
 //! generated from it.
 
 use crate::app::{App, Form, Tool};
+use crate::film::{self, Do};
 use crate::keys::{self, Keymap};
 use anima_core::{Mark, StrokeMode};
 use egui::{Key, KeyboardShortcut, Modifiers};
@@ -143,6 +144,10 @@ pub enum Cmd {
     /// Several commands in one, by the number of the set.
     Chain(u32),
     Shortcuts,
+    /// Between drawing and editing the film.
+    EditMode,
+    /// Something that is done to the film.
+    Film(Do),
 
     // These work while the key is held down.
     Flip,
@@ -160,6 +165,17 @@ const S: Modifiers = Modifiers::SHIFT;
 
 const CS: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 const CA: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
+const A: Modifiers = Modifiers::ALT;
+const AS: Modifiers = Modifiers::ALT.plus(Modifiers::SHIFT);
+
+/// Where a command works. The same key can mean one thing while drawing and
+/// another while editing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    Draw,
+    Edit,
+    Both,
+}
 
 const fn k(m: Modifiers, key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(m, key)
@@ -339,7 +355,104 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (LookThrough, "Look through the camera", &[k(S, Key::T)]),
             (HidePanels, "Hide panels", &[k(N, Key::Tab)]),
             (FullScreen, "Full screen", &[k(N, Key::F11)]),
+            (EditMode, "Switch between Draw and Edit", &[k(S, Key::Tab)]),
             (Shortcuts, "Keyboard shortcuts…", &[k(N, Key::F1)]),
+        ],
+    ),
+    (
+        CUTTING,
+        &[
+            (Film(Do::Use(film::Tool::Select)), "Select and move", &[k(N, Key::V)]),
+            (Film(Do::Use(film::Tool::After)), "Select everything after", &[k(N, Key::A)]),
+            (Film(Do::Use(film::Tool::Ripple)), "Ripple: trim, and the rest moves along", &[k(N, Key::B)]),
+            (Film(Do::Use(film::Tool::Roll)), "Roll: move the cut between two clips", &[k(N, Key::N)]),
+            (Film(Do::Use(film::Tool::Stretch)), "Stretch: faster or slower", &[k(N, Key::R)]),
+            (Film(Do::Use(film::Tool::Razor)), "Razor: cut in two", &[k(N, Key::C)]),
+            (Film(Do::Use(film::Tool::Slip)), "Slip: another part of the clip", &[k(N, Key::Y)]),
+            (Film(Do::Use(film::Tool::Slide)), "Slide: move between its neighbours", &[k(N, Key::U)]),
+            (Film(Do::Use(film::Tool::Punch)), "Punch in: draw a frame on the picture", &[k(N, Key::P)]),
+            (Film(Do::Use(film::Tool::Hand)), "Hand", &[k(N, Key::H)]),
+            (Film(Do::Use(film::Tool::Zoom)), "Zoom the timeline", &[k(N, Key::Z)]),
+        ],
+    ),
+    (
+        "Clip",
+        &[
+            (Film(Do::Draw), "Draw on this shot", &[k(N, Key::Enter)]),
+            (Film(Do::Split), "Cut here", &[k(C, Key::K)]),
+            (Film(Do::SplitAll), "Cut all tracks here", &[k(CS, Key::K)]),
+            (Film(Do::TrimStart), "Trim the start to the playhead", &[k(N, Key::Q)]),
+            (Film(Do::TrimEnd), "Trim the end to the playhead", &[k(N, Key::W)]),
+            (Film(Do::Extend), "Bring the selected edge to the playhead", &[k(N, Key::E)]),
+            (Film(Do::EdgeBack), "Selected edge one frame back", &[k(C, Key::ArrowLeft)]),
+            (Film(Do::EdgeForward), "Selected edge one frame on", &[k(C, Key::ArrowRight)]),
+            (Film(Do::Delete), "Delete, leave a gap", &[k(N, Key::Delete), k(N, Key::Backspace)]),
+            (Film(Do::RippleDelete), "Delete, close the gap", &[k(S, Key::Delete), k(S, Key::Backspace)]),
+            (Film(Do::Left), "Move one frame to the left", &[k(A, Key::ArrowLeft)]),
+            (Film(Do::Right), "Move one frame to the right", &[k(A, Key::ArrowRight)]),
+            (Film(Do::FarLeft), "Move five frames to the left", &[k(AS, Key::ArrowLeft)]),
+            (Film(Do::FarRight), "Move five frames to the right", &[k(AS, Key::ArrowRight)]),
+            (Film(Do::Up), "Move one track up", &[k(A, Key::ArrowUp)]),
+            (Film(Do::Down), "Move one track down", &[k(A, Key::ArrowDown)]),
+            (Film(Do::Speed), "Speed and length…", &[k(C, Key::R)]),
+            (Film(Do::Reverse), "Play backwards", &[]),
+            (Film(Do::Freeze), "Freeze from here on", &[k(CS, Key::F)]),
+            (Film(Do::Dissolve), "Dissolve at the cut", &[k(C, Key::D)]),
+            (Film(Do::ResetZoom), "Take the punch-in away", &[]),
+            (Film(Do::Louder), "Louder", &[k(N, Key::CloseBracket)]),
+            (Film(Do::Quieter), "Quieter", &[k(N, Key::OpenBracket)]),
+            (Film(Do::Link), "Link / unlink", &[k(C, Key::L)]),
+            (Film(Do::Detach), "Give the sound a clip of its own", &[]),
+            (Film(Do::Enable), "Switch clip on / off", &[k(S, Key::E)]),
+            (Film(Do::Whole), "Follow the length of the shot again", &[]),
+            (Film(Do::Here), "Select the clip at the playhead", &[k(N, Key::D)]),
+            (Film(Do::Match), "Open the source at this frame", &[k(N, Key::F)]),
+        ],
+    ),
+    (
+        "Film",
+        &[
+            (Film(Do::Play), "Play / stop", &[k(N, Key::Space)]),
+            (Film(Do::Back), "Play backwards, again for faster", &[k(N, Key::J)]),
+            (Film(Do::Halt), "Stop", &[k(N, Key::K)]),
+            (Film(Do::Forward), "Play forwards, again for faster", &[k(N, Key::L)]),
+            (Film(Do::Loop), "Loop playback", &[]),
+            (Film(Do::PrevFrame), "Previous frame", &[k(N, Key::ArrowLeft)]),
+            (Film(Do::NextFrame), "Next frame", &[k(N, Key::ArrowRight)]),
+            (Film(Do::Back5), "Five frames back", &[k(S, Key::ArrowLeft)]),
+            (Film(Do::Forward5), "Five frames on", &[k(S, Key::ArrowRight)]),
+            (Film(Do::PrevCut), "Previous cut", &[k(N, Key::ArrowUp)]),
+            (Film(Do::NextCut), "Next cut", &[k(N, Key::ArrowDown)]),
+            (Film(Do::Start), "Start", &[k(N, Key::Home)]),
+            (Film(Do::End), "End", &[k(N, Key::End)]),
+            (Film(Do::MarkIn), "Mark in", &[k(N, Key::I)]),
+            (Film(Do::MarkOut), "Mark out", &[k(N, Key::O)]),
+            (Film(Do::MarkClip), "Mark in and out around the clip", &[k(N, Key::X)]),
+            (Film(Do::ClearMarks), "Clear in and out", &[k(CS, Key::X)]),
+            (Film(Do::GoToIn), "Go to in", &[k(S, Key::I)]),
+            (Film(Do::GoToOut), "Go to out", &[k(S, Key::O)]),
+            (Film(Do::Insert), "Insert here, the rest moves along", &[k(N, Key::Comma)]),
+            (Film(Do::Overwrite), "Put over what is here", &[k(N, Key::Period)]),
+            (Film(Do::Append), "Add at the end", &[k(S, Key::Period)]),
+            (Film(Do::Lift), "Lift from in to out, leave a gap", &[k(N, Key::Semicolon)]),
+            (Film(Do::Extract), "Take out from in to out, close the gap", &[k(N, Key::Quote)]),
+            (Film(Do::Marker), "Marker", &[k(N, Key::M)]),
+            (Film(Do::PrevMarker), "Previous marker", &[k(CS, Key::M)]),
+            (Film(Do::NextMarker), "Next marker", &[k(S, Key::M)]),
+            (Film(Do::NewShot), "New empty shot here", &[k(CS, Key::N)]),
+            (Film(Do::AddMissing), "Add the shots that are missing", &[]),
+            (Film(Do::Title), "New title", &[k(C, Key::T)]),
+            (Film(Do::Import), "Import sounds, pictures and movies…", &[k(C, Key::I)]),
+            (Film(Do::Record), "Record your voice", &[k(S, Key::R)]),
+            (Film(Do::AddVideo), "New picture track", &[]),
+            (Film(Do::AddAudio), "New sound track", &[]),
+            (Film(Do::Version), "Duplicate this edit", &[]),
+            (Film(Do::Send), "Send to Premiere / Resolve…", &[]),
+            (Film(Do::Snap), "Snap to cuts and markers", &[k(N, Key::S)]),
+            (Film(Do::Linked), "Linked clips are selected together", &[]),
+            (Film(Do::ZoomIn), "Zoom in", &[k(N, Key::Equals), k(N, Key::Plus)]),
+            (Film(Do::ZoomOut), "Zoom out", &[k(N, Key::Minus)]),
+            (Film(Do::ZoomFit), "Show the whole film", &[k(N, Key::Backslash)]),
         ],
     ),
     (
@@ -374,6 +487,9 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
     ),
 ];
 
+/// The tools of Edit mode.
+pub const CUTTING: &str = "Cutting tools";
+
 /// Sections without a menu: the first needs a key, the second is in the
 /// options of the tools.
 pub const HELD: &str = "Hold the key";
@@ -401,9 +517,19 @@ impl Cmd {
         })
     }
 
+    pub fn place(self) -> Place {
+        match self {
+            Film(_) => Place::Edit,
+            New | Open | Save | SaveAs | Export | ImportTvpaint | ProjectSettings | Quit => Place::Both,
+            Undo | Redo | Cut | Copy | Paste | SelectAll | Deselect | Cancel => Place::Both,
+            HidePanels | FullScreen | Shortcuts | EditMode => Place::Both,
+            _ => Place::Draw,
+        }
+    }
+
     /// Whether it can be one of several that run after each other.
     pub fn can_chain(self) -> bool {
-        !self.is_held() && !matches!(self, Chain(_) | Confirm | Quit)
+        !self.is_held() && self.place() != Place::Edit && !matches!(self, Chain(_) | Confirm | Quit | EditMode)
     }
 
     /// Empty for those that people made themselves: see [`App::label`].
@@ -412,7 +538,7 @@ impl Cmd {
     }
 
     pub fn shortcut(self, ctx: &egui::Context) -> String {
-        Keymap::get(ctx).of(self).first().map_or(String::new(), |k| keys::shown(k, ctx))
+        Keymap::get(ctx).main(self).map_or(String::new(), |k| keys::shown(&k, ctx))
     }
 
     /// Label plus shortcut, for tooltips.
@@ -425,6 +551,9 @@ impl Cmd {
 
     /// Commands that make sense to repeat while the key is held.
     fn repeats(self) -> bool {
+        if let Film(d) = self {
+            return d.repeats();
+        }
         matches!(
             self,
             Undo | Redo

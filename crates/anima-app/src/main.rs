@@ -9,6 +9,7 @@ mod commands;
 mod dialogs;
 mod drawings;
 mod files;
+mod film;
 mod flip;
 mod gpu;
 mod groups;

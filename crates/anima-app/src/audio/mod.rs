@@ -2,6 +2,7 @@
 //! is worked out from the same clock that chooses the frames, so the two can
 //! never drift apart.
 
+pub mod microphone;
 #[cfg_attr(any(target_os = "windows", target_os = "macos"), path = "system.rs")]
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), path = "alsa.rs")]
 mod output;
@@ -27,6 +28,8 @@ struct Playing {
     from: f64,
     part: Range<f64>,
     looped: bool,
+    /// Twice as fast is 2, below 0 is backwards.
+    speed: f64,
     began: Instant,
     /// Seconds since `began` of the next sample. [`UNKNOWN`] at first, so that
     /// the first samples are put in exactly the right place.
@@ -67,25 +70,34 @@ impl State {
         }
         let stopped = p.ending;
         let (step, len) = (1.0 / rate as f64, (p.part.end - p.part.start).max(1e-3));
+        let (fast, back) = (p.speed.abs().max(0.05), p.speed < 0.0);
+        // Where in the part it starts, counted in the direction it plays.
+        let first = if back { p.part.end - p.from } else { p.from - p.part.start };
         let mut done = ((-p.clock / step).ceil().max(0.0) as usize).min(out.len());
         p.clock += done as f64 * step;
         // Where the piece is over, counted from here; perhaps much later.
         let end = match p.looped {
             true => usize::MAX,
-            false => done + ((p.part.end - p.from - p.clock) / step).ceil().max(0.0) as usize,
+            false => done + (((len - first) / fast - p.clock) / step).ceil().max(0.0) as usize,
         };
         while done < out.len() {
-            let mut t = p.from + p.clock;
+            let mut t = first + p.clock * fast;
             if p.looped {
-                t = p.part.start + (t - p.part.start).rem_euclid(len);
+                t = t.rem_euclid(len);
             }
-            let left = ((p.part.end - t) / step).ceil();
+            let left = ((len - t) / (step * fast)).ceil();
             if left <= 0.0 && !p.looped {
                 p.ending = true;
                 break;
             }
             let n = (left.max(1.0) as usize).min(out.len() - done);
-            p.mix.render(t, rate, &mut out[done..done + n]);
+            let (piece, slow) = (&mut out[done..done + n], (rate as f64 / fast).round() as u32);
+            if back {
+                p.mix.render(p.part.end - t - (n - 1) as f64 / slow as f64, slow, piece);
+                piece.reverse();
+            } else {
+                p.mix.render(p.part.start + t, slow, piece);
+            }
             p.clock += n as f64 * step;
             done += n;
         }
@@ -172,13 +184,13 @@ impl Speaker {
 
     /// Starts at `from` seconds. Returns how long it takes until something is
     /// heard, for the picture to wait.
-    fn play(&mut self, mix: Mix, from: f64, part: Range<f64>, looped: bool) -> f64 {
+    pub fn play(&mut self, mix: Mix, from: f64, part: Range<f64>, looped: bool, speed: f64) -> f64 {
         let mut s = self.shared.lock();
         // The next samples are asked for a moment from now, or once the device
         // is open; nothing of the beginning should be lost until then.
         let delay = if s.open { (s.delay + 0.02).min(0.25) } else { 0.15 };
         let began = Instant::now() + Duration::from_secs_f64(delay);
-        s.playing = Some(Playing { mix, from, part, looped, began, clock: UNKNOWN, gain: 0.0, ending: false });
+        s.playing = Some(Playing { mix, from, part, looped, speed, began, clock: UNKNOWN, gain: 0.0, ending: false });
         s.error = None;
         drop(s);
         self.warm_up();
@@ -186,7 +198,7 @@ impl Speaker {
     }
 
     /// Other sounds, at the same time.
-    fn change(&self, mix: Mix) {
+    pub fn change(&self, mix: Mix) {
         if let Some(p) = &mut self.shared.lock().playing {
             p.mix = mix;
         }
@@ -219,7 +231,7 @@ impl App {
             return;
         }
         let looped = self.prefs.loop_playback || p.home().is_some();
-        let delay = self.speaker.play(mix, from, part, looped);
+        let delay = self.speaker.play(mix, from, part, looped, 1.0);
         p.wait(delay);
     }
 
@@ -241,14 +253,13 @@ impl App {
         }
         let fps = self.project.fps.max(1.0) as f64;
         let from = self.cursor.frame as f64 / fps;
-        self.speaker.play(mix, from, from..from + (1.0 / fps).max(0.07), false);
+        self.speaker.play(mix, from, from..from + (1.0 / fps).max(0.07), false, 1.0);
     }
 
     /// Reads all sounds of the project and opens the device if there are any.
     pub fn prepare_sounds(&mut self) {
         let p = &self.project;
-        let all = p.sounds.iter().chain(p.shots.iter().flat_map(|s| &s.sounds));
-        let clips: Vec<Arc<Clip>> = all.map(|s| s.clip.clone()).collect();
+        let clips: Vec<Arc<Clip>> = p.clips().into_iter().cloned().collect();
         if !clips.is_empty() {
             prepare(clips, &self.files.ctx);
             self.speaker.warm_up();
@@ -303,6 +314,7 @@ mod tests {
             from: 0.25,
             part: 0.2..0.8,
             looped: true,
+            speed: 1.0,
             began,
             clock: UNKNOWN,
             gain: 0.0,
@@ -335,7 +347,8 @@ mod tests {
         let began = Instant::now();
         let part = 0.5..0.52; // two buffers exactly
         let (clock, gain) = (UNKNOWN, 0.0);
-        let playing = Playing { mix: ramp(), from: 0.5, part, looped: false, began, clock, gain, ending: false };
+        let playing =
+            Playing { mix: ramp(), from: 0.5, part, looped: false, speed: 1.0, began, clock, gain, ending: false };
         let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut heard = Vec::new();
         for ms in [0, 10, 20] {
@@ -357,6 +370,7 @@ mod tests {
             from: 0.5,
             part: 0.5..0.52,
             looped: false,
+            speed: 1.0,
             began,
             clock: UNKNOWN,
             gain: 1.0,
@@ -370,5 +384,26 @@ mod tests {
         assert!(out[1199][0].abs() < 0.01, "faded out");
         assert_eq!(out[1210], [0.0; 2], "over");
         assert!(s.playing.is_none());
+    }
+
+    #[test]
+    fn faster_and_backwards() {
+        let play = |speed: f64, looped: bool, ms: u64| {
+            let began = Instant::now();
+            let (clock, gain, part) = (UNKNOWN, 0.0, 0.2..0.8);
+            let playing = Playing { mix: ramp(), from: 0.5, part, looped, speed, began, clock, gain, ending: false };
+            let mut s =
+                State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+            let mut out = vec![[0.0; 2]; 480];
+            s.fill(began + Duration::from_millis(ms), 0.0, 48_000, &mut out);
+            (time(out[479]), s.playing.is_some())
+        };
+        let close = |a: (f64, bool), b: f64| assert!((a.0 - b).abs() < 2e-3, "{a:?} {b}");
+        close(play(2.0, false, 0), 0.52);
+        close(play(-1.0, false, 0), 0.49);
+        close(play(-2.0, false, 40), 0.4);
+        close(play(-1.0, true, 390), 0.7);
+        assert_eq!(play(-4.0, false, 100), (0.0, false), "it is over");
+        close(play(4.0, true, 100), 0.34);
     }
 }

@@ -1,7 +1,7 @@
 //! Menu bar, tool options, tool strip, colours and brushes.
 
 use crate::app::{App, Form, Tool};
-use crate::commands::{self, Cmd, HELD, PAINT, TABLE};
+use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::library::{OWN, PREVIEW};
 use crate::{camera, light_table, presets, rough, theme};
@@ -15,9 +15,13 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6, 2));
     egui::Panel::top("menu").frame(frame).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
+            let other = if app.film.on { Place::Draw } else { Place::Edit };
             for (section, list) in TABLE.iter().filter(|s| ![HELD, PAINT].contains(&s.0)) {
+                if list.iter().all(|c| c.0.place() == other) {
+                    continue;
+                }
                 ui.menu_button(*section, |ui| {
-                    for (cmd, ..) in *list {
+                    for (cmd, ..) in list.iter().filter(|c| c.0.place() != other) {
                         // These two are in a menu of their own.
                         if matches!(cmd, Cmd::LayerPresets | Cmd::SavePreset) {
                             continue;
@@ -64,7 +68,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                             ui.separator();
                         }
                     }
-                    if *section == "View" {
+                    if *section == "View" && !app.film.on {
                         let changed = ui.checkbox(&mut app.prefs.pen_pressure, "Use pen pressure").changed();
                         if changed {
                             ui.close();
@@ -72,7 +76,36 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                     }
                 });
             }
+            modes(app, ui);
         });
+    });
+}
+
+/// The switch between drawing and editing.
+fn modes(app: &mut App, ui: &mut Ui) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (name, on, tip) in
+            [("Edit", true, "Cut the film together from the shots"), ("Draw", false, "Draw and animate the shots")]
+        {
+            let (r, b) = ui.allocate_exact_size(vec2(64.0, 22.0), Sense::click());
+            let is = app.film.on == on;
+            let fill = match (is, b.hovered()) {
+                (true, _) => theme::ACCENT,
+                (_, true) => theme::HOVER,
+                _ => theme::RAISED,
+            };
+            let corner = |on: bool| if on { 5 } else { 0 };
+            let (west, east) = (corner(!on), corner(on));
+            let round = egui::CornerRadius { nw: west, sw: west, ne: east, se: east };
+            ui.painter().rect_filled(r, round, fill);
+            let color = if is { Color32::BLACK } else { theme::TEXT };
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(12.5), color);
+            let key = Cmd::EditMode.shortcut(ui.ctx());
+            if b.on_hover_text(format!("{tip} ({key})")).clicked() {
+                app.set_editing(on);
+            }
+        }
     });
 }
 

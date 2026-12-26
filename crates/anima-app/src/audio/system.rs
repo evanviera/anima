@@ -1,8 +1,12 @@
 //! Windows and macOS.
 
+use super::microphone::Tape;
 use super::Shared;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, ErrorKind, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{
+    Device, ErrorKind, FromSample, InputCallbackInfo, OutputCallbackInfo, Sample, SampleFormat, SizedSample, Stream,
+    StreamConfig,
+};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,4 +66,57 @@ pub fn run(shared: &Arc<Shared>) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+fn open_input<T: SizedSample>(
+    tape: Arc<Tape>,
+    device: &Device,
+    config: StreamConfig,
+    failed: Arc<Mutex<Option<String>>>,
+) -> Result<Stream, cpal::Error>
+where
+    f32: FromSample<T>,
+{
+    let (channels, rate) = (config.channels.max(1) as usize, config.sample_rate);
+    let take = move |data: &[T], info: &InputCallbackInfo| {
+        let t = info.timestamp();
+        let now = Instant::now();
+        let at = now.checked_sub(t.callback.duration_since(t.capture)).unwrap_or(now);
+        let two = |f: &[T]| {
+            let left = f32::from_sample(f[0]);
+            [left, f.get(1).map_or(left, |v| f32::from_sample(*v))]
+        };
+        tape.add(at, rate, data.chunks_exact(channels).map(two));
+    };
+    let error = move |e: cpal::Error| match e.kind() {
+        ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => log::debug!("microphone: {e}"),
+        _ => *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string()),
+    };
+    device.build_input_stream(config, take, error, None)
+}
+
+/// Records until the tape is done.
+pub fn listen(tape: &Arc<Tape>) -> Result<(), String> {
+    let device = cpal::default_host().default_input_device().ok_or("there is no microphone")?;
+    let config = device.default_input_config().map_err(|e| e.to_string())?;
+    let (format, config) = (config.sample_format(), StreamConfig::from(config));
+    let failed = Arc::new(Mutex::new(None));
+    let stream = match format {
+        SampleFormat::F32 => open_input::<f32>(tape.clone(), &device, config, failed.clone()),
+        SampleFormat::F64 => open_input::<f64>(tape.clone(), &device, config, failed.clone()),
+        SampleFormat::I16 => open_input::<i16>(tape.clone(), &device, config, failed.clone()),
+        SampleFormat::I32 => open_input::<i32>(tape.clone(), &device, config, failed.clone()),
+        SampleFormat::U16 => open_input::<u16>(tape.clone(), &device, config, failed.clone()),
+        SampleFormat::U8 => open_input::<u8>(tape.clone(), &device, config, failed.clone()),
+        other => return Err(format!("the microphone gives {other}, which is not supported")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    while !tape.done() {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(e) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return Err(e);
+        }
+    }
+    Ok(())
 }

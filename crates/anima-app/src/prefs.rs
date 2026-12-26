@@ -206,6 +206,7 @@ pub enum Structure {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub film: crate::film::FilmPrefs,
     pub recent: Vec<PathBuf>,
     pub palette: Vec<[u8; 3]>,
     pub fg: [f32; 3],
@@ -243,6 +244,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
+            film: Default::default(),
             recent: Vec::new(),
             palette: Vec::new(),
             fg: [0.1, 0.1, 0.11],

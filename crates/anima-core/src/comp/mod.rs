@@ -71,6 +71,16 @@ impl File {
         File { id: new_id(), name: name.into(), bytes, reading: Mutex::new(()) }
     }
 
+    /// A picture from disk that Anima can show.
+    pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let file = File::new(name, std::fs::read(path).map_err(|e| e.to_string())?);
+        match file.pixels().0 {
+            0 => Err("this is not a picture that Anima can read".into()),
+            _ => Ok(file),
+        }
+    }
+
     /// The pixels, or a picture without any if the file cannot be read.
     pub fn pixels(&self) -> Arc<Decoded> {
         let known = || {

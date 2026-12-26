@@ -3,8 +3,9 @@
 use crate::app::App;
 use crate::commands::Cmd;
 use crate::dialogs::{After, Dialog};
-use crate::{keys, prefs};
+use crate::{film, keys, prefs};
 use anima_core::export::Progress;
+use anima_core::film::movie;
 use anima_core::history::Cursor;
 use anima_core::sound::{self, Clip, Sound};
 use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
@@ -551,12 +552,23 @@ impl App {
 
     pub fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+        if self.film.on && !paths.is_empty() {
+            // Those for the film go where they are dropped.
+            let (media, rest) = paths.into_iter().partition(|p| film::is_media(&extension(p)));
+            self.film.dropped(media, ctx.input(|i| i.time));
+            return self.open_paths(rest);
+        }
         self.open_paths(paths);
     }
 
     /// Files dropped on the window or given on the command line.
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let (mut projects, mut layers, mut sounds) = (Vec::new(), Vec::new(), Vec::new());
+        let (movies, paths): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|p| movie::EXTENSIONS.contains(&extension(p).as_str()));
+        if !movies.is_empty() {
+            self.import_media(movies, None);
+        }
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),

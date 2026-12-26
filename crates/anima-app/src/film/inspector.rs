@@ -1,0 +1,568 @@
+//! The settings of the selected clips, or of the film if there are none.
+
+use super::{from_timecode, timecode, Do, Speed, Tool};
+use crate::app::App;
+use crate::camera::ease_list;
+use crate::commands::Cmd;
+use crate::dialogs::{self, Outcome};
+use crate::keyrows::diamond;
+use crate::theme::{self, Icon};
+use anima_core::camera::{untouched, Pose};
+use anima_core::film::{fonts, Align, Source, Strip, Title};
+use anima_core::keyed::Keyed;
+use anima_core::sound::Sound;
+use anima_core::BlendMode;
+use egui::{vec2, Sense, Stroke, Ui, Vec2};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct State {
+    /// The text of the title is to be typed now.
+    pub type_title: bool,
+    /// A time that is being typed: which one, and the text.
+    time: Option<(egui::Id, String)>,
+    find_font: String,
+}
+
+const LABEL: f32 = 74.0;
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(10);
+    egui::Panel::right("film-inspector")
+        .resizable(true)
+        .default_size(258.0)
+        .size_range(220.0..=420.0)
+        .frame(frame)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let cut = app.cut();
+                let list: Vec<Arc<Strip>> = app.film.selected.iter().filter_map(|id| cut.strip(*id).cloned()).collect();
+                match app.film.joint.and_then(|id| cut.strip(id)) {
+                    _ if !list.is_empty() => clips(app, ui, &list),
+                    Some(s) => joint(app, ui, &s.clone()),
+                    None => film(app, ui),
+                }
+            });
+        });
+}
+
+fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(LABEL, 22.0), Sense::hover());
+        let font = egui::FontId::proportional(12.0);
+        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, font, theme::DIM);
+        add(ui)
+    })
+    .inner
+}
+
+/// A time that can be typed, or dragged like other numbers.
+fn time_field(app: &mut App, ui: &mut Ui, key: &str, value: u32, tip: &str) -> Option<u32> {
+    let fps = app.project.fps;
+    let id = ui.scope_id().with(key);
+    let (r, b) = ui.allocate_exact_size(vec2(72.0, 22.0), Sense::click_and_drag());
+    let mut out = None;
+    if let Some((_, mut text)) = app.film.inspector.time.take_if(|t| t.0 == id) {
+        let edit = ui.put(r, egui::TextEdit::singleline(&mut text).id(id.with("edit")));
+        if edit.lost_focus() {
+            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            out = from_timecode(&text, fps).filter(|v| !escaped && *v != value);
+        } else {
+            app.film.inspector.time = Some((id, text));
+        }
+        return out;
+    }
+    let fill = if b.hovered() { theme::HOVER } else { theme::RAISED };
+    ui.painter().rect_filled(r, 4.0, fill);
+    let font = egui::FontId::proportional(12.5);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, timecode(value, fps), font, theme::TEXT);
+    if b.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if b.drag_started() {
+        ui.data_mut(|d| d.insert_temp(b.id, value as f32));
+        app.film.view.drags += 1;
+    }
+    if b.dragged() {
+        let v = ui.data(|d| d.get_temp::<f32>(b.id)).unwrap_or(value as f32) + b.drag_delta().x * 0.3;
+        ui.data_mut(|d| d.insert_temp(b.id, v));
+        out = Some(v.max(0.0).round() as u32).filter(|v| *v != value);
+    }
+    if b.clicked() {
+        let text = timecode(value, fps);
+        theme::select_all(ui.ctx(), id.with("edit"), text.len());
+        ui.ctx().memory_mut(|m| m.request_focus(id.with("edit")));
+        app.film.inspector.time = Some((id, text));
+    }
+    b.on_hover_text(format!("{tip}. {value} frames"));
+    out
+}
+
+/// The diamond for keys of a value. True if it was clicked.
+fn key_button(ui: &mut Ui, on: bool, keyed: bool) -> bool {
+    let (r, b) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let color = if on || b.hovered() { theme::ACCENT } else { theme::DIM };
+    let fill = if on { theme::ACCENT } else { egui::Color32::TRANSPARENT };
+    let line = Stroke::new(if keyed { 1.6 } else { 1.0 }, color);
+    diamond(ui.painter(), r.center(), 4.5, fill, line);
+    b.on_hover_text("Key at the playhead: with two of them the value changes in between").clicked()
+}
+
+impl App {
+    /// Changes all selected clips.
+    fn edit_selected(&mut self, label: &str, key: u64, f: impl Fn(&mut Strip)) {
+        let ids = self.film.selected.clone();
+        self.try_cut(label, key, |_, c| {
+            for id in &ids {
+                if let Some(s) = c.strip_mut(*id) {
+                    f(s);
+                }
+            }
+        });
+    }
+
+    /// One key per field and selection, so that dragging a number is one step.
+    fn field_key(&self, field: u64) -> u64 {
+        let first = self.film.selected.first().copied().unwrap_or(0);
+        0x63_0000_0000 ^ first.rotate_left(17) ^ (field << 56) ^ self.film.view.drags
+    }
+}
+
+/// A number with keys, in percent. `of` finds it in a clip.
+fn keyed_percent(
+    app: &mut App,
+    ui: &mut Ui,
+    label: &str,
+    field: u64,
+    max: f32,
+    s: &Strip,
+    of: impl Fn(&mut Strip) -> &mut Keyed<f32>,
+) {
+    let mut copy = s.clone();
+    let k = of(&mut copy).clone();
+    let head = app.film.frame as i64;
+    let at = |s: &Strip| (head - s.start as i64).clamp(0, s.len as i64 - 1) as i32;
+    let n = at(s);
+    row(ui, label, |ui| {
+        let mut v = k.at(n) * 100.0;
+        let slider = egui::Slider::new(&mut v, 0.0..=max * 100.0).show_value(false).trailing_fill(true);
+        ui.spacing_mut().slider_width = (ui.available_width() - 82.0).max(40.0);
+        let a = ui.add(slider);
+        let b = ui.add(egui::DragValue::new(&mut v).range(0.0..=max * 100.0).suffix(" %").max_decimals(0));
+        if a.drag_started() || b.drag_started() {
+            app.film.view.drags += 1;
+        }
+        if a.changed() || b.changed() {
+            app.edit_selected(label, app.field_key(field), |s| {
+                let n = (head - s.start as i64).clamp(0, s.len as i64 - 1) as i32;
+                of(s).set(n, v / 100.0);
+            });
+            app.refresh_film_sound();
+        }
+        let on = k.key_at(n).is_some();
+        if key_button(ui, on, k.is_keyed()) {
+            app.edit_selected("Key", 0, |s| {
+                let n = (head - s.start as i64).clamp(0, s.len as i64 - 1) as i32;
+                let k = of(s);
+                let v = k.at(n);
+                match on {
+                    true => _ = k.remove_key(n),
+                    false => k.add_key(n, v),
+                }
+            });
+        }
+    });
+    if let Some(key) = k.key_at(n) {
+        row(ui, "", |ui| {
+            let ease = key.ease;
+            ui.menu_button(ease.label(), |ui| {
+                if let Some(e) = ease_list(ui, ease) {
+                    app.edit_selected("Easing", 0, |s| of(s).set_ease(n, e));
+                    ui.close();
+                }
+            });
+            let keys = k.keys();
+            ui.weak(format!("key {} of {}", keys.iter().position(|o| o.frame == n).unwrap_or(0) + 1, keys.len()));
+        });
+    }
+}
+
+fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
+    let cut = app.cut();
+    let picture = |s: &Arc<Strip>| cut.find(s.id).is_some_and(|f| f.0.video);
+    let s = list.iter().find(|s| picture(s)).unwrap_or(&list[0]).clone();
+    let video = picture(&s);
+    let one = list.len() == 1;
+    let locked = !cut.is_free(s.id);
+
+    ui.horizontal(|ui| {
+        let icon = match &s.source {
+            Source::Shot(_) => Icon::Brush,
+            Source::Sound(_) => Icon::Sound,
+            Source::Title(_) => Icon::Text,
+            _ => Icon::Final,
+        };
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        icon.paint(ui.painter(), r, theme::ACCENT);
+        let title = s.title(&app.project).to_owned();
+        let text = if one { title } else { format!("{} clips", list.len()) };
+        ui.add(egui::Label::new(egui::RichText::new(text).size(14.0).strong()).truncate());
+    });
+    if locked {
+        ui.weak("This track is locked");
+        return;
+    }
+    ui.horizontal(|ui| {
+        let mut on = s.on;
+        if ui.checkbox(&mut on, "On").on_hover_text(Cmd::Film(Do::Enable).tip(ui.ctx())).changed() {
+            app.edit_selected("Clip on / off", 0, |s| s.on = on);
+        }
+        if video && matches!(s.source, Source::Shot(_)) && ui.button("Draw on it").clicked() {
+            app.draw_on(s.id);
+        }
+        if ui.button("Source").on_hover_text(Cmd::Film(Do::Match).tip(ui.ctx())).clicked() {
+            app.open_source(s.source.clone(), s.source_frame(0).max(0) as u32);
+        }
+    });
+
+    if let (true, Source::Title(t)) = (one, &s.source) {
+        title(app, ui, &s, t);
+    }
+
+    if one {
+        section(ui, "Time");
+        row(ui, "Starts at", |ui| {
+            if let Some(v) = time_field(app, ui, "start", s.start, "Where it is in the film") {
+                let by = v as i64 - s.start as i64;
+                let ids = app.film.selected.clone();
+                app.try_cut("Move", app.field_key(1), |_, c| c.shift(&ids, by, (0, 0), false));
+            }
+        });
+        row(ui, "Length", |ui| {
+            if let Some(v) = time_field(app, ui, "length", s.len, "How long it is, to the next clip at most") {
+                let by = v.max(1) as i64 - s.len as i64;
+                app.try_cut("Trim", app.field_key(2), |p, c| {
+                    c.trim(p, s.id, anima_core::film::Edge::End, by, Default::default());
+                });
+            }
+            if s.whole {
+                ui.weak("whole shot").on_hover_text("It gets longer and shorter with the shot, until you trim it");
+            } else if matches!(s.source, Source::Shot(_))
+                && ui.small_button("Whole shot").on_hover_text(Cmd::Film(Do::Whole).label()).clicked()
+            {
+                app.run(Cmd::Film(Do::Whole), ui.ctx());
+            }
+        });
+    }
+    row(ui, "Speed", |ui| {
+        let text = if s.speed == 0.0 { "Still".into() } else { format!("{:.0} %", s.speed * 100.0) };
+        if ui.button(text).on_hover_text(Cmd::Film(Do::Speed).tip(ui.ctx())).clicked() {
+            app.run(Cmd::Film(Do::Speed), ui.ctx());
+        }
+        if video && ui.button("Freeze").on_hover_text(Cmd::Film(Do::Freeze).tip(ui.ctx())).clicked() {
+            app.run(Cmd::Film(Do::Freeze), ui.ctx());
+        }
+        if ui.button("Reverse").clicked() {
+            app.run(Cmd::Film(Do::Reverse), ui.ctx());
+        }
+    });
+    for (i, name) in ["Fade in", "Fade out"].into_iter().enumerate() {
+        row(ui, name, |ui| {
+            let tip = "Drag the small square at the upper corner of the clip, or type it here";
+            if let Some(v) = time_field(app, ui, name, s.fade[i], tip) {
+                app.edit_selected(name, app.field_key(3 + i as u64), |s| s.fade[i] = v.min(s.len));
+            }
+            if s.fade[i] > 0 && ui.small_button("Off").clicked() {
+                app.edit_selected(name, 0, |s| s.fade[i] = 0);
+            }
+        });
+    }
+
+    if video {
+        section(ui, "Picture");
+        row(ui, "Punch in", |ui| {
+            let n = (app.film.frame as i64 - s.start as i64).clamp(0, s.len as i64 - 1) as i32;
+            let mut zoom = s.view.at(n).zoom * 100.0;
+            let field = egui::DragValue::new(&mut zoom).range(5.0..=2000.0).suffix(" %").max_decimals(0);
+            let r = ui.add(field);
+            if r.drag_started() {
+                app.film.view.drags += 1;
+            }
+            if r.changed() {
+                app.edit_selected("Punch in", app.field_key(5), |s| {
+                    let pose = s.view.at(n);
+                    s.view.set(n, Pose { zoom: zoom / 100.0, ..pose });
+                });
+            }
+            let on = app.film.tool == Tool::Punch;
+            if ui
+                .selectable_label(on, "Draw frame")
+                .on_hover_text(Cmd::Film(Do::Use(Tool::Punch)).tip(ui.ctx()))
+                .clicked()
+            {
+                app.film.tool = if on { Tool::Select } else { Tool::Punch };
+                if !s.contains(app.film.frame) {
+                    app.go_to(s.start);
+                }
+            }
+            if !untouched(&s.view) && ui.small_button("Reset").clicked() {
+                app.edit_selected("Take the punch-in away", 0, |s| s.view = Default::default());
+            }
+        });
+        keyed_percent(app, ui, "Opacity", 6, 1.0, &s, |s| &mut s.opacity);
+        row(ui, "Blend", |ui| {
+            egui::ComboBox::from_id_salt("clip-blend").selected_text(s.blend.label()).height(420.0).show_ui(ui, |ui| {
+                for m in BlendMode::ALL {
+                    if ui.selectable_label(m == s.blend, m.label()).clicked() {
+                        app.edit_selected("Blend mode", 0, |s| s.blend = m);
+                    }
+                }
+            });
+        });
+        if matches!(s.source, Source::Shot(_)) {
+            row(ui, "Paper", |ui| {
+                let mut paper = s.paper;
+                let tip = "Off: where nothing is painted, the tracks below can be seen";
+                if ui.checkbox(&mut paper, "With its paper").on_hover_text(tip).changed() {
+                    app.edit_selected("Paper", 0, |s| s.paper = paper);
+                }
+            });
+        }
+    }
+
+    let heard = list.iter().find(|s| app.has_sound(s)).cloned();
+    if let Some(s) = heard {
+        section(ui, "Sound");
+        if cut.find(s.id).is_some_and(|f| f.0.video) {
+            row(ui, "", |ui| {
+                let mut on = !s.silent;
+                if ui.checkbox(&mut on, "Heard").changed() {
+                    app.edit_selected("Sound on / off", 0, |s| s.silent = !on);
+                    app.refresh_film_sound();
+                }
+                if !s.silent && ui.small_button("Own clip").on_hover_text(Cmd::Film(Do::Detach).label()).clicked() {
+                    app.run(Cmd::Film(Do::Detach), ui.ctx());
+                }
+            });
+        }
+        keyed_percent(app, ui, "Volume", 7, 2.0_f32.min(Sound::MAX_VOLUME), &s, |s| &mut s.volume);
+    }
+}
+
+fn section(ui: &mut Ui, name: &str) {
+    ui.add_space(6.0);
+    ui.separator();
+    theme::title(ui, name);
+}
+
+fn joint(app: &mut App, ui: &mut Ui, s: &Strip) {
+    ui.label(egui::RichText::new("Dissolve").size(14.0).strong());
+    row(ui, "Length", |ui| {
+        if let Some(v) = time_field(app, ui, "dissolve", s.dissolve, "From one clip to the other") {
+            let key = app.field_key(8);
+            app.edit_strip("Dissolve", key, s.id, |s| s.dissolve = v.max(1));
+        }
+        if ui.button("Remove").clicked() {
+            app.edit_strip("Remove dissolve", 0, s.id, |s| s.dissolve = 0);
+            app.film.joint = None;
+        }
+    });
+    ui.weak("Around the cut, half on each side. What the clips do not show any more is used for it, or else their first and last pictures stay.");
+}
+
+fn title(app: &mut App, ui: &mut Ui, s: &Strip, t: &Arc<Title>) {
+    section(ui, "Title");
+    let mut new = (**t).clone();
+    let edit = egui::TextEdit::multiline(&mut new.text).desired_rows(2).desired_width(f32::INFINITY);
+    let r = ui.add(edit.id_salt("title-text"));
+    if std::mem::take(&mut app.film.inspector.type_title) {
+        r.request_focus();
+        theme::select_all(ui.ctx(), r.id, new.text.chars().count());
+    }
+
+    row(ui, "Font", |ui| {
+        let known = fonts::known();
+        let name = if new.font.is_empty() { "Built in" } else { &new.font };
+        let combo =
+            egui::ComboBox::from_id_salt("title-font").selected_text(name.to_owned()).width(130.0).height(360.0);
+        combo.show_ui(ui, |ui| {
+            let Some(all) = known else {
+                ui.weak("Looking for fonts …");
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            };
+            let find = &mut app.film.inspector.find_font;
+            ui.add(egui::TextEdit::singleline(find).hint_text("Search"));
+            let find = find.to_lowercase();
+            let mut names: Vec<&str> = all.iter().map(|f| f.family.as_str()).collect();
+            names.dedup();
+            for n in names.into_iter().filter(|n| n.to_lowercase().contains(&find)) {
+                if ui.selectable_label(n == new.font, n).clicked() {
+                    let styles: Vec<&str> = styles(n);
+                    if !styles.contains(&new.style.as_str()) {
+                        let usual = ["Bold", "Regular", "Book", "Medium"].into_iter().find(|s| styles.contains(s));
+                        new.style = usual.or(styles.first().copied()).unwrap_or("").into();
+                    }
+                    new.font = n.into();
+                    ui.close();
+                }
+            }
+        });
+    });
+    row(ui, "Style", |ui| {
+        egui::ComboBox::from_id_salt("title-style").selected_text(new.style.clone()).width(130.0).show_ui(ui, |ui| {
+            for n in styles(&new.font.clone()) {
+                if ui.selectable_label(n == new.style, n).clicked() {
+                    new.style = n.into();
+                }
+            }
+        });
+    });
+    let mut dragging = r.has_focus();
+    let mut number = |ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>| {
+        row(ui, label, |ui| {
+            let mut shown = *v * 100.0;
+            let range = range.start() * 100.0..=range.end() * 100.0;
+            let r = ui.add(egui::DragValue::new(&mut shown).range(range).suffix(" %").speed(0.2).max_decimals(1));
+            dragging |= r.dragged();
+            if r.changed() {
+                *v = shown / 100.0;
+            }
+        })
+    };
+    number(ui, "Size", &mut new.size, Title::SIZE);
+    number(ui, "Lines", &mut new.line, 0.5..=4.0);
+    number(ui, "Letters", &mut new.track, -0.2..=2.0);
+    row(ui, "Colour", |ui| {
+        ui.color_edit_button_srgb(&mut new.colour);
+        ui.checkbox(&mut new.shadow, "Shadow");
+    });
+    row(ui, "Align", |ui| {
+        for (a, n) in [(Align::Left, "Left"), (Align::Centre, "Centre"), (Align::Right, "Right")] {
+            ui.selectable_value(&mut new.align, a, n);
+        }
+    });
+    row(ui, "Place", |ui| {
+        for (v, tip) in [(&mut new.x, "Across"), (&mut new.y, "Down")] {
+            let mut shown = *v * 100.0;
+            let field = egui::DragValue::new(&mut shown).range(-50.0..=150.0).suffix(" %").speed(0.2).max_decimals(1);
+            if ui.add(field).on_hover_text(tip).changed() {
+                *v = shown / 100.0;
+            }
+        }
+        if (new.x, new.y) != (0.5, 0.5) && ui.small_button("Centre").clicked() {
+            (new.x, new.y) = (0.5, 0.5);
+        }
+    });
+    row(ui, "Card", |ui| {
+        let mut on = new.card.is_some();
+        if ui.checkbox(&mut on, "").on_hover_text("Fills the frame behind the text").changed() {
+            new.card = on.then_some([0, 0, 0]);
+        }
+        if let Some(c) = &mut new.card {
+            ui.color_edit_button_srgb(c);
+        }
+    });
+    if new != **t {
+        // Typing is one step, and so is dragging a number.
+        let key = app.field_key(9);
+        app.edit_strip("Edit title", key, s.id, |s| s.source = Source::Title(Arc::new(new)));
+    }
+}
+
+fn styles(family: &str) -> Vec<&'static str> {
+    let all = fonts::known().unwrap_or_default();
+    all.iter().filter(|f| f.family == family).map(|f| f.style.as_str()).collect()
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Nothing is selected: something about the film itself.
+fn film(app: &mut App, ui: &mut Ui) {
+    let cut = app.cut();
+    ui.label(egui::RichText::new(cut.name.clone()).size(14.0).strong());
+    let p = &app.project;
+    let len = cut.len();
+    ui.weak(format!("{} long, {}", timecode(len, p.fps), count(len as usize, "frame")));
+    ui.weak(format!("{} x {}, {} pictures a second", p.width, p.height, p.fps));
+    let shots = cut.strips().filter(|(_, s)| matches!(s.source, Source::Shot(_))).count();
+    ui.weak(format!("{} from {}", count(shots, "clip"), count(p.shots.len(), "shot")));
+    ui.add_space(4.0);
+    let missing = app.missing_shots().len();
+    if missing > 0 {
+        let text = if missing == 1 { "One shot is not in it".into() } else { format!("{missing} shots are not in it") };
+        ui.horizontal(|ui| {
+            ui.label(text);
+            if ui.button("Add at the end").clicked() {
+                app.run(Cmd::Film(Do::AddMissing), ui.ctx());
+            }
+        });
+    }
+    section(ui, "Finish");
+    if ui.add_sized([ui.available_width(), 26.0], egui::Button::new("Export the film…")).clicked() {
+        app.run(Cmd::Export, ui.ctx());
+    }
+    ui.add_enabled_ui(app.can(Cmd::Film(Do::Send)), |ui| {
+        if ui.add_sized([ui.available_width(), 26.0], egui::Button::new("Send to Premiere / Resolve…")).clicked() {
+            app.run(Cmd::Film(Do::Send), ui.ctx());
+        }
+    });
+    section(ui, "Good to know");
+    let key = |c: Cmd| c.shortcut(ui.ctx());
+    let draw = key(Cmd::EditMode);
+    for t in [
+        format!("Double-click a clip to draw on its shot. {draw} brings you back here."),
+        "The film is made of the shots themselves. What you draw is in it at once.".to_owned(),
+        format!(
+            "Space plays, {} {} {} go backwards, stop and forwards.",
+            key(Cmd::Film(Do::Back)),
+            key(Cmd::Film(Do::Halt)),
+            key(Cmd::Film(Do::Forward))
+        ),
+        "Ctrl makes room for what you drop. Alt takes only one of two linked clips, or a copy.".to_owned(),
+    ] {
+        ui.add(egui::Label::new(egui::RichText::new(t).color(theme::DIM)).wrap());
+    }
+}
+
+pub fn speed_dialog(ui: &mut Ui, s: &mut Speed, app: &App) -> Outcome {
+    ui.heading("Speed and length");
+    let fps = app.project.fps;
+    let len = |percent: f64| (s.span / (percent / 100.0).max(1e-4)).round().max(1.0) as u32;
+    ui.horizontal(|ui| {
+        ui.label("Speed");
+        ui.add(egui::DragValue::new(&mut s.percent).range(1.0..=10_000.0).suffix(" %").speed(0.5).max_decimals(1));
+        for p in [25.0, 50.0, 100.0, 200.0] {
+            if ui.small_button(format!("{p:.0}")).clicked() {
+                s.percent = p;
+            }
+        }
+    });
+    if s.ids.len() == 1 || app.cut().linked(&s.ids[..1]).len() == s.ids.len() {
+        ui.horizontal(|ui| {
+            ui.label("Length");
+            let mut frames = len(s.percent);
+            let field = egui::DragValue::new(&mut frames).range(1..=999_999).suffix(" frames");
+            if ui.add(field).changed() {
+                s.percent = s.span / frames as f64 * 100.0;
+            }
+            ui.weak(timecode(len(s.percent), fps));
+        });
+    }
+    ui.checkbox(&mut s.backwards, "Backwards");
+    ui.checkbox(&mut s.ripple, "Move everything after it along");
+    match dialogs::buttons(ui, "OK", true) {
+        Some(true) => {
+            let speed = s.percent / 100.0 * if s.backwards { -1.0 } else { 1.0 };
+            let (ids, ripple) = (s.ids.clone(), s.ripple);
+            Outcome::Do(Box::new(move |app| {
+                app.try_cut("Speed", 0, |_, c| super::drag::only(c, &ids, |c| c.set_speed(&ids, speed, ripple)));
+            }))
+        }
+        Some(false) => Outcome::Close,
+        None => Outcome::Stay,
+    }
+}

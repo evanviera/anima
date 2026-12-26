@@ -6,6 +6,7 @@ use crate::colors::Colors;
 use crate::commands::{self, Cmd};
 use crate::dialogs::{After, Dialog};
 use crate::files::{Files, Recovery};
+use crate::film;
 use crate::flip::Flipping;
 use crate::groups;
 use crate::keys::{Chain, KeyPrefs, Keymap};
@@ -202,6 +203,8 @@ pub struct App {
     pub pegs: Pegs,
     pub colors: Colors,
     pub speaker: Speaker,
+    /// Edit mode.
+    pub film: film::Film,
 
     pub files: Files,
     pub dialog: Option<Dialog>,
@@ -258,6 +261,7 @@ impl App {
             pegs: Pegs::default(),
             colors: Colors::default(),
             speaker: Speaker::default(),
+            film: film::Film::default(),
             files,
             dialog: None,
             hide_panels: false,
@@ -270,6 +274,7 @@ impl App {
         if !found.is_empty() {
             app.dialog = Some(Dialog::Recover(found));
         }
+        film::tidy_cache();
         app.open_paths(open);
         app
     }
@@ -303,6 +308,9 @@ impl App {
                 self.toast(format!("“{name}” has a timing of its own now"));
             }
         }
+        if !self.project.cuts.is_empty() {
+            Arc::make_mut(&mut self.project).follow_shots();
+        }
         self.after_change();
         r
     }
@@ -332,6 +340,8 @@ impl App {
         self.timeline.picked.keep_with(p.shots[c.shot].layers[c.layer].id);
         self.canvas.float = None;
         self.refresh_sound();
+        self.film_changed();
+        self.refresh_film_sound();
     }
 
     /// Replaces the whole document.
@@ -345,6 +355,9 @@ impl App {
         self.colors = Colors::default();
         self.preview = Preview::default();
         self.nodes = Nodes::default();
+        let editing = self.film.on;
+        self.film = film::Film::default();
+        self.film.on = editing;
         self.project = Arc::new(project);
         self.saved = self.project.clone();
         self.path = path;
@@ -353,6 +366,9 @@ impl App {
         self.cursor.layer = self.first_paint_layer();
         self.files.recovered = None;
         self.prepare_sounds();
+        if self.film.on {
+            self.prepare_film();
+        }
     }
 
     pub fn set_keys(&mut self, keys: KeyPrefs) {
@@ -546,6 +562,7 @@ impl App {
     // ---- Playback ---------------------------------------------------------
 
     pub fn stop(&mut self) {
+        self.stop_film();
         let Some(p) = self.player.take() else { return };
         self.speaker.stop();
         if let Some(home) = p.home() {
@@ -591,11 +608,21 @@ impl App {
             Cmd::Peek => self.final_on(),
             Cmd::HidePanels => self.hide_panels,
             Cmd::ClipLayer => self.layer().clip,
+            Cmd::EditMode => self.film.on,
+            Cmd::Film(d) => self.is_on_film(d),
             _ => false,
         }
     }
 
     pub fn can(&self, cmd: Cmd) -> bool {
+        match (cmd, cmd.place()) {
+            (Cmd::Film(d), _) => return self.film.on && self.can_film(d),
+            (Cmd::Copy | Cmd::Cut, _) if self.film.on => return !self.film.selected.is_empty(),
+            (Cmd::Paste, _) if self.film.on => return self.film.can_paste(),
+            (Cmd::Deselect, _) if self.film.on => return true,
+            (_, commands::Place::Draw) if self.film.on => return false,
+            _ => {}
+        }
         let l = self.layer();
         match cmd {
             Cmd::Undo => self.history.undo_label().is_some() || self.canvas.touched(),
@@ -691,7 +718,10 @@ impl App {
                 | Cmd::Groups
                 | Cmd::ReplaceColors
         );
-        if self.player.is_some() && !goes_on {
+        if self.film.on && self.run_editing(cmd, ctx) {
+            return;
+        }
+        if (self.player.is_some() || self.film.play.is_some()) && !goes_on {
             self.stop();
         }
         let (layer, frame) = (self.cursor.layer, self.cursor.frame);
@@ -714,6 +744,9 @@ impl App {
                 chain.cmds().for_each(|c| self.run(c, ctx));
                 self.history.join(mark, &self.chain_name(&chain));
             }
+            Cmd::EditMode => self.set_editing(!self.film.on),
+            // See `run_editing`.
+            Cmd::Film(_) => {}
             Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts(Default::default())),
 
             Cmd::Undo => {
@@ -1053,6 +1086,29 @@ impl App {
         }
     }
 
+    /// The panels and the canvas for drawing. Returns where the canvas is.
+    fn show_drawing(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Rect {
+        self.update_flip(ctx);
+        self.update_preview(ctx);
+        self.update_lines(ctx);
+        self.advance_playback(ctx);
+
+        if !self.hide_panels {
+            panels::menu_bar(self, ui);
+            panels::options_bar(self, ui);
+            timeline::show(self, ui);
+            panels::tool_strip(self, ui);
+            if self.nodes.open {
+                nodes::show(self, ui);
+            } else {
+                panels::side_panel(self, ui);
+            }
+        }
+        groups::window(self, ctx);
+        swap::window(self, ctx);
+        canvas::show(self, ui)
+    }
+
     pub fn finish_quit(&mut self, ctx: &egui::Context) {
         self.closing = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1094,25 +1150,10 @@ impl eframe::App for App {
                 self.run(cmd, &ctx);
             }
         }
-        self.update_flip(&ctx);
-        self.update_preview(&ctx);
-        self.update_lines(&ctx);
-        self.advance_playback(&ctx);
-
-        if !self.hide_panels {
-            panels::menu_bar(self, ui);
-            panels::options_bar(self, ui);
-            timeline::show(self, ui);
-            panels::tool_strip(self, ui);
-            if self.nodes.open {
-                nodes::show(self, ui);
-            } else {
-                panels::side_panel(self, ui);
-            }
-        }
-        groups::window(self, &ctx);
-        swap::window(self, &ctx);
-        let area = canvas::show(self, ui);
+        let area = match self.film.on {
+            true => film::show(self, ui),
+            false => self.show_drawing(ui, &ctx),
+        };
         dialogs::show(self, &ctx);
         self.show_tasks(&ctx, area);
         self.show_toasts(&ctx, area);

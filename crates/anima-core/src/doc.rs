@@ -30,7 +30,8 @@ use std::sync::Arc;
 /// Longest exposure and timeline position we accept.
 pub const MAX_FRAME: u32 = 1_000_000;
 
-pub(crate) fn new_id() -> u64 {
+/// A number that nothing else has.
+pub fn new_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }

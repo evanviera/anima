@@ -354,15 +354,7 @@ impl App {
         }
         paths.sort();
         self.files.task("Reading pictures".into(), None, move || {
-            let read = |path: &PathBuf| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
-                let file = File::new(name.clone(), bytes);
-                if file.pixels().0 == 0 {
-                    return Err(format!("{name} is not a picture that Anima can read"));
-                }
-                Ok(Arc::new(file))
-            };
+            let read = |path: &PathBuf| File::read(path).map(Arc::new).map_err(|e| format!("{}: {e}", path.display()));
             let files: Result<Vec<_>, String> = paths.iter().map(read).collect();
             Box::new(move |app| match files {
                 Ok(files) => app.edit("Choose pictures", |p, _| {

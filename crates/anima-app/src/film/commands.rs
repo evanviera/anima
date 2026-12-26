@@ -1,0 +1,833 @@
+//! What the commands of Edit mode do.
+
+use super::{short, still_len, whole, Tool};
+use crate::app::App;
+use crate::commands::Cmd;
+use crate::dialogs::Dialog;
+use anima_core::film::{Cut, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
+use anima_core::keyed::{Key, Keyed};
+use anima_core::{doc::new_id, Instance, Layer, Shot};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Do {
+    Use(Tool),
+
+    Draw,
+    Split,
+    SplitAll,
+    TrimStart,
+    TrimEnd,
+    Extend,
+    EdgeBack,
+    EdgeForward,
+    Delete,
+    RippleDelete,
+    Left,
+    Right,
+    FarLeft,
+    FarRight,
+    Up,
+    Down,
+    Speed,
+    Reverse,
+    Freeze,
+    Dissolve,
+    ResetZoom,
+    Louder,
+    Quieter,
+    Link,
+    Detach,
+    Enable,
+    Whole,
+    Here,
+    Match,
+
+    Play,
+    Back,
+    Halt,
+    Forward,
+    Loop,
+    PrevFrame,
+    NextFrame,
+    Back5,
+    Forward5,
+    PrevCut,
+    NextCut,
+    Start,
+    End,
+    MarkIn,
+    MarkOut,
+    MarkClip,
+    ClearMarks,
+    GoToIn,
+    GoToOut,
+    Insert,
+    Overwrite,
+    Append,
+    Lift,
+    Extract,
+    Marker,
+    PrevMarker,
+    NextMarker,
+    NewShot,
+    AddMissing,
+    Title,
+    Import,
+    Record,
+    AddVideo,
+    AddAudio,
+    Version,
+    Send,
+    Snap,
+    Linked,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+}
+
+impl Do {
+    pub fn repeats(self) -> bool {
+        use Do::*;
+        matches!(
+            self,
+            EdgeBack
+                | EdgeForward
+                | Left
+                | Right
+                | FarLeft
+                | FarRight
+                | Louder
+                | Quieter
+                | PrevFrame
+                | NextFrame
+                | Back5
+                | Forward5
+                | PrevCut
+                | NextCut
+                | ZoomIn
+                | ZoomOut
+        )
+    }
+
+    /// Playback goes on. Everything else needs the playhead to stand still.
+    fn goes_on(self) -> bool {
+        use Do::*;
+        let film = matches!(self, Play | Back | Halt | Forward | Loop | MarkIn | MarkOut | Marker | Record);
+        film || matches!(self, Use(_) | Louder | Quieter | Snap | Linked | ZoomIn | ZoomOut | ZoomFit)
+    }
+}
+
+/// The settings of the dialog for speed and length.
+pub struct Speed {
+    pub ids: Vec<u64>,
+    pub percent: f64,
+    pub backwards: bool,
+    pub ripple: bool,
+    /// Frames of the source that are used, for the length.
+    pub span: f64,
+}
+
+/// Every value and key multiplied.
+fn scaled(k: &Keyed<f32>, by: f32) -> Keyed<f32> {
+    let v = |v: f32| (v * by).clamp(0.0, Track::MAX_VOLUME);
+    let keys = k.keys().iter().map(|k| Key { value: v(k.value), ..k.clone() }).collect();
+    Keyed::with_keys(v(k.value), keys)
+}
+
+impl App {
+    /// The clip at the playhead: on the track that is worked on if there is
+    /// one, or else the topmost.
+    fn here(&self) -> Option<u64> {
+        let (cut, f) = (self.cut(), self.film.frame);
+        let on = |t: Option<&Track>| t?.at(f).map(|s| s.id);
+        let above = || cut.video.iter().rev().find_map(|t| on(Some(t)));
+        on(cut.video.get(self.film.targets[0]))
+            .or_else(above)
+            .or_else(|| on(cut.audio.get(self.film.targets[1])))
+            .or_else(|| cut.audio.iter().find_map(|t| on(Some(t))))
+    }
+
+    /// The selected clips at the playhead, or else the one that is there.
+    fn at_head(&self) -> Vec<u64> {
+        let (cut, f) = (self.cut(), self.film.frame);
+        let at = |id: &u64| cut.strip(*id).is_some_and(|s| s.contains(f));
+        let list: Vec<u64> = self.film.selected.iter().copied().filter(at).collect();
+        if list.is_empty() {
+            self.here()
+                .map_or(Vec::new(), |id| if self.prefs.film.linked { self.cut().linked(&[id]) } else { vec![id] })
+        } else {
+            list
+        }
+    }
+
+    /// What commands about clips are for: the selected ones, or the one at the
+    /// playhead.
+    pub fn subjects(&self) -> Vec<u64> {
+        if self.film.selected.is_empty() {
+            self.here().map_or(Vec::new(), |id| self.cut().linked(&[id]))
+        } else {
+            self.film.selected.clone()
+        }
+    }
+
+    /// One of them, if only one can be meant.
+    pub fn subject(&self) -> Option<u64> {
+        let cut = self.cut();
+        let list = self.subjects();
+        let picture = |id: &u64| cut.find(*id).is_some_and(|(at, _)| at.video);
+        let at = |id: &u64| cut.strip(*id).is_some_and(|s| s.contains(self.film.frame));
+        let best = |f: &dyn Fn(&u64) -> bool| list.iter().copied().find(|id| f(id));
+        best(&|id| at(id) && picture(id)).or_else(|| best(&at)).or_else(|| best(&picture)).or(list.first().copied())
+    }
+
+    pub fn can_film(&self, d: Do) -> bool {
+        let cut = self.cut();
+        let some = || !self.subjects().is_empty();
+        match d {
+            Do::Delete | Do::RippleDelete => {
+                !self.film.selected.is_empty() || self.film.gap.is_some() || self.film.joint.is_some()
+            }
+            Do::Draw => {
+                self.subject().and_then(|id| cut.strip(id)).is_some_and(|s| matches!(s.source, Source::Shot(_)))
+            }
+            Do::Split | Do::TrimStart | Do::TrimEnd | Do::Match | Do::Here => self.here().is_some(),
+            Do::Speed | Do::Reverse | Do::Freeze | Do::Enable | Do::Louder | Do::Quieter => some(),
+            Do::Left | Do::Right | Do::FarLeft | Do::FarRight | Do::Up | Do::Down => !self.film.selected.is_empty(),
+            Do::EdgeBack | Do::EdgeForward => self.film.edge.is_some(),
+            Do::Link => self.film.selected.len() > 1 || self.linked_selection(),
+            Do::Detach => self.subject().and_then(|id| cut.strip(id)).is_some_and(|s| !s.silent && self.has_sound(s)),
+            Do::Whole => {
+                let trimmed = |s: &Arc<Strip>| matches!(s.source, Source::Shot(_)) && !s.whole;
+                self.subjects().iter().filter_map(|id| cut.strip(*id)).any(trimmed)
+            }
+            Do::ResetZoom => {
+                let zoomed = |s: &Arc<Strip>| !anima_core::camera::untouched(&s.view);
+                self.subjects().iter().filter_map(|id| cut.strip(*id)).any(zoomed)
+            }
+            Do::ClearMarks | Do::GoToIn | Do::GoToOut => match &self.film.source {
+                Some(s) if self.film.on_source => s.marks.is_some(),
+                _ => cut.marks.is_some(),
+            },
+            Do::Insert | Do::Overwrite | Do::Append => self.film.source.is_some() || !self.film.bin.picked.is_empty(),
+            Do::PrevMarker | Do::NextMarker => !cut.markers.is_empty(),
+            Do::AddMissing => !self.missing_shots().is_empty(),
+            Do::Send => !cut.is_empty(),
+            _ => true,
+        }
+    }
+
+    fn linked_selection(&self) -> bool {
+        let cut = self.cut();
+        self.film.selected.iter().filter_map(|id| cut.strip(*id)).any(|s| s.link.is_some())
+    }
+
+    /// Whether a picture clip can be heard.
+    pub fn has_sound(&self, s: &Strip) -> bool {
+        match &s.source {
+            Source::Shot(id) => self.project.shot_by_id(*id).is_some_and(|s| !s.sounds.is_empty()),
+            Source::Movie(m) => m.sound.is_some(),
+            Source::Sound(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_on_film(&self, d: Do) -> bool {
+        match d {
+            Do::Use(t) => self.film.tool == t,
+            Do::Play => self.film.play.is_some(),
+            Do::Loop => self.prefs.film.looped,
+            Do::Snap => self.prefs.film.snap,
+            Do::Linked => self.prefs.film.linked,
+            Do::Record => self.film.recording(),
+            _ => false,
+        }
+    }
+
+    /// Shots that are nowhere in the film.
+    pub fn missing_shots(&self) -> Vec<u64> {
+        let cut = self.cut();
+        self.project.shots.iter().map(|s| s.id).filter(|id| cut.first_of(*id).is_none()).collect()
+    }
+
+    /// Commands that work in both modes but mean something else here. True if
+    /// that was all there was to do.
+    pub fn run_editing(&mut self, cmd: Cmd, ctx: &egui::Context) -> bool {
+        match cmd {
+            Cmd::Film(d) => self.run_film(d, ctx),
+            Cmd::Copy | Cmd::Cut => {
+                self.copy_strips(ctx);
+                if cmd == Cmd::Cut {
+                    let ids = self.film.selected.clone();
+                    self.try_cut("Cut", 0, |_, c| _ = c.remove(&ids, false));
+                }
+            }
+            Cmd::Paste => self.paste_strips(),
+            Cmd::SelectAll => {
+                let cut = self.cut();
+                self.film.selected = cut.strips().filter(|(at, _)| !cut.track(*at).locked).map(|(_, s)| s.id).collect();
+            }
+            Cmd::Deselect | Cmd::Cancel => {
+                if self.drop_drag() {
+                    return true;
+                }
+                self.stop();
+                let f = &mut self.film;
+                let nothing = f.selected.is_empty() && f.edge.is_none() && f.gap.is_none() && f.joint.is_none();
+                (f.edge, f.gap, f.joint) = (None, None, None);
+                f.selected.clear();
+                if nothing && f.tool != Tool::Select {
+                    f.tool = Tool::Select;
+                } else if nothing && f.source.is_some() {
+                    self.close_source();
+                }
+            }
+            _ => return cmd.place() == crate::commands::Place::Draw,
+        }
+        true
+    }
+
+    fn copy_strips(&mut self, ctx: &egui::Context) {
+        let cut = self.cut();
+        let of = |id: &u64| cut.find(*id).map(|(at, i)| (at, (*cut.track(at).strips[i]).clone()));
+        self.film.clip = self.film.selected.iter().filter_map(of).collect();
+        if self.film.clip.is_empty() {
+            self.toast("Select a clip to copy it");
+        } else {
+            // Without this the system never says that something is pasted.
+            ctx.copy_text("Anima clips".into());
+        }
+    }
+
+    fn paste_strips(&mut self) {
+        let Some(first) = self.film.clip.iter().map(|(_, s)| s.start).min() else { return };
+        let mut links: HashMap<u64, u64> = HashMap::new();
+        let copy = |(at, s): &(Place, Strip)| {
+            let link = s.link.map(|l| *links.entry(l).or_insert_with(new_id));
+            (*at, Strip { id: new_id(), link, start: s.start - first + self.film.frame, ..s.clone() })
+        };
+        let list: Vec<_> = self.film.clip.iter().map(copy).filter(|(_, s)| self.still_there(&s.source)).collect();
+        let end = list.iter().map(|(_, s)| s.end()).max().unwrap_or(0);
+        self.put_at("Paste", list, false);
+        self.film.on_source = false;
+        self.go_to(end);
+    }
+
+    fn still_there(&self, s: &Source) -> bool {
+        !matches!(s, Source::Shot(id) if self.project.shot_by_id(*id).is_none())
+    }
+
+    pub fn run_film(&mut self, d: Do, ctx: &egui::Context) {
+        if !d.goes_on() {
+            self.stop_film();
+        }
+        let frame = self.film.frame;
+        let head = self.film_head();
+        match d {
+            Do::Use(t) => self.film.tool = t,
+
+            Do::Draw => {
+                if let Some(id) = self.subject() {
+                    self.draw_on(id);
+                }
+            }
+            Do::Split => {
+                let ids = self.at_head();
+                self.split(Some(ids), frame);
+            }
+            Do::SplitAll => self.split(None, frame),
+            Do::TrimStart | Do::TrimEnd => {
+                let Some(id) = self.at_head().first().copied() else { return };
+                let cut = self.cut();
+                let Some(s) = cut.strip(id) else { return };
+                let (edge, by) = match d {
+                    Do::TrimStart => (Edge::Start, frame as i64 - s.start as i64),
+                    _ => (Edge::End, frame as i64 - s.end() as i64),
+                };
+                let start = s.start;
+                if self.try_cut("Trim", 0, |p, c| _ = c.trim(p, id, edge, by, Trim::Ripple)) && d == Do::TrimStart {
+                    self.go_to(start);
+                }
+            }
+            Do::Extend => {
+                let Some((id, edge)) = self.film.edge.or_else(|| self.nearest_edge()) else {
+                    return self.toast("Click the edge of a clip first");
+                };
+                self.move_edge(id, edge, |at| frame as i64 - at as i64, Trim::Roll);
+            }
+            Do::EdgeBack | Do::EdgeForward => {
+                let Some((id, edge)) = self.film.edge else { return };
+                let by = if d == Do::EdgeForward { 1 } else { -1 };
+                self.move_edge(id, edge, |_| by, self.trim_kind(false));
+                // Look at what is there now.
+                if let Some(s) = self.cut().strip(id) {
+                    let at = if edge == Edge::Start { s.start } else { s.end() - 1 };
+                    self.film.on_source = false;
+                    self.go_to(at);
+                }
+            }
+            Do::Delete | Do::RippleDelete => self.delete(d == Do::RippleDelete),
+            Do::Left => self.nudge(-1, 0),
+            Do::Right => self.nudge(1, 0),
+            Do::FarLeft => self.nudge(-5, 0),
+            Do::FarRight => self.nudge(5, 0),
+            Do::Up => self.nudge(0, 1),
+            Do::Down => self.nudge(0, -1),
+            Do::Speed => {
+                let (cut, ids) = (self.cut(), self.subjects());
+                let Some(s) = ids.iter().find_map(|id| cut.strip(*id)) else { return };
+                let used = s.used();
+                let span = if s.speed == 0.0 { s.len as f64 } else { used.end - used.start };
+                let percent = if s.speed == 0.0 { 100.0 } else { s.speed.abs() * 100.0 };
+                let backwards = s.speed < 0.0;
+                self.dialog = Some(Dialog::Speed(Speed { ids, percent, backwards, ripple: true, span }));
+            }
+            Do::Reverse => {
+                let (cut, ids) = (self.cut(), self.subjects());
+                let list: Vec<(u64, f64)> =
+                    ids.iter().filter_map(|id| cut.strip(*id)).map(|s| (s.id, s.speed)).collect();
+                self.try_cut("Play backwards", 0, |_, c| {
+                    for (id, speed) in list.into_iter().filter(|(_, s)| *s != 0.0) {
+                        super::drag::only(c, &[id], |c| c.set_speed(&[id], -speed, false));
+                    }
+                });
+            }
+            Do::Freeze => {
+                let Some(id) = self.at_head().first().copied() else { return };
+                let mut made = None;
+                self.try_cut("Freeze", 0, |_, c| made = c.freeze(id, frame));
+                if let Some(id) = made {
+                    self.film.selected = vec![id];
+                    self.toast("The picture stands still from here to the end of the clip");
+                }
+            }
+            Do::Dissolve => self.dissolve(),
+            Do::ResetZoom => {
+                let ids = self.subjects();
+                self.try_cut("Take the punch-in away", 0, |_, c| {
+                    ids.iter().for_each(|id| _ = c.strip_mut(*id).map(|s| s.view = Default::default()));
+                });
+            }
+            Do::Louder | Do::Quieter => {
+                // A decibel up or down.
+                let by = if d == Do::Louder { 1.122 } else { 1.0 / 1.122 };
+                let ids: Vec<u64> = self.subjects();
+                self.try_cut("Volume", 0, |_, c| {
+                    for id in ids {
+                        if let Some(s) = c.strip_mut(id) {
+                            s.volume = scaled(&s.volume, by);
+                        }
+                    }
+                });
+            }
+            Do::Link => {
+                let ids = self.film.selected.clone();
+                let mut tied = false;
+                self.try_cut("Link", 0, |_, c| tied = c.toggle_link(&ids));
+                self.toast(if tied { "These clips move together now" } else { "These clips are on their own now" });
+            }
+            Do::Detach => {
+                let Some(id) = self.subject() else { return };
+                let mut made = None;
+                self.try_cut("Detach sound", 0, |_, c| made = c.detach_sound(id));
+                if let Some(sound) = made {
+                    self.film.selected = vec![id, sound];
+                    self.toast("The sound has a clip of its own. Hold Alt to move or trim only one of the two");
+                }
+            }
+            Do::Enable => {
+                let ids = self.subjects();
+                let on = !self.cut().strips().any(|(_, s)| ids.contains(&s.id) && s.on);
+                self.try_cut(if on { "Switch on" } else { "Switch off" }, 0, |_, c| {
+                    ids.iter().for_each(|id| _ = c.strip_mut(*id).map(|s| s.on = on));
+                });
+            }
+            Do::Whole => {
+                let ids = self.subjects();
+                self.try_cut("Follow the shot", 0, |_, c| {
+                    for id in ids {
+                        if let Some(s) = c.strip_mut(id).filter(|s| matches!(s.source, Source::Shot(_))) {
+                            (s.whole, s.speed) = (true, 1.0);
+                        }
+                    }
+                });
+            }
+            Do::Here => {
+                if let Some(id) = self.here() {
+                    self.select_strip(id, false);
+                }
+            }
+            Do::Match => {
+                let cut = self.cut();
+                let Some(s) = self.at_head().first().and_then(|id| cut.strip(*id)) else { return };
+                let n = s.source_frame(frame as i64 - s.start as i64).max(0) as u32;
+                self.open_source(s.source.clone(), n);
+            }
+
+            Do::Play => match self.film.play.is_some() {
+                true => self.stop(),
+                false => self.play_film(1.0),
+            },
+            Do::Back | Do::Forward => {
+                let to = if d == Do::Back { -1.0 } else { 1.0 };
+                let now = self.film.play.as_ref().map_or(0.0, |p| p.speed);
+                let speed = if now * to > 0.0 { (now * 2.0).clamp(-8.0, 8.0) } else { to };
+                self.play_film(speed);
+            }
+            Do::Halt => self.stop(),
+            Do::Loop => {
+                self.prefs.film.looped = !self.prefs.film.looped;
+                let text =
+                    if self.prefs.film.looped { "Playback goes round and round" } else { "Playback stops at the end" };
+                self.toast(text);
+            }
+            Do::PrevFrame => self.go_to(head.saturating_sub(1)),
+            Do::NextFrame => self.go_to(head + 1),
+            Do::Back5 => self.go_to(head.saturating_sub(5)),
+            Do::Forward5 => self.go_to(head + 5),
+            Do::PrevCut | Do::NextCut => {
+                let edges = self.stops();
+                let to = match d {
+                    Do::PrevCut => edges.iter().rev().find(|e| **e < head).or(edges.first()),
+                    _ => edges.iter().find(|e| **e > head),
+                };
+                if let Some(f) = to {
+                    self.go_to(*f);
+                }
+            }
+            Do::Start => self.go_to(0),
+            Do::End => {
+                let last = self.stops().last().copied().unwrap_or(0);
+                self.go_to(last);
+            }
+            Do::MarkIn | Do::MarkOut => {
+                let mark = |now: Option<(u32, u32)>, last: u32| match d {
+                    Do::MarkIn => (head, now.map_or(last, |m| m.1).max(head)),
+                    _ => (now.map_or(0, |m| m.0).min(head), head),
+                };
+                if let Some(s) = self.film.source.as_mut().filter(|_| self.film.on_source) {
+                    s.marks = Some(mark(s.marks, s.cut.len().max(1) - 1));
+                    return;
+                }
+                let label = if d == Do::MarkIn { "Mark in" } else { "Mark out" };
+                self.try_cut(label, 0, |_, c| c.marks = Some(mark(c.marks, c.len().max(1) - 1)));
+            }
+            Do::MarkClip => {
+                let (cut, ids) = (self.cut(), self.subjects());
+                let list = || ids.iter().filter_map(|id| cut.strip(*id));
+                let (Some(a), Some(b)) = (list().map(|s| s.start).min(), list().map(|s| s.end() - 1).max()) else {
+                    return;
+                };
+                self.try_cut("Mark in and out", 0, |_, c| c.marks = Some((a, b)));
+            }
+            Do::ClearMarks => match &mut self.film.source {
+                Some(s) if self.film.on_source => s.marks = None,
+                _ => _ = self.try_cut("Clear marks", 0, |_, c| c.marks = None),
+            },
+            Do::GoToIn | Do::GoToOut => {
+                let marks = match &self.film.source {
+                    Some(s) if self.film.on_source => s.marks,
+                    _ => self.cut().marks,
+                };
+                if let Some((a, b)) = marks {
+                    self.go_to(if d == Do::GoToIn { a } else { b });
+                }
+            }
+            Do::Insert | Do::Overwrite | Do::Append => self.put_picked(d),
+            Do::Lift | Do::Extract => {
+                let Some((a, b)) = self.cut().marks else {
+                    return self.toast("Mark a part of the film first: in and out");
+                };
+                let ripple = d == Do::Extract;
+                self.try_cut(if ripple { "Take out" } else { "Lift" }, 0, |_, c| {
+                    c.remove_range(a..b + 1, ripple);
+                    c.marks = None;
+                });
+                self.film.on_source = false;
+                self.go_to(a);
+            }
+            Do::Marker => {
+                self.film.on_source = false;
+                let there = self.cut().markers.iter().find(|m| m.frame == frame).map(|m| m.name.clone());
+                match there {
+                    Some(name) => self.film.view.naming = Some((frame, name, true)),
+                    None => self.edit_cut("Marker", 0, |_, c| {
+                        c.markers.push(Marker { frame, name: String::new(), tag: 0 });
+                        c.markers.sort_by_key(|m| m.frame);
+                    }),
+                }
+            }
+            Do::PrevMarker | Do::NextMarker => {
+                let cut = self.cut();
+                let mut all = cut.markers.iter().map(|m| m.frame);
+                let to = match d {
+                    Do::PrevMarker => all.rfind(|f| *f < frame),
+                    _ => all.find(|f| *f > frame),
+                };
+                self.film.on_source = false;
+                if let Some(f) = to {
+                    self.go_to(f);
+                }
+            }
+
+            Do::NewShot => self.new_shot_here(),
+            Do::AddMissing => {
+                let strips = self.missing_shots().iter().map(|id| whole(&self.project, &Source::Shot(*id))).collect();
+                self.append(strips);
+            }
+            Do::Title => self.new_title(),
+            Do::Import => self.pick_media(),
+            Do::Record => self.toggle_recording(),
+            Do::AddVideo | Do::AddAudio => {
+                let video = d == Do::AddVideo;
+                self.edit_cut("New track", 0, |_, c| c.add_track(video));
+            }
+            Do::Version => {
+                self.edit("Duplicate edit", |p, _| {
+                    p.film_mut();
+                    let copy = p.cuts[p.cut].duplicate(p.free_cut_name());
+                    p.cuts.push(Arc::new(copy));
+                    p.cut = p.cuts.len() - 1;
+                });
+                let name = self.cut().name.clone();
+                self.film.selected.clear();
+                self.toast(format!("This is “{name}” now. The other one stays as it was"));
+            }
+            Do::Send => self.send_film(),
+            Do::Snap => self.prefs.film.snap = !self.prefs.film.snap,
+            Do::Linked => self.prefs.film.linked = !self.prefs.film.linked,
+            Do::ZoomIn => self.film.view.zoom_by(1.4, self.film.frame),
+            Do::ZoomOut => self.film.view.zoom_by(1.0 / 1.4, self.film.frame),
+            Do::ZoomFit => self.film.view.fit = true,
+        }
+        ctx.request_repaint();
+    }
+
+    /// Where Up and Down go: every cut and the marks.
+    fn stops(&self) -> Vec<u32> {
+        let mut edges = match &self.film.source {
+            Some(s) if self.film.on_source => {
+                let mut e = vec![0, s.cut.len().max(1) - 1];
+                e.extend(s.marks.iter().flat_map(|m| [m.0, m.1]));
+                e
+            }
+            _ => {
+                let mut e = self.cut().edges();
+                e.push(0);
+                e
+            }
+        };
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
+    /// How edges are trimmed with the tool in hand. `other` is the key that
+    /// switches between leaving a gap and moving the rest along.
+    pub fn trim_kind(&self, other: bool) -> Trim {
+        match (self.film.tool, other) {
+            (Tool::Roll, _) => Trim::Roll,
+            (Tool::Ripple, false) | (Tool::Select, true) => Trim::Ripple,
+            _ => Trim::Plain,
+        }
+    }
+
+    fn move_edge(&mut self, id: u64, edge: Edge, by: impl Fn(u32) -> i64, trim: Trim) {
+        self.try_cut("Trim", 0, |p, c| {
+            let Some(s) = c.strip(id) else { return };
+            let by = by(if edge == Edge::Start { s.start } else { s.end() });
+            c.trim(p, id, edge, by, trim);
+        });
+    }
+
+    /// The edge closest to the playhead on the track that is worked on.
+    fn nearest_edge(&self) -> Option<(u64, Edge)> {
+        let (cut, f) = (self.cut(), self.film.frame);
+        let track = cut.video.get(self.film.targets[0])?;
+        let all = track.strips.iter().flat_map(|s| [(s.id, Edge::Start, s.start), (s.id, Edge::End, s.end())]);
+        all.min_by_key(|e| e.2.abs_diff(f)).map(|e| (e.0, e.1))
+    }
+
+    pub fn split(&mut self, ids: Option<Vec<u64>>, frame: u32) {
+        let mut made = Vec::new();
+        let done = self.try_cut("Cut", 0, |_, c| {
+            made = match &ids {
+                Some(ids) => super::drag::only(c, ids, |c| c.split_at(Some(ids), frame)),
+                None => c.split_at(None, frame),
+            }
+        });
+        if !done {
+            return self.toast("Move the playhead into a clip to cut it");
+        }
+        // What was selected stays selected on both sides of the cut.
+        if !self.film.selected.is_empty() && ids.is_some() {
+            self.film.selected.extend(made);
+        }
+    }
+
+    fn delete(&mut self, ripple: bool) {
+        if let Some(id) = self.film.joint.take() {
+            return self.edit_strip("Remove dissolve", 0, id, |s| s.dissolve = 0);
+        }
+        if let Some((at, frame)) = self.film.gap.take() {
+            if !self.try_cut("Close gap", 0, |_, c| _ = c.remove_gap(at, frame)) {
+                self.toast("Something on another track is in the way");
+            }
+            return;
+        }
+        let ids = std::mem::take(&mut self.film.selected);
+        let start = ids.iter().filter_map(|id| self.cut().strip(*id).map(|s| s.start)).min();
+        let label = if ids.len() == 1 { "Delete clip" } else { "Delete clips" };
+        if !self.try_cut(label, 0, |_, c| _ = c.remove(&ids, ripple)) {
+            self.toast("These clips are on a locked track");
+        } else if let (true, Some(f)) = (ripple, start) {
+            self.film.on_source = false;
+            self.go_to(f);
+        }
+    }
+
+    fn nudge(&mut self, by: i64, up: i32) {
+        let ids = self.film.selected.clone();
+        self.try_cut("Move", 0, |_, c| c.shift(&ids, by, (up, -up), false));
+    }
+
+    /// Dissolves at the cut that is meant, or takes them away again.
+    fn dissolve(&mut self) {
+        let (cut, len) = (self.cut(), short(self.project.fps));
+        let joined = |t: &Track, i: usize| i > 0 && t.strips[i - 1].end() == t.strips[i].start;
+        let picked = &self.film.selected;
+        let mut into: Vec<u64> = Vec::new();
+        if let Some((id, edge)) = self.film.edge {
+            if let Some((at, i)) = cut.find(id) {
+                let (t, i) = (cut.track(at), if edge == Edge::Start { i } else { i + 1 });
+                into.extend(t.strips.get(i).filter(|_| joined(t, i)).map(|s| s.id));
+            }
+        } else if picked.len() > 1 {
+            for (_, t) in cut.tracks() {
+                let both = |i: &usize| picked.contains(&t.strips[*i].id) && picked.contains(&t.strips[*i - 1].id);
+                into.extend((1..t.strips.len()).filter(both).filter(|i| joined(t, *i)).map(|i| t.strips[i].id));
+            }
+        }
+        if into.is_empty() {
+            // The nearest one of the clip that is selected, or on the track.
+            let track = picked.first().and_then(|id| cut.find(*id)).map_or(Place::video(self.film.targets[0]), |f| f.0);
+            let t = cut.track(track);
+            let near = (1..t.strips.len()).filter(|i| joined(t, *i));
+            let near = near.min_by_key(|i| t.strips[*i].start.abs_diff(self.film.frame));
+            into.extend(near.map(|i| t.strips[i].id));
+        }
+        if into.is_empty() {
+            return self.toast("There is no cut between two clips here. Fades are at the upper corners of a clip");
+        }
+        let all = into.iter().all(|id| cut.strip(*id).is_some_and(|s| s.dissolve > 0));
+        let label = if all { "Remove dissolve" } else { "Dissolve" };
+        self.try_cut(label, 0, |_, c| {
+            for id in &into {
+                if let Some(s) = c.strip_mut(*id) {
+                    s.dissolve = if all { 0 } else { len };
+                }
+            }
+        });
+        self.film.joint = into.first().copied().filter(|_| !all && into.len() == 1);
+    }
+
+    fn put_picked(&mut self, how: Do) {
+        let strips = self.picked_strips();
+        if strips.is_empty() {
+            return self.toast("Select something in the bin on the left first");
+        }
+        if how == Do::Append {
+            return self.append(strips);
+        }
+        // Marks of the film say where it goes.
+        let at = self.cut().marks.map_or(self.film.frame, |m| m.0);
+        let insert = how == Do::Insert;
+        let end = self.put_strips(if insert { "Insert" } else { "Overwrite" }, strips, at, insert);
+        self.film.on_source = false;
+        self.go_to(end);
+    }
+
+    /// Puts clips after everything else on their track.
+    pub fn append(&mut self, strips: Vec<Strip>) {
+        let Some(first) = strips.first() else { return };
+        let (cut, place) = (self.cut(), self.track_for(&first.source));
+        let list = if place.video { &cut.video } else { &cut.audio };
+        let at = list.get(place.track).map_or(0, |t| t.end());
+        let n = strips.len();
+        let end = self.put_strips("Add to the film", strips, at, false);
+        self.film.on_source = false;
+        self.go_to(end.saturating_sub(1));
+        if n > 1 {
+            self.toast(format!("Added {n} clips at the end"));
+        }
+    }
+
+    /// An empty shot in the gap at the playhead, or after the clip there.
+    pub fn new_shot_here(&mut self) {
+        let (cut, frame, fps) = (self.cut(), self.film.frame, self.project.fps);
+        let (track, frame) = match self.film.gap {
+            Some((at, f)) if at.video => (at.track, f),
+            _ => (self.film.targets[0], frame),
+        };
+        let t = &cut.video[track];
+        let usual = (fps * 2.0).round().max(1.0) as u32;
+        let (start, len, insert) = match (t.at(frame), t.gap(frame)) {
+            (Some(s), _) => (s.end(), usual, true),
+            (None, Some(g)) if g.end != u32::MAX => (g.start, g.end - g.start, false),
+            (None, g) => (g.map_or(frame, |g| g.start), usual, false),
+        };
+        // In the list of shots it follows the one before it.
+        let before = t.strips.iter().rev().filter(|s| s.start < start).find_map(|s| match s.source {
+            Source::Shot(id) => self.project.shots.iter().position(|s| s.id == id),
+            _ => None,
+        });
+        let mut shot = Shot::new(self.project.free_shot_name());
+        shot.layers = vec![Arc::new(Layer::with_instances("Layer 1", 0, vec![Instance::blank(len)]))];
+        let strip = Strip::of_shot(&shot, start);
+        let (id, name) = (strip.id, shot.name.clone());
+        self.edit("New shot", |p, c| {
+            p.film_mut();
+            let at = before.map_or(p.shots.len(), |i| i + 1);
+            p.shots.insert(at, Arc::new(shot));
+            if at <= c.shot {
+                c.shot += 1;
+            }
+            let i = p.cut;
+            let film = Arc::make_mut(&mut p.cuts[i]);
+            film.place(vec![(Place::video(track), strip)], insert);
+        });
+        self.film.selected = vec![id];
+        self.film.gap = None;
+        self.film.on_source = false;
+        self.go_to(start);
+        self.toast(format!("“{name}” is {len} frames long and empty. Double-click it to draw"));
+    }
+
+    fn new_title(&mut self) {
+        let title = Title { text: "Title".into(), shadow: true, ..Default::default() };
+        self.add_title(title);
+    }
+
+    /// Puts a title at the playhead, above what is there.
+    pub fn add_title(&mut self, title: Title) {
+        let (font, style) = anima_core::film::fonts::first_choice();
+        let title = Title { font, style, ..title };
+        let cut = self.cut();
+        let start = self.film.frame;
+        let len = still_len(self.project.fps);
+        let strip = Strip::new(Source::Title(Arc::new(title)), start, len);
+        let track = title_track(&cut, start, len);
+        self.put_at("New title", vec![(Place::video(track), strip)], false);
+        self.film.inspector.type_title = true;
+        self.film.on_source = false;
+    }
+}
+
+/// The lowest track that is free, with nothing above it that would hide it.
+fn title_track(cut: &Cut, start: u32, len: u32) -> usize {
+    let r = start..start + len;
+    let used = |t: &Track| t.strips.iter().any(|s| s.start < r.end && s.end() > r.start);
+    let top = cut.video.iter().rposition(used).map_or(0, |i| i + 1);
+    (top..cut.video.len()).find(|i| !cut.video[*i].locked).unwrap_or(cut.video.len())
+}

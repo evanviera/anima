@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::files::{Pick, PickKind};
+use crate::film;
 use crate::prefs::NewProject;
 use crate::{presets, shortcuts, theme, timing};
 use anima_core::export::{self, Progress, Range, Still};
@@ -28,9 +29,17 @@ pub enum Format {
     Frame,
 }
 
+/// What is exported.
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    Shot,
+    Shots,
+    Film,
+}
+
 pub struct Export {
     format: Format,
-    whole_project: bool,
+    what: What,
     background: bool,
     ffmpeg: bool,
 }
@@ -39,7 +48,11 @@ impl Export {
     pub fn new(app: &App) -> Export {
         Export {
             format: Format::Png,
-            whole_project: app.project.shots.len() > 1,
+            what: match app.project.shots.len() {
+                _ if app.film.on || !app.project.cuts.is_empty() => What::Film,
+                1 => What::Shot,
+                _ => What::Shots,
+            },
             background: true,
             ffmpeg: export::has_ffmpeg(),
         }
@@ -70,6 +83,7 @@ pub enum Dialog {
     Presets(presets::Editor),
     Repeat(timing::Repeat),
     Stretch(timing::Stretch),
+    Speed(film::Speed),
     /// A report to read, such as what an import had to leave out.
     Notes {
         title: String,
@@ -112,6 +126,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             },
             Dialog::Repeat(r) => timing::repeat_dialog(ui, r, app),
             Dialog::Stretch(s) => timing::stretch_dialog(ui, s, app),
+            Dialog::Speed(s) => film::speed_dialog(ui, s, app),
             Dialog::Notes { title, lines } => notes(ui, title, lines),
         }
     });
@@ -266,9 +281,15 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
     ui.separator();
     if e.format != Format::Frame {
         ui.horizontal(|ui| {
-            ui.radio_value(&mut e.whole_project, false, "This shot");
-            ui.radio_value(&mut e.whole_project, true, format!("All {} shots", app.project.shots.len()));
+            if app.film.on || !app.project.cuts.is_empty() {
+                ui.radio_value(&mut e.what, What::Film, "The film as edited");
+            }
+            ui.radio_value(&mut e.what, What::Shot, format!("Only “{}”", app.shot().name));
+            ui.radio_value(&mut e.what, What::Shots, format!("All {} shots", app.project.shots.len()));
         });
+        if let (What::Film, Some(_)) = (e.what, app.cut().marks) {
+            ui.weak("From in to out. Clear the marks for all of it.");
+        }
     }
     if matches!(e.format, Format::Png | Format::Frame) {
         ui.checkbox(&mut e.background, "Include the paper colour").on_hover_text("Off keeps the picture transparent");
@@ -279,19 +300,28 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
     }
     match buttons(ui, "Export…", !movie || e.ffmpeg) {
         Some(true) => {
-            let (format, whole, background) = (e.format, e.whole_project, e.background);
-            Outcome::Do(Box::new(move |app| start_export(app, format, whole, background)))
+            let (format, what, background) = (e.format, e.what, e.background);
+            Outcome::Do(Box::new(move |app| start_export(app, format, what, background)))
         }
         Some(false) => Outcome::Close,
         None => Outcome::Stay,
     }
 }
 
-fn start_export(app: &mut App, format: Format, whole: bool, background: bool) {
+fn start_export(app: &mut App, format: Format, what: What, background: bool) {
     let base = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
     let base = base.unwrap_or_else(|| app.project.name.clone());
     let shot = app.shot().name.clone();
-    let name: String = if whole && format != Format::Frame { base } else { format!("{base} {shot}") };
+    let film = app.film.on;
+    let name: String = match (what, format) {
+        (_, Format::Frame) if film => base,
+        (What::Shots, _) if format != Format::Frame => base,
+        (What::Film, _) if format != Format::Frame => match app.project.cuts.len() {
+            0 | 1 => base,
+            _ => format!("{base} {}", app.cut().name),
+        },
+        _ => format!("{base} {shot}"),
+    };
     let name: String = name.chars().map(|c| if "/\\:*?\"<>|".contains(c) { '-' } else { c }).collect();
     let (kind, filter) = match format {
         Format::Png => (PickKind::Folder, None),
@@ -299,7 +329,7 @@ fn start_export(app: &mut App, format: Format, whole: bool, background: bool) {
         Format::Mov => (PickKind::Save(format!("{name}.mov")), Some(("QuickTime movie", vec!["mov"]))),
         Format::Gif => (PickKind::Save(format!("{name}.gif")), Some(("GIF", vec!["gif"]))),
         Format::Frame => {
-            let f = app.cursor.frame + 1;
+            let f = if film { app.film.frame } else { app.cursor.frame } + 1;
             (PickKind::Save(format!("{name} {f:04}.png")), Some(("PNG", vec!["png"])))
         }
     };
@@ -324,7 +354,12 @@ fn start_export(app: &mut App, format: Format, whole: bool, background: bool) {
             }
             let project = app.project.clone();
             let (s, frame) = (app.cursor.shot, app.cursor.frame);
-            let range = if whole { Range::Project } else { Range::Shot(s) };
+            let range = match what {
+                What::Film => Range::Film,
+                What::Shots => Range::Project,
+                What::Shot => Range::Shot(s),
+            };
+            let still = if film { Still::Film(app.film.frame) } else { Still::Shot(s, frame) };
             let progress = Arc::new(Progress::default());
             let shown = (format != Format::Frame).then(|| progress.clone());
             app.files.task("Exporting".into(), shown, move || {
@@ -332,7 +367,7 @@ fn start_export(app: &mut App, format: Format, whole: bool, background: bool) {
                     Format::Png => export::export_sequence(&project, range, background, &path, &name, &progress),
                     Format::Mp4 | Format::Mov => export::export_movie(&project, range, &path, &progress),
                     Format::Gif => export::export_gif(&project, range, &path, &progress),
-                    Format::Frame => export::export_frame(&project, Still::Shot(s, frame), background, &path),
+                    Format::Frame => export::export_frame(&project, still, background, &path),
                 };
                 Box::new(move |app| match r {
                     Ok(()) => app.toast(format!("Exported to {}", path.display())),

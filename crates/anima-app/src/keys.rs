@@ -2,11 +2,12 @@
 //! made by the user, and reading a TVPaint keyboard file.
 
 use crate::app::{Form, Tool};
-use crate::commands::{Cmd, TABLE};
+use crate::commands::{Cmd, Place, TABLE};
 use anima_core::{Mark, StrokeMode};
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -275,6 +276,15 @@ pub struct Keymap {
     keys: HashMap<Cmd, Vec<KeyboardShortcut>>,
     /// Keys that are down and have given a command already.
     spent: Mutex<HashSet<Key>>,
+    /// The film is being edited, where other keys count.
+    editing: AtomicBool,
+}
+
+/// Whether two commands cannot have the same key. What is done to the film
+/// comes first in Edit mode, so it can use keys that mean something else
+/// everywhere else.
+fn clash(a: Cmd, b: Cmd) -> bool {
+    a != b && (a.place() == Place::Edit) == (b.place() == Place::Edit)
 }
 
 impl Keymap {
@@ -286,6 +296,7 @@ impl Keymap {
                 .map(|(c, _, k)| (*c, k.iter().map(|k| tidy(k.logical_key, k.modifiers)).collect()))
                 .collect(),
             spent: Mutex::default(),
+            editing: AtomicBool::new(false),
         };
         if p.layout == Layout::TVPaint {
             let parse = |t: &str| t.split(' ').filter_map(from_text).collect::<Vec<_>>();
@@ -302,8 +313,8 @@ impl Keymap {
 
     /// Gives commands other keys and takes these from all the rest.
     fn change(&mut self, list: &[(Cmd, Vec<KeyboardShortcut>)]) {
-        for keys in self.keys.values_mut() {
-            keys.retain(|k| !list.iter().any(|(_, taken)| taken.contains(k)));
+        for (cmd, keys) in &mut self.keys {
+            keys.retain(|k| !list.iter().any(|(by, taken)| clash(*by, *cmd) && taken.contains(k)));
         }
         for (cmd, keys) in list {
             self.keys.insert(*cmd, keys.clone());
@@ -316,6 +327,7 @@ impl Keymap {
     }
 
     pub fn install(self, ctx: &egui::Context) {
+        self.set_editing(Keymap::get(ctx).editing.load(Ordering::Relaxed));
         ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, Arc::new(self)));
     }
 
@@ -323,9 +335,26 @@ impl Keymap {
         self.keys.get(&cmd).map_or(&[], |k| k)
     }
 
+    /// Which of the two modes the keys are for.
+    pub fn set_editing(&self, on: bool) {
+        self.editing.store(on, Ordering::Relaxed);
+    }
+
+    /// The key to show next to a command: the first that leads there.
+    pub fn main(&self, cmd: Cmd) -> Option<KeyboardShortcut> {
+        let list = self.of(cmd);
+        let works = |k: &&KeyboardShortcut| self.find(k.logical_key, k.modifiers) == Some(cmd);
+        list.iter().find(works).or(list.first().filter(|_| cmd.place() != Place::Both)).copied()
+    }
+
     pub fn find(&self, key: Key, m: Modifiers) -> Option<Cmd> {
         let pressed = tidy(key, m);
-        self.keys.iter().find(|(_, list)| list.contains(&pressed)).map(|e| *e.0)
+        let of = |place: Place| {
+            let mut all = self.keys.iter().filter(|(c, list)| c.place() == place && list.contains(&pressed));
+            all.next().map(|e| *e.0)
+        };
+        let own = if self.editing.load(Ordering::Relaxed) { Place::Edit } else { Place::Draw };
+        of(own).or_else(|| of(Place::Both))
     }
 
     /// To be called once a frame, before anything asks what is held.
@@ -392,7 +421,7 @@ impl KeyPrefs {
     pub fn assign(&mut self, cmd: Cmd, keys: Vec<KeyboardShortcut>) -> Option<Cmd> {
         let now = Keymap::new(self);
         let mut taken = None;
-        for (other, list) in now.keys.iter().filter(|(c, _)| **c != cmd) {
+        for (other, list) in now.keys.iter().filter(|(c, _)| clash(cmd, **c)) {
             if list.iter().any(|k| keys.contains(k)) {
                 let rest = list.iter().filter(|k| !keys.contains(k)).map(to_text).collect();
                 self.changed.insert(other.id(), rest);
@@ -539,11 +568,11 @@ mod tests {
 
     fn check(p: &KeyPrefs) -> Keymap {
         let map = Keymap::new(p);
-        let mut seen: HashMap<String, Cmd> = HashMap::new();
+        let mut seen: HashMap<(String, bool), Cmd> = HashMap::new();
         for (cmd, keys) in &map.keys {
             for k in keys {
                 assert_eq!(from_text(&to_text(k)), Some(*k), "{}", to_text(k));
-                if let Some(other) = seen.insert(to_text(k), *cmd) {
+                if let Some(other) = seen.insert((to_text(k), cmd.place() == Place::Edit), *cmd) {
                     panic!("{} is used by {other:?} and {cmd:?}", to_text(k));
                 }
             }
@@ -611,6 +640,27 @@ mod tests {
         assert_eq!((map.of(Cmd::Flip), map.of(Cmd::Save).len()), (&[k][..], 0));
         assert_eq!(p.assign(Cmd::Save, vec![k]), Some(Cmd::Flip));
         assert_eq!(check(&p).of(Cmd::Flip).len(), 0);
+    }
+
+    #[test]
+    fn editing_has_keys_of_its_own() {
+        use crate::film::{self, Do};
+        let mut p = KeyPrefs { layout: Layout::TVPaint, ..Default::default() };
+        let k = |t: &str| from_text(t).unwrap();
+        p.assign(Cmd::PrevDrawing, vec![k("V")]);
+        let map = check(&p);
+        let find = |t: &str| map.find(k(t).logical_key, k(t).modifiers);
+        assert_eq!((find("V"), find("U"), find("Space")), (Some(Cmd::PrevDrawing), Some(Cmd::Undo), Some(Cmd::Pan)));
+        assert_eq!(map.main(Cmd::Undo), Some(k("U")));
+        map.set_editing(true);
+        let tool = |t| Some(Cmd::Film(Do::Use(t)));
+        assert_eq!((find("V"), find("U")), (tool(film::Tool::Select), tool(film::Tool::Slide)));
+        assert_eq!((find("Space"), find("Ctrl+S")), (Some(Cmd::Film(Do::Play)), Some(Cmd::Save)));
+        assert_eq!((find("Ctrl+Z"), map.main(Cmd::Undo)), (Some(Cmd::Undo), Some(k("Ctrl+Z"))));
+        assert_eq!(find("Shift+B"), None, "drawing keys do nothing here");
+        // Nobody loses a key to the other mode.
+        assert_eq!(p.assign(Cmd::Film(Do::Split), vec![k("V")]), Some(Cmd::Film(Do::Use(film::Tool::Select))));
+        assert_eq!(check(&p).of(Cmd::PrevDrawing), [k("V")]);
     }
 
     #[test]
