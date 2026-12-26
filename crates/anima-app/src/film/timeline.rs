@@ -25,8 +25,8 @@ const SHOT: Color32 = Color32::from_rgb(70, 84, 122);
 const MOVIE: Color32 = Color32::from_rgb(58, 104, 112);
 const PICTURE: Color32 = Color32::from_rgb(104, 88, 62);
 const TITLE: Color32 = Color32::from_rgb(112, 74, 104);
-const SOUND: Color32 = Color32::from_rgb(52, 96, 84);
-const WAVE: Color32 = Color32::from_rgb(150, 214, 190);
+pub const SOUND: Color32 = Color32::from_rgb(52, 96, 84);
+pub const WAVE: Color32 = Color32::from_rgb(150, 214, 190);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Rename {
@@ -428,7 +428,7 @@ fn color_of(s: &Strip, video: bool) -> Color32 {
 }
 
 /// The loudest and the quietest of a source between two moments, in seconds.
-fn peak(p: &Project, s: &Source, a: f64, b: f64) -> Option<(f32, f32)> {
+pub fn peak(p: &Project, s: &Source, a: f64, b: f64) -> Option<(f32, f32)> {
     let widest = |x: (f32, f32), y: (f32, f32)| (x.0.min(y.0), x.1.max(y.1));
     match s {
         Source::Sound(c) => c.ready()?.peak(a, b),
@@ -460,7 +460,7 @@ pub fn wave(
     wave_of(p, r, seen, time, &of, gain, WAVE.gamma_multiply(dim));
 }
 
-fn wave_of(
+pub fn wave_of(
     p: &Painter,
     r: Rect,
     seen: Rect,

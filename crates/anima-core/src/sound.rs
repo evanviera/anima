@@ -322,33 +322,33 @@ impl Mix {
         m
     }
 
-    /// What the sound tracks of the film have to say while a shot is being
-    /// drawn: as where the shot is seen first.
-    fn add_film(&mut self, p: &Project, cut: &Cut, shot: usize) {
-        let id = p.shots[shot].id;
-        let Some(place) = cut.first_of(id).filter(|s| s.speed == 1.0) else { return };
+    /// What the sound tracks of the film have to say while a shot is drawn
+    /// that `place` shows.
+    fn add_film(&mut self, p: &Project, cut: &Cut, place: &Strip) {
         let mut m = Mix::default();
         for t in cut.active(false) {
             // The sounds of the shot itself are there already.
-            let own = |i: &usize| t.strips[*i].source == Source::Shot(id);
+            let own = |i: &usize| t.strips[*i].source == place.source;
             (0..t.strips.len()).filter(|i| !own(i)).for_each(|i| m.add_strip(p, t, i, t.volume));
         }
-        let shift = (place.from - place.start as f64) / p.fps.max(1.0) as f64;
+        let Some(shift) = place.shift() else { return };
+        let shift = shift / p.fps.max(1.0) as f64;
         for mut part in m.parts {
             (part.at, part.from, part.to) = (part.at + shift, part.from + shift, part.to + shift);
             self.parts.push(part);
         }
     }
 
-    /// What is heard in one shot. Its frame 0 is at 0 seconds.
-    pub fn shot(p: &Project, shot: usize) -> Mix {
+    /// What is heard in one shot. Its frame 0 is at 0 seconds. With a strip of
+    /// the film that shows it, the sound tracks are heard as well.
+    pub fn shot(p: &Project, shot: usize, place: Option<&Strip>) -> Mix {
         let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
         let s = &p.shots[shot];
         m.add(&s.sounds, fps, 0, f64::MIN, f64::MAX);
         let offset = s.range().start as i64 - p.shot_start(shot) as i64;
         m.add(&p.sounds, fps, offset, f64::MIN, f64::MAX);
-        if let Some(cut) = p.cut() {
-            m.add_film(p, cut, shot);
+        if let (Some(cut), Some(place)) = (p.cut(), place) {
+            m.add_film(p, cut, place);
         }
         m
     }
@@ -495,7 +495,7 @@ mod tests {
         two.sounds = vec![Sound::new(tone(48_000, 0.5, 300.0), 24)];
         p.shots.push(Arc::new(two));
         assert_eq!(p.shot_start(1), 48);
-        let own = Mix::shot(&p, 1);
+        let own = Mix::shot(&p, 1, None);
         assert!(!loud(&own, 0.9) && loud(&own, 1.1) && !loud(&own, 1.6));
         // In the project that is 2 s + (24 - 12) frames.
         let all = Mix::project(&p);
@@ -503,9 +503,9 @@ mod tests {
         // A sound of the project that starts 1.5 s in and lasts for 1 s.
         p.shot_mut(1).sounds.clear();
         p.sounds = vec![Sound::new(tone(48_000, 1.0, 300.0), 36)];
-        let first = Mix::shot(&p, 0);
+        let first = Mix::shot(&p, 0, None);
         assert!(!loud(&first, 1.4) && loud(&first, 1.6));
-        let second = Mix::shot(&p, 1);
+        let second = Mix::shot(&p, 1, None);
         assert!(loud(&second, 0.6) && loud(&second, 0.9) && !loud(&second, 1.1), "2.0 s is frame 12 of the shot");
         p.sounds[0].muted = true;
         assert!(Mix::project(&p).is_empty());
@@ -579,15 +579,17 @@ mod tests {
         let mut s = Strip::new(Source::Sound(tone(48_000, 0.5, 300.0)), 36, 12);
         s.tag = 1;
         cut.place(vec![(crate::film::Place::audio(0), s)], false);
-        let own = Mix::shot(&p, 1);
+        let film = |p: &Project, i: usize| Mix::shot(p, i, p.film().first_of(p.shots[i].id).map(|s| &**s));
+        assert!(!loud(&Mix::shot(&p, 1, None), 0.6));
+        let own = film(&p, 1);
         assert!(!loud(&own, 0.4) && loud(&own, 0.6) && !loud(&own, 1.1));
         let all = p.clone();
         p.film_mut().trim(&all, second, crate::film::Edge::Start, 12, crate::film::Trim::Plain);
         let start = p.film().strip(second).unwrap().start;
         assert_eq!(start, 36);
-        let own = Mix::shot(&p, 1);
+        let own = film(&p, 1);
         assert!(!loud(&own, 0.4) && loud(&own, 0.6) && !loud(&own, 1.1), "the drawings are where they were");
-        assert!(!loud(&Mix::shot(&p, 0), 0.5));
+        assert!(!loud(&film(&p, 0), 0.5));
     }
 
     #[test]

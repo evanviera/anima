@@ -976,6 +976,7 @@ impl App {
                     *c = Cursor { shot: c.shot + 1, layer: 0, frame: 0 };
                 });
                 self.timeline.reveal_shot = true;
+                self.not_in_film();
             }
             Cmd::DuplicateShot => {
                 self.edit("Duplicate shot", |p, c| {
@@ -984,6 +985,7 @@ impl App {
                     c.shot += 1;
                 });
                 self.timeline.reveal_shot = true;
+                self.not_in_film();
             }
             Cmd::DeleteShot => self.edit("Delete shot", |p, c| {
                 p.remove_shot(c.shot);

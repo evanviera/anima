@@ -225,8 +225,9 @@ pub fn prepare(clips: Vec<Arc<Clip>>, ctx: &egui::Context) {
 impl App {
     /// Starts the sound that goes with the player.
     pub fn play_sound(&mut self) {
+        let under = self.film_under().filter(|_| self.prefs.film.under);
         let Some(p) = &mut self.player else { return };
-        let (mix, from, part) = p.sound(&self.project);
+        let (mix, from, part) = p.sound(&self.project, under.as_deref());
         if mix.is_empty() {
             return;
         }
@@ -238,7 +239,8 @@ impl App {
     /// After a change to the sounds while they are playing.
     pub fn refresh_sound(&mut self) {
         if let Some(p) = &self.player {
-            self.speaker.change(p.sound(&self.project).0);
+            let under = self.film_under().filter(|_| self.prefs.film.under);
+            self.speaker.change(p.sound(&self.project, under.as_deref()).0);
         }
     }
 
@@ -247,7 +249,8 @@ impl App {
         if !self.prefs.scrub_sound || self.player.is_some() {
             return;
         }
-        let mix = Mix::shot(&self.project, self.cursor.shot);
+        let under = self.film_under().filter(|_| self.prefs.film.under);
+        let mix = Mix::shot(&self.project, self.cursor.shot, under.as_deref());
         if mix.is_empty() {
             return;
         }

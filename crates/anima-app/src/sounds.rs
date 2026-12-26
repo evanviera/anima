@@ -2,8 +2,10 @@
 
 use crate::app::App;
 use crate::audio;
+use crate::film;
 use crate::theme::{self, Icon};
 use crate::timeline::{Drag, Grid, ROW};
+use anima_core::film::{self as cut, Source, Strip, Track};
 use anima_core::sound::{Clip, Sound};
 use anima_core::Project;
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -191,11 +193,123 @@ pub fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
     }
 }
 
+// ---- The sound of the film ------------------------------------------------------
+
+impl App {
+    /// Sound tracks of the film that can be heard while this shot is on.
+    pub fn film_sound_rows(&self) -> Vec<usize> {
+        let (Some(cut), Some(place)) = (self.project.cut(), self.film_under()) else { return Vec::new() };
+        let heard = |t: &&Track| t.strips.iter().any(|s| self.is_under(s, &place));
+        (0..cut.audio.len()).filter(|i| cut.audio.get(*i).filter(heard).is_some()).collect()
+    }
+
+    /// Moves a sound of this shot to a track of the film.
+    fn sound_to_film(&mut self, idx: usize) {
+        let Some(place) = self.film_under() else { return };
+        let end = self.sound_end(&self.shot().sounds[idx]);
+        self.edit("Move sound to the film", |p, c| {
+            let s = p.shot_mut(c.shot).sounds.remove(idx);
+            let at = |f: i64| f - place.shift().unwrap_or(0.0) as i64;
+            let start = at(s.start).max(0);
+            let len = (at(end) - start).max(1) as u32;
+            let mut strip = Strip::new(Source::Sound(s.clip), start as u32, len);
+            strip.from = (start - at(s.start)) as f64;
+            strip.volume.value = s.volume;
+            strip.on = !s.muted;
+            p.add_media(strip.source.clone());
+            let edit = p.film_mut();
+            let track = edit.free_audio(&strip.range(), 0);
+            edit.place(vec![(cut::Place::audio(track), strip)], false);
+        });
+        self.toast("It is on a sound track of the film now");
+    }
+
+    /// Whether a strip is heard while `place` is seen. The sounds of the shot
+    /// itself have rows of their own.
+    fn is_under(&self, s: &Strip, place: &Strip) -> bool {
+        let r = self.shot().range();
+        let shift = place.shift().unwrap_or(0.0);
+        let (from, to) = (s.start as f64 + shift, s.end() as f64 + shift);
+        s.on && s.source != place.source && from < r.end as f64 && to > r.start as f64
+    }
+}
+
+pub fn paint_film(app: &App, ui: &Ui, g: &Grid) {
+    let (Some(cut), Some(place)) = (app.project.cut(), app.film_under()) else { return };
+    let shift = place.shift().unwrap_or(0.0);
+    let p = ui.painter_at(g.rect);
+    let dim = if app.prefs.film.under { 1.0 } else { 0.35 };
+    let fps = app.project.fps.max(1.0) as f64;
+    for (row, &i) in g.film.iter().enumerate() {
+        let top = g.y(g.rows.len() + g.sounds.len() + row);
+        p.hline(g.rect.x_range(), top + ROW, Stroke::new(1.0, theme::PANEL));
+        let Some(track) = cut.audio.get(i) else { continue };
+        for s in track.strips.iter().filter(|s| app.is_under(s, &place)) {
+            let x = g.x((s.start as f64 + shift) as f32)..=g.x((s.end() as f64 + shift) as f32);
+            let r = Rect::from_x_y_ranges(x, top + 3.0..=top + ROW - 3.0);
+            p.rect_filled(r, 3.0, film::SOUND.gamma_multiply(dim));
+            let time = |x: f32| s.position((x / g.cell()) as f64) / fps;
+            let loud = |a: f64, b: f64| {
+                film::peak(&app.project, &s.source, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0)
+            };
+            let gain = |x: f32| s.volume.at((x / g.cell()) as i32) * track.volume;
+            film::wave_of(&p, r, g.rect, &time, &loud, &gain, film::WAVE.gamma_multiply(dim));
+        }
+    }
+}
+
+pub fn film_headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
+    let (cut, place) = (app.cut(), app.film_under());
+    let Some(place) = place else { return };
+    for (row, &i) in g.film.iter().enumerate() {
+        let top = g.y(g.rows.len() + g.sounds.len() + row);
+        let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), ROW));
+        let Some(track) = cut.audio.get(i).filter(|_| rect.intersects(area)) else { continue };
+        let r = ui.interact(rect.intersect(area), Id::unique(("film-sound", i)), Sense::click());
+        let r = r.on_hover_text("From the film. Double-click to change it in Edit");
+        let p = ui.painter().clone();
+        p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(4.0, ROW - 1.0)), 0.0, film::SOUND);
+        let square = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(20.0));
+        let button = ui.interact(square, Id::unique(("film-mute", i)), Sense::click());
+        if button.hovered() {
+            p.rect_filled(square, 3.0, theme::HOVER);
+        }
+        let on = app.prefs.film.under;
+        let (icon, color) = if on { (Icon::Sound, theme::TEXT) } else { (Icon::Mute, theme::DIM) };
+        icon.paint(&p, square.shrink(2.0), color);
+        if button.on_hover_text("Hear the film while drawing on / off").clicked() {
+            app.prefs.film.under = !on;
+            app.refresh_sound();
+        }
+        let text = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top()), rect.max - vec2(4.0, 0.0));
+        let clip = p.with_clip_rect(text.intersect(p.clip_rect()));
+        let names: Vec<&str> =
+            track.strips.iter().filter(|s| app.is_under(s, &place)).map(|s| s.title(&app.project)).collect();
+        let up = vec2(0.0, 6.0);
+        clip.text(text.left_center() - up, Align2::LEFT_CENTER, names.join(", "), FontId::proportional(12.0), color);
+        let whose = format!("The film, {}", track.name);
+        clip.text(text.left_center() + up, Align2::LEFT_CENTER, whose, FontId::proportional(9.5), theme::DIM);
+        if r.double_clicked() {
+            return app.set_editing(true);
+        }
+    }
+}
+
 fn menu(app: &mut App, ui: &mut Ui, at: Place) {
     let (offset, start) = (app.project_offset(), app.shot().range().start as i64);
     let (label, to_project) =
         if at.project { ("Use in this shot only", false) } else { ("Use in the whole project", true) };
-    if ui.button(label).on_hover_text("It stays in place in time").clicked() {
+    if to_project && !app.project.cuts.is_empty() {
+        // The film has tracks of its own for this.
+        let place = app.film_under();
+        let r = ui.add_enabled(place.is_some(), egui::Button::new("Use in the film"));
+        let r = r.on_hover_text("It gets a track there and stays in place in time");
+        if r.on_disabled_hover_text("This shot is not in the film yet").clicked() {
+            app.sound_to_film(at.idx);
+            return ui.close();
+        }
+    } else if ui.button(label).on_hover_text("It stays in place in time").clicked() {
         app.edit("Move sound", |p, c| {
             let mut s = list(p, c.shot, at.project).remove(at.idx);
             s.start += if to_project { -offset } else { offset };

@@ -4,6 +4,7 @@
 use crate::app::App;
 use crate::prefs::Prefs;
 use anima_core::history::Cursor;
+use anima_core::film::Strip;
 use anima_core::sound::Mix;
 use anima_core::{Image, Project};
 use std::ops::Range;
@@ -99,13 +100,13 @@ impl Player {
 
     /// The part of the sound that goes with this: a mix, the time in it where
     /// playback starts, and the stretch that is played.
-    pub fn sound(&self, p: &Project) -> (Mix, f64, Range<f64>) {
+    pub fn sound(&self, p: &Project, place: Option<&Strip>) -> (Mix, f64, Range<f64>) {
         let fps = p.fps.max(1.0) as f64;
         let time = |f: u32| f as f64 / fps;
         let (mix, first) = match &self.part {
             Part::Project => (Mix::project(p), 0),
-            Part::Shot(s) => (Mix::shot(p, *s), p.shots[*s].range().start),
-            Part::Section(s, r) => (Mix::shot(p, *s), r.start),
+            Part::Shot(s) => (Mix::shot(p, *s, place), p.shots[*s].range().start),
+            Part::Section(s, r) => (Mix::shot(p, *s, place), r.start),
         };
         (mix, time(first + self.offset(p)), time(first)..time(first + self.part.total(p)))
     }
@@ -208,14 +209,14 @@ mod tests {
         let all = Player::start(&p, at, 0.0, &prefs);
         assert_eq!((all.part.total(&p), all.offset(&p)), (60, 51));
         assert_eq!(all.part.locate(&p, 51), (1, 9));
-        let (_, from, part) = all.sound(&p);
+        let (_, from, part) = all.sound(&p, None);
         assert_eq!((from, part), (51.0 / 24.0, 0.0..60.0 / 24.0));
         let shot = Player::start(&p, at, 0.0, &Prefs::default());
-        let (_, from, part) = shot.sound(&p);
+        let (_, from, part) = shot.sound(&p, None);
         assert_eq!((from, part), (9.0 / 24.0, 6.0 / 24.0..18.0 / 24.0));
         let near = Player::around(at, 8..12, 0.0);
         assert_eq!((near.part.total(&p), near.part.locate(&p, 3)), (4, (1, 11)));
-        let (_, from, part) = near.sound(&p);
+        let (_, from, part) = near.sound(&p, None);
         assert_eq!((from, part), (8.0 / 24.0, 8.0 / 24.0..12.0 / 24.0));
     }
 }

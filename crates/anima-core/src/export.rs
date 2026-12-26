@@ -269,7 +269,11 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
     // The sound goes through a temporary file next to the movie.
     let (mix, from) = match range {
-        Range::Shot(i) => (Mix::shot(p, i), p.shots[i].range().start as f64 / p.fps as f64),
+        Range::Shot(i) => {
+            let film = p.film();
+            let place = film.first_of(p.shots[i].id).map(|s| &**s);
+            (Mix::shot(p, i, place), p.shots[i].range().start as f64 / p.fps as f64)
+        }
         Range::Project => (Mix::project(p), 0.0),
         Range::Film => (Mix::film(p, &p.film()), p.film().range().start as f64 / p.fps as f64),
     };

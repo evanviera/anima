@@ -12,6 +12,8 @@ mod record;
 mod stills;
 mod timeline;
 
+pub use timeline::{peak, wave_of, SOUND, WAVE};
+
 pub use bin::is_media;
 pub use commands::{Do, Speed};
 pub use inspector::speed_dialog;
@@ -89,6 +91,8 @@ pub struct FilmPrefs {
     /// Clips that are linked are selected together.
     pub linked: bool,
     pub looped: bool,
+    /// The sound of the film is heard while its shots are drawn.
+    pub under: bool,
     /// The film is heard while a voice is recorded.
     pub hear: bool,
     /// Heights of the tracks.
@@ -100,7 +104,7 @@ pub struct FilmPrefs {
 
 impl Default for FilmPrefs {
     fn default() -> Self {
-        FilmPrefs { snap: true, linked: true, looped: false, hear: true, video: 52.0, audio: 44.0, folded: Vec::new() }
+        FilmPrefs { snap: true, linked: true, looped: false, hear: true, under: true, video: 52.0, audio: 44.0, folded: Vec::new() }
     }
 }
 
@@ -383,6 +387,22 @@ impl App {
         let s = found.or_else(|| cut.first_of(shot))?;
         let n = s.when(c.frame as f64).unwrap_or(0.0).ceil().clamp(0.0, s.len as f64 - 1.0);
         Some((s.id, s.start + n as u32))
+    }
+
+    /// Shots that are added after the film was cut are not put there by
+    /// themselves.
+    pub fn not_in_film(&mut self) {
+        if !self.project.cuts.is_empty() {
+            self.toast("The film does not have this shot yet. Add it in Edit");
+        }
+    }
+
+    /// Where the film shows the shot that is drawn on, for the sound there: in
+    /// the clip one came from, or else where it comes first.
+    pub fn film_under(&self) -> Option<Arc<Strip>> {
+        let (cut, id) = (self.project.cut()?, self.shot().id);
+        let from = self.film.drawn.and_then(|id| cut.strip(id)).filter(|s| s.source == Source::Shot(id));
+        from.or_else(|| cut.first_of(id)).filter(|s| s.shift().is_some()).cloned()
     }
 
     /// The topmost shot that is seen at a frame of the film: the clip, the

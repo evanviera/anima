@@ -377,6 +377,9 @@ pub struct Grid {
     pub rows: Vec<usize>,
     /// These have rows below the layers.
     pub sounds: Vec<Place>,
+    /// Sound tracks of the film with something to hear in this shot. Their rows
+    /// are the last ones.
+    pub film: Vec<usize>,
 }
 
 impl Grid {
@@ -418,8 +421,9 @@ fn tracks(app: &mut App, ui: &mut Ui) {
 
     let rows = app.timeline_rows();
     let sounds = app.sound_rows();
-    navigate(app, ui, area, body, rows.len() + sounds.len());
-    let grid = Grid { rect: body, scroll: app.timeline.scroll, cell: app.timeline.cell, rows, sounds };
+    let film = app.film_sound_rows();
+    navigate(app, ui, area, body, rows.len() + sounds.len() + film.len());
+    let grid = Grid { rect: body, scroll: app.timeline.scroll, cell: app.timeline.cell, rows, sounds, film };
 
     ui.painter().rect_filled(body, 0.0, theme::SUNKEN);
     paint_tracks(app, ui, &grid);
@@ -687,6 +691,7 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
     }
 
     sounds::paint(app, ui, g);
+    sounds::paint_film(app, ui, g);
 
     // Outside of what plays.
     let shade = Color32::from_black_alpha(70);
@@ -1246,6 +1251,7 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
     }
 
     sounds::headers(app, ui, g, area);
+    sounds::film_headers(app, ui, g, area);
 
     // Reordering.
     let Some(Drag::Layers) = app.timeline.drag else { return };

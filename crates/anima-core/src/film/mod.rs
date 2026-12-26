@@ -157,6 +157,11 @@ impl Strip {
         }
     }
 
+    /// Frames of the source minus frames of the film, if it plays as it is.
+    pub fn shift(&self) -> Option<f64> {
+        (self.speed == 1.0).then_some(self.from - self.start as f64)
+    }
+
     /// Film frame at which a frame of the source is seen first, counted from
     /// the start of the strip.
     pub fn when(&self, source_frame: f64) -> Option<f64> {
