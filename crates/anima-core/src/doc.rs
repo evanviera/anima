@@ -12,8 +12,10 @@
 //! the path being changed.
 
 use crate::blend::BlendMode;
+use crate::camera::{self, Camera};
+use crate::comp::Look;
 use crate::geom::IRect;
-use crate::image::Image;
+use crate::image::{Image, TILE};
 use crate::regions;
 use crate::render;
 use crate::sound::Sound;
@@ -26,7 +28,7 @@ use std::sync::Arc;
 /// Longest exposure and timeline position we accept.
 pub const MAX_FRAME: u32 = 1_000_000;
 
-fn new_id() -> u64 {
+pub(crate) fn new_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -119,6 +121,34 @@ impl Coloring {
     }
 }
 
+/// Layers that belong together across shots, such as all backgrounds. Looks
+/// can treat each group on its own, and the camera can move past them at
+/// different speeds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    /// Index into the UI's label colours.
+    pub tag: u8,
+    /// How much it moves with the camera: 1 fully, less is further away.
+    pub depth: f32,
+}
+
+impl Group {
+    pub const MAX_DEPTH: f32 = 4.0;
+    pub fn new(name: impl Into<String>, tag: u8) -> Self {
+        Group { id: new_id(), name: name.into(), tag, depth: 1.0 }
+    }
+    /// Those a project starts with.
+    pub fn usual() -> Vec<Group> {
+        [("BG", 6), ("Mid", 5), ("FG", 2), ("Character", 8)].map(|(n, t)| Group::new(n, t)).into()
+    }
+    /// The same but for the id.
+    pub fn same_as(&self, o: &Group) -> bool {
+        (&self.name, self.tag, self.depth) == (&o.name, o.tag, o.depth)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub id: u64,
@@ -151,6 +181,8 @@ pub struct Layer {
     pub open: bool,
     /// Set on layers that colour in the lines of others.
     pub coloring: Option<Coloring>,
+    /// Id of the [`Group`] it was put into. See [`Shot::group_of`].
+    pub group: Option<u64>,
 }
 
 impl Layer {
@@ -179,6 +211,7 @@ impl Layer {
             folder: false,
             open: true,
             coloring: None,
+            group: None,
         }
     }
 
@@ -459,12 +492,23 @@ pub struct Shot {
     pub marks: Option<(u32, u32)>,
     /// Sounds that belong to this shot. Frame 0 is its first frame.
     pub sounds: Vec<Sound>,
+    pub camera: Camera,
+    /// Id of the [`Look`] in the project that finishes this shot.
+    pub look: Option<u64>,
 }
 
 impl Shot {
     pub fn new(name: impl Into<String>) -> Self {
         let layers = vec![Arc::new(Layer::new("Layer 1"))];
-        Shot { id: new_id(), name: name.into(), layers, marks: None, sounds: Vec::new() }
+        Shot {
+            id: new_id(),
+            name: name.into(),
+            layers,
+            marks: None,
+            sounds: Vec::new(),
+            camera: Camera::default(),
+            look: None,
+        }
     }
 
     pub fn duplicate(&self) -> Shot {
@@ -511,6 +555,26 @@ impl Shot {
     pub fn parent(&self, idx: usize) -> Option<usize> {
         let depth = self.layers[idx].depth;
         (idx + 1..self.layers.len()).find(|i| self.layers[*i].depth < depth)
+    }
+
+    /// The layer that layer `idx` is clipped to, if there is one.
+    pub fn clip_base(&self, idx: usize) -> Option<usize> {
+        let mut at = idx;
+        while self.layers[at].clip {
+            let below = self.span(at).start.checked_sub(1)?;
+            if self.layers[below].depth != self.layers[idx].depth {
+                return None;
+            }
+            at = below;
+        }
+        (at != idx).then_some(at)
+    }
+
+    /// The group a layer counts for: its own or that of the folder it is in.
+    /// A clipped layer goes with the one it is clipped to.
+    pub fn group_of(&self, idx: usize) -> Option<u64> {
+        let idx = self.clip_base(idx).unwrap_or(idx);
+        self.layers[idx].group.or_else(|| self.group_of(self.parent(idx)?))
     }
 
     /// Visible, taking the folders around it into account.
@@ -840,7 +904,19 @@ impl Shot {
         let sounds = self.sounds.iter().map(|s| Sound { start: s.start - frame as i64, ..s.copy() }).collect();
         self.layers = a;
         self.marks = None;
-        Some(Shot { id: new_id(), name: format!("{} (2)", self.name), layers: b, marks: None, sounds })
+        // Both halves keep all keys, so that a move that is cut goes on as if
+        // it was not.
+        let mut camera = self.camera.clone();
+        camera.shift(-(frame as i32));
+        Some(Shot {
+            id: new_id(),
+            name: format!("{} (2)", self.name),
+            layers: b,
+            marks: None,
+            sounds,
+            camera,
+            look: self.look,
+        })
     }
 }
 
@@ -856,6 +932,8 @@ pub struct Project {
     pub shots: Vec<Arc<Shot>>,
     /// Sounds that run on across shots. Frame 0 is the first one that plays.
     pub sounds: Vec<Sound>,
+    pub groups: Vec<Group>,
+    pub looks: Vec<Arc<Look>>,
 }
 
 impl Project {
@@ -870,11 +948,77 @@ impl Project {
             background: Some([255; 3]),
             shots: vec![Arc::new(Shot::new("Shot 010"))],
             sounds: Vec::new(),
+            groups: Group::usual(),
+            looks: Vec::new(),
         }
     }
 
     pub fn canvas(&self) -> IRect {
         IRect::from_size(self.width, self.height)
+    }
+
+    /// The area that can be painted on: past the canvas on every side, as far
+    /// as graphics memory allows.
+    pub fn sheet(&self) -> IRect {
+        let more = |v: u32| {
+            let v = Self::MAX_SIZE.saturating_sub(v) / 2;
+            (v - v % TILE as u32) as i32
+        };
+        let (x, y) = (more(self.width), more(self.height));
+        IRect::new(-x, -y, self.width as i32 + x, self.height as i32 + y)
+    }
+
+    /// The canvas and everything else the camera of a shot sees. Filling an
+    /// area and colouring in lines end here.
+    pub fn stage(&self, shot: &Shot) -> IRect {
+        let canvas = self.canvas();
+        if camera::untouched(&shot.camera) {
+            return canvas;
+        }
+        let depths = self.depths(shot);
+        let seen = camera::seen(&shot.camera, canvas, 0..shot.len(), &depths);
+        canvas.union(&seen.inflate(2)).intersect(&self.sheet())
+    }
+
+    /// The depths the groups of a shot have, other than the usual one.
+    fn depths(&self, shot: &Shot) -> Vec<f32> {
+        let used: Vec<u64> = shot.layers.iter().filter_map(|l| l.group).collect();
+        self.groups.iter().filter(|g| g.depth != 1.0 && used.contains(&g.id)).map(|g| g.depth).collect()
+    }
+
+    pub fn group(&self, id: u64) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+    /// Takes a group out of the project and all layers out of the group.
+    pub fn remove_group(&mut self, id: u64) {
+        self.groups.retain(|g| g.id != id);
+        for s in self.shots.iter_mut().filter(|s| s.layers.iter().any(|l| l.group == Some(id))) {
+            for l in Arc::make_mut(s).layers.iter_mut().filter(|l| l.group == Some(id)) {
+                Arc::make_mut(l).group = None;
+            }
+        }
+    }
+
+    pub fn look(&self, id: u64) -> Option<&Arc<Look>> {
+        self.looks.iter().find(|l| l.id == id)
+    }
+    /// The look a shot uses.
+    pub fn look_of(&self, shot: &Shot) -> Option<&Arc<Look>> {
+        self.look(shot.look?)
+    }
+    pub fn look_mut(&mut self, id: u64) -> Option<&mut Look> {
+        self.looks.iter_mut().find(|l| l.id == id).map(Arc::make_mut)
+    }
+    /// Name for a new look that is not in use yet.
+    pub fn free_look_name(&self, stem: &str) -> String {
+        let free = |n: &String| self.looks.iter().all(|l| l.name != *n);
+        std::iter::once(stem.to_owned()).chain((2..).map(|i| format!("{stem} {i}"))).find(free).unwrap()
+    }
+    pub fn remove_look(&mut self, id: u64) {
+        self.looks.retain(|l| l.id != id);
+        for s in self.shots.iter_mut().filter(|s| s.look == Some(id)) {
+            Arc::make_mut(s).look = None;
+        }
     }
 
     /// The project frame a shot starts at, when everything is played in order.

@@ -1,0 +1,530 @@
+//! Pictures in floating point, for the camera and the compositor: dense,
+//! premultiplied, all values within 0..=1.
+
+use crate::color::to_u8;
+use crate::geom::{Affine, IRect};
+use crate::image::Px;
+use rayon::prelude::*;
+
+pub type Rgba = [f32; 4];
+pub const CLEAR: Rgba = [0.0; 4];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pic {
+    pub rect: IRect,
+    pub px: Vec<Rgba>,
+}
+
+/// Rows handled together by one thread.
+const BAND: usize = 16;
+
+impl Pic {
+    pub fn new(rect: IRect) -> Pic {
+        Pic::filled(rect, CLEAR)
+    }
+    pub fn filled(rect: IRect, c: Rgba) -> Pic {
+        Pic { rect, px: vec![c; rect.area()] }
+    }
+    pub fn width(&self) -> usize {
+        self.rect.width() as usize
+    }
+
+    /// Fills rows in parallel through `f(y, pixels)`.
+    pub fn rows(&mut self, f: impl Fn(i32, &mut [Rgba]) + Sync) {
+        let (w, y0) = (self.width(), self.rect.y0);
+        if w == 0 {
+            return;
+        }
+        self.px.par_chunks_mut(w * BAND).enumerate().for_each(|(band, rows)| {
+            for (i, row) in rows.chunks_mut(w).enumerate() {
+                f(y0 + (band * BAND + i) as i32, row);
+            }
+        });
+    }
+
+    /// A picture from a function of pixel positions.
+    pub fn from_fn(rect: IRect, f: impl Fn(i32, i32) -> Rgba + Sync) -> Pic {
+        let mut out = Pic::new(rect);
+        out.rows(|y, row| row.iter_mut().enumerate().for_each(|(i, p)| *p = f(rect.x0 + i as i32, y)));
+        out
+    }
+
+    /// Transparent outside.
+    #[inline]
+    pub fn at(&self, x: i32, y: i32) -> Rgba {
+        if self.rect.contains(x, y) {
+            self.px[(y - self.rect.y0) as usize * self.width() + (x - self.rect.x0) as usize]
+        } else {
+            CLEAR
+        }
+    }
+
+    pub fn row(&self, y: i32) -> &[Rgba] {
+        let (w, at) = (self.width(), (y - self.rect.y0) as usize);
+        &self.px[at * w..(at + 1) * w]
+    }
+
+    /// Changes every pixel by itself.
+    pub fn map(mut self, f: impl Fn(Rgba) -> Rgba + Sync) -> Pic {
+        self.rows(|_, row| row.iter_mut().for_each(|p| *p = f(*p)));
+        self
+    }
+
+    /// Combines with another picture, pixel by pixel. Outside of `other` it
+    /// is taken to be transparent.
+    pub fn with(mut self, other: &Pic, f: impl Fn(Rgba, Rgba) -> Rgba + Sync) -> Pic {
+        let r = self.rect;
+        let c = r.intersect(&other.rect);
+        self.rows(|y, row| {
+            let inside = !c.is_empty() && y >= c.y0 && y < c.y1;
+            let (a, b) = if inside { ((c.x0 - r.x0) as usize, (c.x1 - r.x0) as usize) } else { (0, 0) };
+            row[..a].iter_mut().for_each(|p| *p = f(*p, CLEAR));
+            row[b..].iter_mut().for_each(|p| *p = f(*p, CLEAR));
+            if inside {
+                let from = (c.x0 - other.rect.x0) as usize;
+                let src = &other.row(y)[from..from + b - a];
+                row[a..b].iter_mut().zip(src).for_each(|(p, o)| *p = f(*p, *o));
+            }
+        });
+        self
+    }
+
+    /// The part inside `rect`, with nothing where there is no picture.
+    pub fn cropped(&self, rect: IRect) -> Pic {
+        if rect == self.rect {
+            return self.clone();
+        }
+        Pic::new(rect).with(self, |_, o| o)
+    }
+
+    /// Bounds of everything that is not fully transparent.
+    pub fn content(&self) -> IRect {
+        let w = self.width().max(1);
+        let row = |(i, row): (usize, &[Rgba])| {
+            let a = row.iter().position(|p| p[3] > 0.0)?;
+            let b = row.iter().rposition(|p| p[3] > 0.0)?;
+            let y = self.rect.y0 + i as i32;
+            Some(IRect::new(self.rect.x0 + a as i32, y, self.rect.x0 + b as i32 + 1, y + 1))
+        };
+        self.px.par_chunks(w).enumerate().filter_map(row).reduce(|| IRect::new(0, 0, 0, 0), |a, b| a.union(&b))
+    }
+
+    pub fn from_px(rect: IRect, px: &[Px]) -> Pic {
+        assert_eq!(px.len(), rect.area());
+        Pic { rect, px: px.par_iter().map(|p| p.map(|c| c as f32 / 255.0)).collect() }
+    }
+    pub fn to_px(&self) -> Vec<Px> {
+        self.px.par_iter().map(|p| p.map(to_u8)).collect()
+    }
+
+    /// Half the size. Pixel `(0, 0)` of the result covers `(0..2, 0..2)`.
+    pub fn half(&self) -> Pic {
+        let r = self.rect;
+        let rect =
+            IRect::new(r.x0.div_euclid(2), r.y0.div_euclid(2), (r.x1 + 1).div_euclid(2), (r.y1 + 1).div_euclid(2));
+        Pic::from_fn(rect, |x, y| {
+            let p = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| self.at(x * 2 + i, y * 2 + j));
+            std::array::from_fn(|c| (p[0][c] + p[1][c] + p[2][c] + p[3][c]) * 0.25)
+        })
+    }
+
+    fn transposed(&self) -> Pic {
+        let r = self.rect;
+        let (w, h) = (self.width(), r.height() as usize);
+        let mut px = vec![CLEAR; self.px.len()];
+        if w > 0 && h > 0 {
+            // In blocks, to stay within the cache.
+            px.par_chunks_mut(h * BAND).enumerate().for_each(|(band, rows)| {
+                let n = rows.len() / h;
+                for block in (0..h).step_by(BAND) {
+                    for i in 0..n {
+                        let x = band * BAND + i;
+                        for y in block..(block + BAND).min(h) {
+                            rows[i * h + y] = self.px[y * w + x];
+                        }
+                    }
+                }
+            });
+        }
+        Pic { rect: IRect::new(r.y0, r.x0, r.y1, r.x1), px }
+    }
+}
+
+/// Keeps a premultiplied colour in bounds. What is not a number becomes 0.
+#[inline]
+pub fn bounded(p: Rgba) -> Rgba {
+    let up_to = |v: f32, max: f32| if v > 0.0 { v.min(max) } else { 0.0 };
+    let a = up_to(p[3], 1.0);
+    [up_to(p[0], a), up_to(p[1], a), up_to(p[2], a), a]
+}
+
+/// Colour without the opacity in it.
+#[inline]
+pub fn straight(p: Rgba) -> [f32; 3] {
+    if p[3] <= 0.0 {
+        return [0.0; 3];
+    }
+    std::array::from_fn(|i| (p[i] / p[3]).min(1.0))
+}
+
+#[inline]
+pub fn with_alpha(c: [f32; 3], a: f32) -> Rgba {
+    [c[0] * a, c[1] * a, c[2] * a, a]
+}
+
+#[inline]
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// Catmull-Rom: sharp, and exact where pixels meet pixels.
+#[inline]
+fn kernel(x: f32) -> f32 {
+    let x = x.abs();
+    if x < 1.0 {
+        (1.5 * x - 2.5) * x * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Most source pixels that count for one result pixel, in one direction.
+const TAPS: usize = 9;
+
+/// First source pixel and the weights for the source position `at` (in pixel
+/// edges), with the kernel stretched `wide` times.
+#[inline]
+fn weights(at: f32, wide: f32, out: &mut [f32; TAPS]) -> (i32, usize) {
+    let c = at - 0.5;
+    let first = (c - 2.0 * wide).floor() as i32 + 1;
+    let n = (((c + 2.0 * wide).ceil() as i32) - first).clamp(1, TAPS as i32) as usize;
+    let mut sum = 0.0;
+    for (i, w) in out[..n].iter_mut().enumerate() {
+        *w = kernel((first + i as i32) as f32 / wide - c / wide);
+        sum += *w;
+    }
+    out[..n].iter_mut().for_each(|w| *w /= sum);
+    (first, n)
+}
+
+/// Moves, scales and turns a picture: `m` takes its positions to those of the
+/// result, which covers `rect`. Outside the picture there is nothing.
+pub fn warp(src: &Pic, m: &Affine, rect: IRect) -> Pic {
+    let whole = |v: f32| v == v.round() && v.abs() < 1e6;
+    if (m.a, m.b, m.c, m.d) == (1.0, 0.0, 0.0, 1.0) && whole(m.e) && whole(m.f) {
+        let r = src.rect.translate(m.e as i32, m.f as i32);
+        let mut out = Pic::new(rect);
+        let c = rect.intersect(&r);
+        if !c.is_empty() {
+            let (n, from, to) = (c.width() as usize, (c.x0 - r.x0) as usize, (c.x0 - rect.x0) as usize);
+            out.rows(|y, row| {
+                if y >= c.y0 && y < c.y1 {
+                    row[to..to + n].copy_from_slice(&src.row(y - m.f as i32)[from..from + n]);
+                }
+            });
+        }
+        return out;
+    }
+    let Some(inv) = m.invert().filter(|i| i.e.is_finite() && i.f.is_finite()) else { return Pic::new(rect) };
+    let shrink = (inv.a.hypot(inv.b), inv.c.hypot(inv.d));
+    if shrink.0.max(shrink.1) >= 2.0 && src.width() > 1 && src.rect.height() > 1 {
+        return warp(&src.half(), &Affine::scale(2.0, 2.0).then(m), rect);
+    }
+    if src.rect.is_empty() || m.map_rect(&src.rect).inflate(2).intersect(&rect).is_empty() {
+        return Pic::new(rect);
+    }
+    if inv.b.abs() < 1e-7 && inv.c.abs() < 1e-7 {
+        return warp_straight(src, &inv, rect);
+    }
+    let (kx, ky) = (inv.a.hypot(inv.c).max(1.0), inv.b.hypot(inv.d).max(1.0));
+    let s = src.rect;
+    Pic::from_fn(rect, |x, y| {
+        let (px, py) = inv.apply(x as f32 + 0.5, y as f32 + 0.5);
+        if px < s.x0 as f32 - 2.0 * kx
+            || px > s.x1 as f32 + 2.0 * kx
+            || py < s.y0 as f32 - 2.0 * ky
+            || py > s.y1 as f32 + 2.0 * ky
+        {
+            return CLEAR;
+        }
+        let (mut wx, mut wy) = ([0.0; TAPS], [0.0; TAPS]);
+        let (x0, nx) = weights(px, kx, &mut wx);
+        let (y0, ny) = weights(py, ky, &mut wy);
+        let mut out = CLEAR;
+        let inside = x0 >= s.x0 && x0 + nx as i32 <= s.x1;
+        for (j, wy) in wy[..ny].iter().enumerate() {
+            let y = y0 + j as i32;
+            if y < s.y0 || y >= s.y1 {
+                continue;
+            }
+            let mut line = CLEAR;
+            if inside {
+                let from = (x0 - s.x0) as usize;
+                for (p, w) in src.row(y)[from..from + nx].iter().zip(&wx) {
+                    (0..4).for_each(|c| line[c] += p[c] * w);
+                }
+            } else {
+                for (i, w) in wx[..nx].iter().enumerate() {
+                    let p = src.at(x0 + i as i32, y);
+                    (0..4).for_each(|c| line[c] += p[c] * w);
+                }
+            }
+            (0..4).for_each(|c| out[c] += line[c] * wy);
+        }
+        bounded(out)
+    })
+}
+
+/// The colour at a place between pixels, as sharp as [`warp`] makes it.
+pub fn sample(src: &Pic, x: f32, y: f32) -> Rgba {
+    let s = src.rect;
+    if !(x > s.x0 as f32 - 2.0 && x < s.x1 as f32 + 2.0 && y > s.y0 as f32 - 2.0 && y < s.y1 as f32 + 2.0) {
+        return CLEAR;
+    }
+    let (mut wx, mut wy) = ([0.0; TAPS], [0.0; TAPS]);
+    let (x0, nx) = weights(x, 1.0, &mut wx);
+    let (y0, ny) = weights(y, 1.0, &mut wy);
+    let mut out = CLEAR;
+    for (j, wy) in wy[..ny].iter().enumerate() {
+        for (i, wx) in wx[..nx].iter().enumerate() {
+            let p = src.at(x0 + i as i32, y0 + j as i32);
+            (0..4).for_each(|c| out[c] += p[c] * wx * wy);
+        }
+    }
+    bounded(out)
+}
+
+/// The colour at a place between pixels, simply in proportion.
+#[inline]
+pub fn blend_at(src: &Pic, x: f32, y: f32) -> Rgba {
+    let (x, y) = (x - 0.5, y - 0.5);
+    let (fx, fy) = (x.floor(), y.floor());
+    let (ix, iy) = (fx as i32, fy as i32);
+    let at = |dx: i32, dy: i32| src.at(ix.saturating_add(dx), iy.saturating_add(dy));
+    mix(mix(at(0, 0), at(1, 0), x - fx), mix(at(0, 1), at(1, 1), x - fx), y - fy)
+}
+
+/// [`warp`] without turning: one direction after the other.
+fn warp_straight(src: &Pic, inv: &Affine, rect: IRect) -> Pic {
+    let plan = |from: i32, to: i32, k: f32, off: f32| -> Vec<(i32, usize, [f32; TAPS])> {
+        let wide = k.abs().max(1.0);
+        let one = |i: i32| {
+            let mut w = [0.0; TAPS];
+            let (first, n) = weights((i as f32 + 0.5) * k + off, wide, &mut w);
+            (first, n, w)
+        };
+        (from..to).map(one).collect()
+    };
+    let across = plan(rect.x0, rect.x1, inv.a, inv.e);
+    let down = plan(rect.y0, rect.y1, inv.d, inv.f);
+    let s = src.rect;
+    // The rows of the source that are needed, already at their new width.
+    let first = down.iter().map(|d| d.0).min().unwrap_or(0).clamp(s.y0, s.y1);
+    let last = down.iter().map(|d| d.0 + d.1 as i32).max().unwrap_or(0).clamp(first, s.y1);
+    let mut mid = Pic::new(IRect::new(rect.x0, first, rect.x1, last));
+    mid.rows(|y, row| {
+        let line = src.row(y);
+        for (p, (x0, n, w)) in row.iter_mut().zip(&across) {
+            let (a, b) = (*x0.max(&s.x0), (x0 + *n as i32).min(s.x1));
+            if a >= b {
+                continue;
+            }
+            let w = &w[(a - x0) as usize..];
+            for (v, w) in line[(a - s.x0) as usize..(b - s.x0) as usize].iter().zip(w) {
+                (0..4).for_each(|c| p[c] += v[c] * w);
+            }
+        }
+    });
+    let mut out = Pic::new(rect);
+    out.rows(|y, row| {
+        let (y0, n, w) = &down[(y - rect.y0) as usize];
+        for (j, w) in w[..*n].iter().enumerate() {
+            let y = y0 + j as i32;
+            if y >= first && y < last {
+                for (d, s) in row.iter_mut().zip(mid.row(y)) {
+                    (0..4).for_each(|c| d[c] += s[c] * w);
+                }
+            }
+        }
+        row.iter_mut().for_each(|p| *p = bounded(*p));
+    });
+    out
+}
+
+/// Gaussian blur; `sigma` in pixels, for each direction. What lies outside the
+/// picture counts as transparent.
+pub fn blur(src: &Pic, sx: f32, sy: f32) -> Pic {
+    let mut out = src.clone();
+    if sx > 0.05 {
+        blur_rows(&mut out, sx);
+    }
+    if sy > 0.05 {
+        let mut t = out.transposed();
+        blur_rows(&mut t, sy);
+        out = t.transposed();
+    }
+    out
+}
+
+fn blur_rows(pic: &mut Pic, sigma: f32) {
+    if sigma < 2.0 {
+        // The real thing, where the approximation would show.
+        let r = (sigma * 3.5).ceil() as usize;
+        let w: Vec<f32> = (0..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+        let sum = w[0] + 2.0 * w[1..].iter().sum::<f32>();
+        let w: Vec<f32> = w.iter().map(|v| v / sum).collect();
+        pic.rows(|_, row| {
+            let src = row.to_vec();
+            let n = src.len();
+            for (i, d) in row.iter_mut().enumerate() {
+                let mut p = src[i].map(|c| c * w[0]);
+                for (k, w) in w.iter().enumerate().skip(1) {
+                    let a = if i >= k { src[i - k] } else { CLEAR };
+                    let b = if i + k < n { src[i + k] } else { CLEAR };
+                    (0..4).for_each(|c| p[c] += (a[c] + b[c]) * w);
+                }
+                *d = p;
+            }
+        });
+        return;
+    }
+    // Three box blurs come close to a gaussian and take the same time for any
+    // size. The ends of the box count partly, so that sizes are continuous.
+    let half = ((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0;
+    let r = half.floor() as usize;
+    // Of the pixels at each end, so that the variance comes out right.
+    let part = {
+        let r = r as f32;
+        let s = sigma * sigma / 3.0;
+        (2.0 * r + 1.0) * (r * (r + 1.0) / 3.0 - s) / (2.0 * (s - (r + 1.0) * (r + 1.0)))
+    };
+    let part = part.clamp(0.0, 1.0);
+    let norm = 1.0 / (2.0 * r as f32 + 1.0 + 2.0 * part);
+    pic.rows(|_, row| {
+        let n = row.len();
+        let mut src = vec![CLEAR; n];
+        for _ in 0..3 {
+            src.copy_from_slice(row);
+            let get = |i: isize| if i >= 0 && (i as usize) < n { src[i as usize] } else { CLEAR };
+            let mut sum = [0f32; 4];
+            for p in src.iter().take(r) {
+                (0..4).for_each(|c| sum[c] += p[c]);
+            }
+            for (i, d) in row.iter_mut().enumerate() {
+                let i = i as isize;
+                let r = r as isize;
+                let (add, sub, far, near) = (get(i + r), get(i - r - 1), get(i + r + 1), get(i - r - 1));
+                (0..4).for_each(|c| {
+                    sum[c] += add[c] - sub[c];
+                    d[c] = ((sum[c] + (far[c] + near[c]) * part) * norm).max(0.0);
+                });
+            }
+        }
+    });
+}
+
+/// How far a blur of this strength reaches.
+pub fn blur_reach(sigma: f32) -> i32 {
+    if sigma <= 0.05 {
+        0
+    } else {
+        (sigma * 3.5).ceil() as i32 + 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: IRect = IRect::new(-20, -10, 60, 50);
+
+    /// A red block on nothing.
+    fn block() -> Pic {
+        Pic::from_fn(R, |x, y| if (0..20).contains(&x) && (5..25).contains(&y) { [1.0, 0.0, 0.0, 1.0] } else { CLEAR })
+    }
+    fn mass(p: &Pic) -> f32 {
+        p.px.iter().map(|p| p[3]).sum()
+    }
+    fn centre(p: &Pic) -> (f32, f32) {
+        let mut c = (0.0, 0.0);
+        for y in p.rect.y0..p.rect.y1 {
+            for x in p.rect.x0..p.rect.x1 {
+                let a = p.at(x, y)[3];
+                c = (c.0 + (x as f32 + 0.5) * a, c.1 + (y as f32 + 0.5) * a);
+            }
+        }
+        (c.0 / mass(p), c.1 / mass(p))
+    }
+
+    #[test]
+    fn whole_moves_are_exact() {
+        let out = warp(&block(), &Affine::translate(3.0, -2.0), IRect::new(0, 0, 30, 30));
+        assert_eq!((out.at(3, 3)[3], out.at(2, 3)[3], out.at(22, 22)[3], out.at(23, 22)[3]), (1.0, 0.0, 1.0, 0.0));
+        assert_eq!(warp(&block(), &Affine::IDENTITY, R), block());
+    }
+
+    #[test]
+    fn scaling_and_turning_keep_position_and_amount() {
+        let wide = IRect::new(-150, -150, 200, 200);
+        let big = warp(&block(), &Affine::scale(3.0, 3.0), wide);
+        assert!((mass(&big) - 3600.0).abs() < 20.0, "{}", mass(&big));
+        assert!((centre(&big).0 - 30.0).abs() < 0.05 && (centre(&big).1 - 45.0).abs() < 0.05);
+        for k in [0.8, 0.5, 0.3, 0.11] {
+            let small = warp(&block(), &Affine::scale(k, k), wide);
+            let want = 400.0 * k * k;
+            assert!((mass(&small) - want).abs() < want * 0.03, "{k}: {} for {want}", mass(&small));
+            assert!((centre(&small).0 - 10.0 * k).abs() < 0.1, "{k}: {:?}", centre(&small));
+        }
+        let turn = Affine::translate(-10.0, -15.0).then(&Affine::rotate(0.5)).then(&Affine::translate(10.0, 15.0));
+        let out = warp(&block(), &turn, wide);
+        assert!((mass(&out) - 400.0).abs() < 4.0);
+        assert!((centre(&out).0 - 10.0).abs() < 0.05 && (centre(&out).1 - 15.0).abs() < 0.05);
+        assert!(out.px.iter().all(|p| *p == bounded(*p)));
+        // Turning by nearly nothing is the same as not turning.
+        let (a, b) = (Affine::scale(0.7, 0.7), Affine::rotate(1e-5).then(&Affine::scale(0.7, 0.7)));
+        let (a, b) = (warp(&block(), &a, R), warp(&block(), &b, R));
+        assert!(a.px.iter().zip(&b.px).all(|(a, b)| (a[3] - b[3]).abs() < 0.01));
+    }
+
+    #[test]
+    fn flips_and_dead_transforms_work() {
+        let out = warp(&block(), &Affine::scale(-1.0, 1.0), IRect::new(-30, 0, 10, 30));
+        assert_eq!((out.at(-1, 10)[3], out.at(-20, 10)[3], out.at(0, 10)[3]), (1.0, 1.0, 0.0));
+        assert_eq!(mass(&warp(&block(), &Affine::scale(0.0, 1.0), R)), 0.0);
+        assert_eq!(mass(&warp(&block(), &Affine::translate(f32::NAN, 0.0), R)), 0.0);
+        assert_eq!(warp(&block(), &Affine::scale(2.0, 2.0), IRect::new(3, 3, 3, 9)).px.len(), 0);
+    }
+
+    #[test]
+    fn blurs_keep_the_amount_and_spread_evenly() {
+        let r = IRect::new(0, 0, 201, 201);
+        let dot = Pic::from_fn(r, |x, y| if (x, y) == (100, 100) { [1.0; 4] } else { CLEAR });
+        for s in [0.6, 1.9, 2.0, 2.1, 5.0, 12.3] {
+            let b = blur(&dot, s, s);
+            assert!((mass(&b) - 1.0).abs() < 0.01, "{s}: {}", mass(&b));
+            let row: Vec<f32> = (0..201).map(|x| (0..201).map(|y| b.at(x, y)[3]).sum()).collect();
+            let var: f32 = row.iter().enumerate().map(|(x, v)| v * (x as f32 - 100.0).powi(2)).sum();
+            assert!((var.sqrt() - s).abs() < s * 0.04, "{s}: {}", var.sqrt());
+            assert!((b.at(90, 100)[3] - b.at(110, 100)[3]).abs() < 1e-5 && b.at(100, 100)[3] >= b.at(101, 100)[3]);
+        }
+        assert_eq!(blur(&dot, 0.0, 0.0), dot);
+        let across = blur(&dot, 4.0, 0.0);
+        assert_eq!((across.at(100, 101)[3], across.at(103, 100)[3] > 0.0), (0.0, true));
+        // An even area stays even.
+        let flat = blur(&Pic::filled(r, [0.5, 0.5, 0.5, 1.0]), 9.0, 9.0);
+        assert!((flat.at(100, 100)[0] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn combining_and_cropping_reach_past_the_edges() {
+        let a = block().cropped(IRect::new(-40, 0, 5, 10));
+        assert_eq!((a.at(-30, 6), a.at(2, 6)[0], a.at(6, 6)), (CLEAR, 1.0, CLEAR));
+        let both = a.with(&Pic::filled(IRect::new(0, 0, 100, 100), [0.0, 0.0, 1.0, 1.0]), |a, b| mix(a, b, 0.5));
+        assert_eq!((both.at(-1, 5), both.at(4, 5)), (CLEAR, [0.5, 0.0, 0.5, 1.0]));
+        assert_eq!(block().content(), IRect::new(0, 5, 20, 25));
+        assert!(Pic::new(R).content().is_empty());
+        assert_eq!(block().half().content(), IRect::new(0, 2, 10, 13));
+    }
+}

@@ -7,6 +7,9 @@
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
+//! * [`camera`]  the 2D camera of a shot, and [`keyed`] values in general
+//! * [`pic`]     floating point pictures: resampling and blurs
+//! * [`comp`]    the node compositor
 //! * [`regions`] colouring in between lines from rough strokes
 //! * [`sound`]   sound files and mixing
 //! * [`file`]    the `.anima` project format
@@ -19,7 +22,9 @@ pub mod abr;
 mod adobe;
 pub mod blend;
 pub mod brush;
+pub mod camera;
 pub mod color;
+pub mod comp;
 pub mod doc;
 pub mod export;
 pub mod file;
@@ -27,7 +32,9 @@ pub mod fill;
 pub mod geom;
 pub mod history;
 pub mod image;
+pub mod keyed;
 pub mod mask;
+pub mod pic;
 pub mod psd;
 pub mod regions;
 pub mod render;

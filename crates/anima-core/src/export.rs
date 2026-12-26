@@ -1,10 +1,10 @@
 //! Pictures and movies in and out.
 
 use crate::color::unpremultiply;
+use crate::comp;
 use crate::doc::{Instance, Layer, Project};
 use crate::geom::IRect;
 use crate::image::{Image, Px};
-use crate::render;
 use crate::sound::Mix;
 use image::ImageEncoder;
 use rayon::prelude::*;
@@ -50,9 +50,19 @@ fn frames(p: &Project, range: Range) -> Vec<(usize, u32)> {
 
 /// Straight-alpha bytes of one frame.
 fn frame_rgba(p: &Project, shot: usize, frame: u32, background: bool) -> Vec<u8> {
-    let mut px = render::compose(p, &p.shots[shot], frame, background);
+    let mut px = comp::final_px(p, &p.shots[shot], frame, background);
     px.iter_mut().for_each(|p| *p = unpremultiply(*p));
     px.into_flattened()
+}
+
+/// How many frames to work out side by side. Looks need a lot of memory for
+/// each of them, and use all processors for one frame anyway.
+fn at_once(p: &Project, most: usize) -> usize {
+    if p.shots.iter().all(|s| comp::is_plain(p, s)) {
+        return most;
+    }
+    let frame = p.width as usize * p.height as usize * 16;
+    most.min(((1usize << 30) / (frame * 8)).clamp(1, 8))
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
@@ -79,11 +89,15 @@ pub fn export_sequence(
 ) -> Result<(), String> {
     let list = frames(p, range);
     progress.total.store(list.len() as u32, Ordering::Relaxed);
-    list.par_iter().enumerate().try_for_each(|(i, (shot, frame))| {
-        let path = dir.join(format!("{prefix}.{:04}.png", i + 1));
-        export_frame(p, *shot, *frame, background, &path)?;
-        progress.step()
-    })
+    let list: Vec<_> = list.into_iter().enumerate().collect();
+    for chunk in list.chunks(at_once(p, list.len()).max(1)) {
+        chunk.par_iter().try_for_each(|(i, (shot, frame))| {
+            let path = dir.join(format!("{prefix}.{:04}.png", i + 1));
+            export_frame(p, *shot, *frame, background, &path)?;
+            progress.step()
+        })?;
+    }
+    Ok(())
 }
 
 pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<(), String> {
@@ -165,7 +179,7 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     let mut pipe = child.stdin.take().unwrap();
     // Render a few frames ahead in parallel, then feed them in order.
     let mut fed = Ok(());
-    'feed: for chunk in list.chunks(8) {
+    'feed: for chunk in list.chunks(at_once(p, 8)) {
         let ready: Vec<_> = chunk.par_iter().map(|(s, f)| frame_rgba(p, *s, *f, !mov)).collect();
         for px in ready {
             if pipe.write_all(&px).is_err() {
@@ -196,15 +210,19 @@ impl Drop for Temporary {
     }
 }
 
-/// Reads a picture, centred on the canvas and scaled down if it is larger.
-pub fn import_picture(path: &Path, canvas: IRect) -> Result<Image, String> {
+/// Reads the bytes of a picture file of any kind that is supported.
+pub(crate) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    reader.map_err(|e| e.to_string())?.decode().map_err(|e| e.to_string())
+}
+
+/// Reads a picture, centred on the canvas. It keeps its size, so that a
+/// camera can travel over a large background, unless it does not even fit on
+/// the `sheet`, the whole area that can be painted on.
+pub fn import_picture(path: &Path, canvas: IRect, sheet: IRect) -> Result<Image, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let pic = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| err(&e))?
-        .decode()
-        .map_err(|e| err(&e))?;
-    let (cw, ch) = (canvas.width() as u32, canvas.height() as u32);
+    let pic = decode(&std::fs::read(path).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
+    let (cw, ch) = (sheet.width() as u32, sheet.height() as u32);
     let pic = if pic.width() > cw || pic.height() > ch {
         pic.resize(cw, ch, image::imageops::FilterType::CatmullRom)
     } else {
@@ -218,10 +236,10 @@ pub fn import_picture(path: &Path, canvas: IRect) -> Result<Image, String> {
 }
 
 /// Imports pictures as one layer, one drawing per file, in natural order.
-pub fn import_sequence(paths: &[PathBuf], canvas: IRect, start: u32) -> Result<Layer, String> {
+pub fn import_sequence(paths: &[PathBuf], canvas: IRect, sheet: IRect, start: u32) -> Result<Layer, String> {
     let mut paths = paths.to_vec();
     paths.sort_by_key(|p| natural_key(&p.file_name().unwrap_or_default().to_string_lossy()));
-    let images = paths.par_iter().map(|p| import_picture(p, canvas)).collect::<Result<Vec<_>, _>>()?;
+    let images = paths.par_iter().map(|p| import_picture(p, canvas, sheet)).collect::<Result<Vec<_>, _>>()?;
     if images.is_empty() {
         return Err("No pictures selected".into());
     }
@@ -315,7 +333,7 @@ mod tests {
         export_sequence(&p, Range::Project, false, &dir, "x", &progress).unwrap();
         assert_eq!(progress.done.load(Ordering::Relaxed), 3);
         let files: Vec<_> = (1..=3).map(|i| dir.join(format!("x.{i:04}.png"))).collect();
-        let l = import_sequence(&files, p.canvas(), 4).unwrap();
+        let l = import_sequence(&files, p.canvas(), p.sheet(), 4).unwrap();
         assert_eq!((l.name.as_str(), l.start, l.instances.len()), ("x", 4, 3));
         assert_eq!(l.instances[1].image.get(7, 7), [200, 100, 50, 255]);
         assert!(l.instances[2].image.is_blank());

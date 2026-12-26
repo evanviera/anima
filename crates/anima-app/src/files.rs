@@ -382,9 +382,10 @@ impl App {
     }
 
     pub fn import_pictures(&mut self, paths: Vec<PathBuf>) {
-        let (canvas, start, shot) = (self.project.canvas(), self.cursor.frame, self.project.shots[self.cursor.shot].id);
+        let (canvas, sheet) = (self.project.canvas(), self.project.sheet());
+        let (start, shot) = (self.cursor.frame, self.project.shots[self.cursor.shot].id);
         self.files.task(format!("Importing {} pictures", paths.len()), None, move || {
-            let r = export::import_sequence(&paths, canvas, start);
+            let r = export::import_sequence(&paths, canvas, sheet, start);
             Box::new(move |app| match r {
                 Ok(layer) => {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };

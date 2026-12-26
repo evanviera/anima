@@ -47,7 +47,7 @@ pub struct Request {
     pub canvas: IRect,
 }
 
-type Key = (u64, Vec<u64>, u32, u32, IRect);
+pub(crate) type Key = (u64, Vec<u64>, u32, u32, IRect);
 
 impl Request {
     /// What layer `idx` needs to show `frame`. None if it shows nothing.
@@ -63,7 +63,7 @@ impl Request {
         (!r.marks.is_blank()).then_some(r)
     }
 
-    fn key(&self) -> Key {
+    pub(crate) fn key(&self) -> Key {
         let lines = self.lines.iter().map(|i| i.rev()).collect();
         (self.marks.rev(), lines, self.gaps, self.threshold.to_bits(), self.canvas)
     }
