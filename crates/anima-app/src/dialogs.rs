@@ -46,15 +46,16 @@ pub struct Export {
 
 impl Export {
     pub fn new(app: &App) -> Export {
+        let ffmpeg = export::has_ffmpeg();
         Export {
-            format: Format::Png,
+            format: if app.film.on && ffmpeg { Format::Mp4 } else { Format::Png },
             what: match app.project.shots.len() {
                 _ if app.film.on || !app.project.cuts.is_empty() => What::Film,
                 1 => What::Shot,
                 _ => What::Shots,
             },
             background: true,
-            ffmpeg: export::has_ffmpeg(),
+            ffmpeg,
         }
     }
 }

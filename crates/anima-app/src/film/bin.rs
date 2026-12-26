@@ -290,7 +290,7 @@ fn menu(app: &mut App, ui: &mut Ui, s: &Source) {
         if ui.button("Draw on this shot").clicked() {
             let cut = app.cut();
             match cut.first_of(*id) {
-                Some(s) => app.draw_on(s.id),
+                Some(s) => app.draw_on(s.id, None),
                 None => {
                     let i = app.project.shots.iter().position(|s| s.id == *id);
                     app.film.on = true;

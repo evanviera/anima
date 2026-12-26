@@ -74,6 +74,8 @@ pub enum Do {
     NewShot,
     AddMissing,
     Title,
+    /// Pastes, and what comes after moves along.
+    PasteInsert,
     Import,
     Record,
     AddVideo,
@@ -214,6 +216,7 @@ impl App {
             Do::PrevMarker | Do::NextMarker => !cut.markers.is_empty(),
             Do::AddMissing => !self.missing_shots().is_empty(),
             Do::Send => !cut.is_empty(),
+            Do::PasteInsert => self.film.can_paste(),
             _ => true,
         }
     }
@@ -263,7 +266,7 @@ impl App {
                     self.try_cut("Cut", 0, |_, c| _ = c.remove(&ids, false));
                 }
             }
-            Cmd::Paste => self.paste_strips(),
+            Cmd::Paste => self.paste_strips(false),
             Cmd::SelectAll => {
                 let cut = self.cut();
                 self.film.selected = cut.strips().filter(|(at, _)| !cut.track(*at).locked).map(|(_, s)| s.id).collect();
@@ -300,7 +303,7 @@ impl App {
         }
     }
 
-    fn paste_strips(&mut self) {
+    fn paste_strips(&mut self, insert: bool) {
         let Some(first) = self.film.clip.iter().map(|(_, s)| s.start).min() else { return };
         let mut links: HashMap<u64, u64> = HashMap::new();
         let copy = |(at, s): &(Place, Strip)| {
@@ -309,7 +312,7 @@ impl App {
         };
         let list: Vec<_> = self.film.clip.iter().map(copy).filter(|(_, s)| self.still_there(&s.source)).collect();
         let end = list.iter().map(|(_, s)| s.end()).max().unwrap_or(0);
-        self.put_at("Paste", list, false);
+        self.put_at("Paste", list, insert);
         self.film.on_source = false;
         self.go_to(end);
     }
@@ -326,10 +329,11 @@ impl App {
         let head = self.film_head();
         match d {
             Do::Use(t) => self.film.tool = t,
+            Do::PasteInsert => self.paste_strips(true),
 
             Do::Draw => {
                 if let Some(id) = self.subject() {
-                    self.draw_on(id);
+                    self.draw_on(id, None);
                 }
             }
             Do::Split => {

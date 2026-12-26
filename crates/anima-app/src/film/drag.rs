@@ -685,9 +685,10 @@ pub fn input(app: &mut App, ui: &mut Ui, g: &Grid) {
     }
 
     if r.double_clicked() {
-        let on = r.interact_pointer_pos().map_or(Hit::Nothing, |p| hit(Tool::Slip, g, &app.cut(), p));
-        if let Hit::Strip(id) = on {
-            open(app, id);
+        if let Some(p) = r.interact_pointer_pos() {
+            if let Hit::Strip(id) = hit(Tool::Slip, g, &app.cut(), p) {
+                open(app, id, g.frame(p.x).max(0.0) as u32);
+            }
         }
     }
     if r.secondary_clicked() {
@@ -722,11 +723,11 @@ pub fn input(app: &mut App, ui: &mut Ui, g: &Grid) {
 
 /// What a double-click does: shots are drawn on, titles written, and the rest
 /// is opened as a source.
-fn open(app: &mut App, id: u64) {
+fn open(app: &mut App, id: u64, frame: u32) {
     let cut = app.cut();
     let Some(s) = cut.strip(id) else { return };
     match &s.source {
-        Source::Shot(_) if cut.find(id).is_some_and(|f| f.0.video) => app.draw_on(id),
+        Source::Shot(_) if cut.find(id).is_some_and(|f| f.0.video) => app.draw_on(id, Some(frame)),
         Source::Title(_) => {
             app.film.selected = vec![id];
             app.film.inspector.type_title = true;

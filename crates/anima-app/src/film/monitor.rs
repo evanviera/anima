@@ -776,7 +776,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     }
     if b.double_clicked() {
         match b.interact_pointer_pos().and_then(under) {
-            Some((_, s)) if matches!(s.source, Source::Shot(_)) => app.draw_on(s.id),
+            Some((_, s)) if matches!(s.source, Source::Shot(_)) => app.draw_on(s.id, None),
             Some((_, s)) => app.film.inspector.type_title = is_title(s),
             None => {}
         }

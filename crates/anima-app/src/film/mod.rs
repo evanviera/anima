@@ -379,7 +379,7 @@ impl App {
         let (cut, shot, c) = (self.cut(), self.shot().id, self.cursor);
         let near = self.shot_at(self.film.frame).map(|s| s.0);
         let shows = |s: &&Arc<Strip>| s.source == Source::Shot(shot);
-        let found = [near, self.film.drawn].into_iter().flatten().filter_map(|id| cut.strip(id)).find(shows);
+        let found = [self.film.drawn, near].into_iter().flatten().filter_map(|id| cut.strip(id)).find(shows);
         let s = found.or_else(|| cut.first_of(shot))?;
         let n = s.when(c.frame as f64).unwrap_or(0.0).ceil().clamp(0.0, s.len as f64 - 1.0);
         Some((s.id, s.start + n as u32))
@@ -401,11 +401,13 @@ impl App {
         Some((s.id, i, n.clamp(0, self.project.shots[i].len() as i64 - 1) as u32))
     }
 
-    /// Opens the shot of a clip for drawing, at the frame that is seen.
-    pub fn draw_on(&mut self, id: u64) {
+    /// Opens the shot of a clip for drawing, at the frame that is seen. If
+    /// that is of another clip, the one that was pointed at.
+    pub fn draw_on(&mut self, id: u64, pointed: Option<u32>) {
         let cut = self.cut();
         let Some(s) = cut.strip(id) else { return };
-        let frame = self.film.frame.clamp(s.start, s.end() - 1);
+        let seen = Some(self.film.frame).filter(|f| s.range().contains(f));
+        let frame = seen.or(pointed).unwrap_or(s.start).clamp(s.start, s.end() - 1);
         let Some((_, shot, frame)) = self.shot_in(s, frame) else {
             return self.toast("Only shots can be drawn on");
         };

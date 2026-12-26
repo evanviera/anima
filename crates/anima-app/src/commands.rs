@@ -388,6 +388,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (Film(Do::EdgeForward), "Selected edge one frame on", &[k(C, Key::ArrowRight)]),
             (Film(Do::Delete), "Delete, leave a gap", &[k(N, Key::Delete), k(N, Key::Backspace)]),
             (Film(Do::RippleDelete), "Delete, close the gap", &[k(S, Key::Delete), k(S, Key::Backspace)]),
+            (Film(Do::PasteInsert), "Paste, the rest moves along", &[k(CS, Key::V)]),
             (Film(Do::Left), "Move one frame to the left", &[k(A, Key::ArrowLeft)]),
             (Film(Do::Right), "Move one frame to the right", &[k(A, Key::ArrowRight)]),
             (Film(Do::FarLeft), "Move five frames to the left", &[k(AS, Key::ArrowLeft)]),

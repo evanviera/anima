@@ -219,7 +219,7 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
             app.edit_selected("Clip on / off", 0, |s| s.on = on);
         }
         if video && matches!(s.source, Source::Shot(_)) && ui.button("Draw on it").clicked() {
-            app.draw_on(s.id);
+            app.draw_on(s.id, None);
         }
         if ui.button("Source").on_hover_text(Cmd::Film(Do::Match).tip(ui.ctx())).clicked() {
             app.open_source(s.source.clone(), s.source_frame(0).max(0) as u32);
