@@ -803,7 +803,8 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
             painter.line_segment([a, b], (1.0, Color32::WHITE));
             painter.extend(Shape::dashed_line(&[a, b], (1.0, Color32::BLACK), 4.0, 4.0));
         } else {
-            painter.line_segment([a, b], (1.0, if i / 3 % 2 == 0 { Color32::BLACK } else { Color32::WHITE }));
+            painter
+                .line_segment([a, b], (1.0, if (i / 3).is_multiple_of(2) { Color32::BLACK } else { Color32::WHITE }));
         }
     };
     if let Some(s) = app.selection.as_ref().filter(|_| !app.canvas.touched()) {
@@ -856,21 +857,18 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
             painter.add(Shape::closed_line(ring, egui::Stroke::new(1.0, Color32::from_white_alpha(210))));
         }
     }
-    if pointer.is_some() && response.contains_pointer() {
+    if let Some(p) = pointer.filter(|_| response.contains_pointer()) {
         let icon = match app.tool {
             _ if panning && app.canvas.busy() => CursorIcon::Grabbing,
             _ if panning => CursorIcon::Grab,
             _ if keys.rotate => CursorIcon::AllScroll,
-            Tool::Transform => {
-                let p = pointer.unwrap();
-                app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m))
-            }
+            Tool::Transform => app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m)),
             _ if show_brush && radius > 5.0 => CursorIcon::None,
             _ => CursorIcon::Crosshair,
         };
         if icon == CursorIcon::None {
             // A dot in the middle of the ring.
-            painter.circle_filled(pointer.unwrap(), 1.0, Color32::from_white_alpha(220));
+            painter.circle_filled(p, 1.0, Color32::from_white_alpha(220));
         }
         ui.ctx().set_cursor_icon(icon);
     }

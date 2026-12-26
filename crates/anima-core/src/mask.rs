@@ -75,7 +75,7 @@ impl Mask {
                     }
                 }
                 xs.sort_by(f32::total_cmp);
-                for span in xs.chunks_exact(2) {
+                for span in xs.as_chunks::<2>().0 {
                     let x0 = (span[0] - clip.x0 as f32).clamp(0.0, w as f32);
                     let x1 = (span[1] - clip.x0 as f32).clamp(0.0, w as f32);
                     for x in x0.floor() as usize..(x1.ceil() as usize).min(w) {

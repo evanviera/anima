@@ -375,7 +375,10 @@ mod tests {
         f.drag(&g, Pos2::ZERO, (180.0, 160.0), false, false);
         assert_eq!(f.place.scale, (2.0, 3.0));
         assert_eq!(f.handle((-1.0, -1.0), &view), pos2(100.0, 100.0));
-        assert_eq!(f.preview.content_bounds(), IRect::new(100, 100, 180, 160));
+        // Enlarging softens the edge, but the solid part ends exactly there.
+        let solid = |x, y| f.preview.get(x, y)[3] > 127;
+        assert!(solid(100, 130) && solid(179, 130) && solid(140, 100) && solid(140, 159));
+        assert!(!solid(99, 130) && !solid(180, 130) && !solid(140, 99) && !solid(140, 160));
         f.drag(&g, Pos2::ZERO, (180.0, 160.0), true, false);
         assert_eq!(f.place.scale, (3.0, 3.0));
     }

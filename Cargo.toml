@@ -9,6 +9,14 @@ edition = "2021"
 rust-version = "1.95"
 publish = false
 
+[workspace.lints.clippy]
+# Matters of taste where the plain version reads better here.
+chunks_exact_to_as_chunks = "allow"
+collapsible_match = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+wrong_self_convention = "allow"
+
 # `cargo run` must feel fast out of the box: the pixel engine and every
 # dependency are optimised even in dev builds, only the UI shell is not.
 [profile.dev]

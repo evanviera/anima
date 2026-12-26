@@ -376,7 +376,7 @@ fn mask_info(r: &mut Reader) -> Res<Option<MaskInfo>> {
             }
             Ok(())
         };
-        if r.left() >= 18 + 1 {
+        if r.left() > 18 {
             r.take(18)?;
         }
         params(r, &mut m)?;
@@ -695,7 +695,7 @@ fn lab(l: u8, a: u8, b: u8) -> [u8; 3] {
     let inv = |t: f32| if t > 6.0 / 29.0 { t * t * t } else { (t - 4.0 / 29.0) * 0.128_418_55 };
     let (x, y, z) = (0.9642 * inv(fx), inv(fy), 0.8249 * inv(fz));
     [
-        3.133_856_1 * x - 1.616_866_7 * y - 0.490_614_6 * z,
+        3.133_856 * x - 1.616_866_7 * y - 0.490_614_6 * z,
         -0.978_768_4 * x + 1.916_141_5 * y + 0.033_454 * z,
         0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z,
     ]
@@ -774,7 +774,7 @@ fn undo_prediction(line: &mut [u8], w: usize, depth: u16) {
     match depth {
         16 => {
             let mut last = 0u16;
-            for c in line.chunks_exact_mut(2) {
+            for c in line.as_chunks_mut::<2>().0 {
                 last = last.wrapping_add(u16::from_be_bytes([c[0], c[1]]));
                 c.copy_from_slice(&last.to_be_bytes());
             }
@@ -785,7 +785,7 @@ fn undo_prediction(line: &mut [u8], w: usize, depth: u16) {
                 line[i] = line[i].wrapping_add(line[i - 1]);
             }
             let planes = line.to_vec();
-            for (i, c) in line.chunks_exact_mut(4).enumerate() {
+            for (i, c) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 (0..4).for_each(|b| c[b] = planes[b * w + i]);
             }
         }
@@ -804,7 +804,9 @@ fn to_bytes(raw: Vec<u8>, w: usize, depth: u16, color: bool) -> Vec<u8> {
             .flat_map(|row| (0..w).map(move |x| if row[x / 8] >> (7 - x % 8) & 1 == 1 { 0 } else { 255 }))
             .collect(),
         16 => raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| ((u16::from_be_bytes([c[0], c[1]]) as u32 * 255 + 32767) / 65535) as u8)
             .collect(),
         32 => raw

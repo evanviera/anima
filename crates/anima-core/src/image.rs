@@ -128,7 +128,7 @@ impl Image {
             if r.intersect(&out) == r {
                 continue;
             }
-            for (y, row) in t.px.chunks_exact(TILE_US).enumerate() {
+            for (y, row) in t.px.as_chunks::<TILE_US>().0.iter().enumerate() {
                 let first = row.iter().position(|p| p[3] != 0);
                 let last = row.iter().rposition(|p| p[3] != 0);
                 if let (Some(a), Some(b)) = (first, last) {

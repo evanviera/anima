@@ -246,7 +246,8 @@ fn pairs(data: &[u8]) -> Res<Pairs> {
     let mut r = Reader::new(data);
     let text = |r: &mut Reader| -> Res<String> {
         let n = r.u16()? as usize;
-        let units: Vec<u16> = r.take(2 * n)?.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> =
+            r.take(2 * n)?.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         Ok(String::from_utf16_lossy(&units))
     };
     let mut out = Pairs::new();

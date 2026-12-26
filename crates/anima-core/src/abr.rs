@@ -86,7 +86,7 @@ fn channel(r: &mut Reader, w: usize, h: usize, depth: u16, rle: u8) -> Res<Vec<u
         return Ok(raw);
     }
     // 16-bit data is nominally 0..=32768, but some writers use the full range.
-    let v: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    let v: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
     let top = if v.iter().any(|v| *v > 32768) { 65535 } else { 32768 };
     Ok(v.iter().map(|v| ((*v as u32 * 255 + top / 2) / top) as u8).collect())
 }

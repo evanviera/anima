@@ -545,14 +545,20 @@ impl App {
     /// Every few minutes, writes unsaved work to a file of its own. The
     /// project file is only ever touched by an explicit save.
     pub fn autosave(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        let every = self.prefs.autosave.max(0.05) as f64 * 60.0;
-        if now - self.files.last_autosave < every {
+        let known = self.files.autosaved.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.project));
+        if !self.dirty() || known {
             return;
         }
-        let known = self.files.autosaved.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.project));
-        if !self.dirty() || known || self.canvas.busy() || self.player.is_some() {
+        let every = self.prefs.autosave.max(0.05) as f64 * 60.0;
+        let now = ctx.input(|i| i.time);
+        let wait = self.files.last_autosave + every - now;
+        if wait > 0.0 {
+            // Also when nobody touches anything until then.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
             return;
+        }
+        if self.canvas.busy() || self.player.is_some() {
+            return; // these draw new frames anyway
         }
         self.files.last_autosave = now;
         self.files.autosaved = Some(self.project.clone());

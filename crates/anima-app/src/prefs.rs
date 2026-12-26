@@ -159,6 +159,7 @@ impl Prefs {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_owned());
         self.recent.truncate(10);
+        self.save();
     }
 
     pub fn add_color(&mut self, c: [u8; 3]) {

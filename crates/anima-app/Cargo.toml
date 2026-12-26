@@ -11,6 +11,9 @@ default-run = "anima"
 name = "anima"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 anima-core = { path = "../anima-core" }
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard"] }
@@ -45,6 +48,3 @@ objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 x11rb = { version = "0.13", features = ["xinput"] }
-
-
-
