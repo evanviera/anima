@@ -6,7 +6,11 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 
 - **Pixel brushes** with pressure, tilt, texture, dual brushes and scattering. **Photoshop `.abr` brushes** import directly.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy.
-- **Light table**, folders, clipping, all the Photoshop blend modes, selections, transform, and a fill that closes gaps in the line.
+- **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
+- **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
+- **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
+- **Your keys:** every key can be changed. There is a TVPaint layout, and TVPaint keyboard files (`.cfg`) can be imported.
+- Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
 - **Imports** TVPaint projects and Photoshop files as real layers.
 - **Exports** PNG sequences and GIF, and MP4 and ProRes 4444 if [ffmpeg](https://ffmpeg.org) is installed.
 - One program file for Windows, macOS and Linux. Nothing to install besides it.
@@ -32,18 +36,28 @@ The first build takes a few minutes; after that it is seconds. There are no othe
 | | |
 |---|---|
 | Draw / erase | `B` / `E`, or erase with the right mouse button |
+| Size of the brush | `[` `]`, `Shift` + wheel, or hold `C` and drag |
 | New drawing, duplicate, split | `N` `D` `K` |
 | Hold longer / shorter | `=` / `-`, or drag the edge of a drawing |
-| Step through frames / drawings | `←` `→` / `,` `.` |
-| Play | `Enter` |
-| Light table | `O` |
+| Step through frames / drawings / keys | `←` `→` / `,` `.` / `Shift+,` `Shift+.` |
+| Flip | tap `Z`, or hold it and move the pen |
+| Play the shot / the drawings around this one | `P` / `W` |
+| Repeat the last action, also on several selected drawings | `Enter` |
+| Clear the drawing, the selected area or the selected drawings | `Delete` |
+| Mark as key, breakdown, in-between, to fix | `1` `2` `3` `4` |
+| Light table, shift and trace | `O`, `Q` |
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
-| Everything else | `F1` |
+| Look up and change keys | `F1` |
+
+These are the keys of Anima's own layout. For the TVPaint layout press `F1` and choose *TVPaint style*, or drop your TVPaint keyboard file on the window.
 
 - **Auto new** adds a drawing when you paint on an empty frame.
 - **Auto split** splits a hold when you paint in the middle of it, so the frames before stay as they were. With it off you change the drawing for as long as it is held.
 - What a layer does **before its first and after its last drawing** (nothing, hold, repeat, ping-pong) is in the layer's right-click menu.
+- **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
+- **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
+- A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.
@@ -56,13 +70,21 @@ Open files with *File › Open*, drop them on the window, or name them on the co
 
 Clips become shots, with their layers, drawings, exposures, pre and post behaviours, blend modes, opacity, visibility, colour groups and in/out marks.
 
-The format is not published. This importer was worked out from one TVPaint project, so files from other versions may hold surprises. Not imported yet: sound, camera moves, layer locks and stencils, and pictures or movies that the project only links to.
+The format is not published. This importer was worked out from one TVPaint project, so files from other versions may hold surprises. The sound track is not part of these files; Anima takes it from where it was, or from next to the project. Not imported yet: camera moves, layer locks and stencils, and pictures or movies that the project only links to.
 
 ### Photoshop (`.psd`, `.psb`)
 
 Layers, folders, clipping, blend modes, opacity, locks, masks and solid colour layers, in 8, 16 and 32 bit; RGB, grey, indexed, CMYK and Lab. Opened on its own, a file becomes a new project. Into an open project it comes as a folder in the current shot.
 
 Everything is converted to 8-bit RGB and masks are applied to the paint. Text and shapes come in as pixels. Adjustment layers and layer effects are left out.
+
+### TVPaint keys (`.cfg`)
+
+The keys of functions that Anima has take over; a list shows the ones it does not have.
+
+### Sound
+
+WAV, AIFF, FLAC, MP3, OGG and AAC, also from MP4 and MOV files. The file is stored in the project.
 
 ### Photoshop brushes (`.abr`)
 
@@ -72,7 +94,7 @@ Sampled and round tips, with size, spacing, angle, scattering, texture, dual bru
 
 ```
 crates/anima-core   documents, brush engine, compositing, file formats. No UI, no GPU.
-crates/anima-app    the program: canvas, timeline, GPU compositor, tablet input
+crates/anima-app    the program: canvas, timeline, GPU compositor, tablet input, sound output
 ```
 
 Paint lives in 128-pixel tiles that are shared until they change. Undo steps, held drawings and saved files therefore only cost what is different, and only tiles that changed are sent to the graphics card.

@@ -83,8 +83,8 @@ fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), S
                     i.project.sounds.push(Sound { volume: s.volume, muted: s.muted, ..sound });
                 }
                 Err(_) => i.notes.push(format!(
-                    "The sound “{}” is not part of the TVPaint file. Drop it on the window to add it, or put it next to \
-                     the project and import again.",
+                    "The sound “{}” is not part of the TVPaint file. Put it next to the project and import again, \
+                     or drop it on the window to add it to a shot.",
                     s.name()
                 )),
             }
