@@ -8,6 +8,8 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
+- **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
+- **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
 - **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
 - **Your keys:** every key can be changed. There is a TVPaint layout, and TVPaint keyboard files (`.cfg`) can be imported.
 - Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
@@ -48,6 +50,9 @@ The first build takes a few minutes; after that it is seconds. There are no othe
 | Light table, shift and trace | `O`, `Q` |
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
+| Camera tool / camera key / look through the camera | `Shift+C` / `Shift+D` / `Shift+T` |
+| Compositor | `Shift+G` |
+| Final picture over the drawing | hold `Y`, or tap it to keep it on |
 | Look up and change keys | `F1` |
 
 These are the keys of Anima's own layout. For the TVPaint layout press `F1` and choose *TVPaint style*, or drop your TVPaint keyboard file on the window.
@@ -61,6 +66,30 @@ These are the keys of Anima's own layout. For the TVPaint layout press `F1` and 
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.
+
+## Camera
+
+Every shot has a camera. Until you move it, it shows the whole paper, and nothing is different.
+
+With the camera tool, drag inside the frame to pan, a corner to zoom and just outside a corner to turn. The first key is set with `Shift+D` or in the camera row of the timeline; from then on every change sets one. Drag the keys in that row to move them; easing and the rest are in their right-click menu.
+
+Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is dimmed, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
+
+## Compositor
+
+![The compositor beside the canvas](docs/compositor.png)
+
+1. **Put layers into groups** in the layer's right-click menu: BG, Mid, FG, Character or your own. Groups belong to the project. *Layer › Groups* has their names, colours and how much they **follow the camera**: below 100 % a group slides slower, as if it were far away.
+2. **Open the compositor** and make a **look** for the shot. It starts with one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. A shot can also take a copy of its own.
+3. **Add nodes** with `Shift+A` and type to search. Drop one on a link to put it in between.
+
+| In and out | Combine | Colour | Light | Blur and lens | Shape and finish |
+|---|---|---|---|---|---|
+| Layers, Picture, Colour, Noise, Output | Mix, Mask | Adjust, Curves, Colour balance, Gradient map, Flat colour, Select colour, Replace colour | Tone and highlight, Rim light, Cast shadow, Glow, Light wrap | Blur, Lens blur, Lens | Transform, Grow / shrink, Distort, Grain |
+
+The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` duplicates, `Ctrl+J` puts a frame around nodes, `Home` shows all. Double-click a link for a bend. The eye on a node, or `Ctrl+Shift` + click, shows the picture at that point. The diamond next to a value sets a key, and keys show up in the timeline.
+
+**The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
 
 ## Importing
 
@@ -93,7 +122,7 @@ Sampled and round tips, with size, spacing, angle, scattering, texture, dual bru
 ## For developers
 
 ```
-crates/anima-core   documents, brush engine, compositing, file formats. No UI, no GPU.
+crates/anima-core   documents, brush engine, compositing, camera and nodes, file formats. No UI, no GPU.
 crates/anima-app    the program: canvas, timeline, GPU compositor, tablet input, sound output
 ```
 
