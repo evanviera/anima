@@ -5,6 +5,7 @@
 //! * [`brush`]   brush presets and the stroke engine
 //! * [`abr`]     Photoshop brushes (`.abr`)
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
+//! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
 //! * [`file`]    the `.anima` project format
 //!
@@ -28,6 +29,7 @@ pub mod mask;
 pub mod psd;
 pub mod render;
 pub mod transform;
+pub mod tvpaint;
 
 pub use blend::BlendMode;
 pub use brush::{Brush, InputSample, Stroke, StrokeMode, StrokeParams};
