@@ -6,7 +6,9 @@
 #
 # It asks for passwords in windows that hide them. They go straight to GitHub
 # and are neither shown nor stored. With --release it starts a release at the
-# end. Works with the bash of macOS, and without the rest of the repository.
+# end. Works with the bash of macOS, and without the rest of the repository. To
+# run it on its own, download it to a file first: "bash <(curl ...)" does
+# nothing, and looks as if it had worked, when the download fails.
 set -euo pipefail
 repo=${ANIMA_REPO:-evanviera/anima}
 release=false
@@ -59,14 +61,15 @@ fi
 echo "Using $file"
 
 certificates() { openssl pkcs12 "$@" -in "$file" -nokeys -passin env:P12_PASSWORD 2>/dev/null; }
-question="The password of $(basename "$file"):"
+kind="This is the one that was chosen when the file was exported, not an Apple password."
+question="The password of $(basename "$file"). $kind"
 for try in 1 2 3; do
   P12_PASSWORD=$(ask "$question" hidden)
   export P12_PASSWORD
   # Keychain Access writes the older kind of file.
   all=$(certificates || certificates -legacy) && break
   [ "$try" -lt 3 ] || fail "the file does not open with that password."
-  question="That password does not open $(basename "$file"). Try again:"
+  question="That password does not open $(basename "$file"). $kind"
 done
 team=
 while IFS= read -r line; do
@@ -89,7 +92,7 @@ if xcode-select -p >/dev/null 2>&1 && xcrun --find notarytool >/dev/null 2>&1; t
 question="The email address of your Apple ID:"
 for try in 1 2 3; do
   apple_id=$(ask "$question")
-  password=$(ask "An app-specific password for it, not your normal one. You can make one at account.apple.com under Sign-In and Security:" hidden)
+  password=$(ask "An app-specific password for $apple_id, not your normal one. It looks like abcd-efgh-ijkl-mnop. You can make one at account.apple.com under Sign-In and Security." hidden)
   $can_check || break
   xcrun notarytool history --apple-id "$apple_id" --password "$password" --team-id "$team" >/dev/null 2>&1 && break
   [ "$try" -lt 3 ] || fail "Apple does not accept this Apple ID and app-specific password for the team $team."
