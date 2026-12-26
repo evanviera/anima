@@ -155,6 +155,9 @@ pub struct Canvas {
     pub float: Option<Float>,
     /// The view stays with the frame of the camera instead of the paper.
     pub look_through: bool,
+    /// How the paper is shown while looking through the camera, and the other
+    /// way round.
+    other_view: Option<View>,
     /// From the paper to what `view` shows.
     through: Affine,
     /// The part of the paper that is on the graphics card, and what it was
@@ -179,6 +182,7 @@ impl Default for Canvas {
             fit: true,
             float: None,
             look_through: false,
+            other_view: None,
             through: Affine::IDENTITY,
             area: (IRect::new(0, 0, 0, 0), None),
             show_brush_until: 0.0,
@@ -226,6 +230,16 @@ impl Canvas {
             if dir > 0 { ZOOMS.iter().find(|s| **s > z * 1.01) } else { ZOOMS.iter().rev().find(|s| **s < z * 0.99) };
         if let Some(z) = next {
             self.zoom_to(*z);
+        }
+    }
+
+    /// From the paper to the view through the camera or back. Each has its own
+    /// place and zoom.
+    pub fn switch_view(&mut self) {
+        self.look_through = !self.look_through;
+        match self.other_view.replace(self.view) {
+            Some(v) => self.view = View { flip: self.view.flip, ..v },
+            None => self.fit = true,
         }
     }
 
@@ -839,7 +853,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
     let old = std::mem::replace(&mut app.canvas.rect, rect);
     let (paper, pose) = (app.project.canvas(), app.pose());
-    app.canvas.look_through &= app.camera_in_use();
+    if app.canvas.look_through && !app.camera_in_use() {
+        app.canvas.switch_view();
+    }
     app.canvas.through = if app.canvas.look_through { pose.to_frame(paper, 1.0) } else { Affine::IDENTITY };
     if app.canvas.fit && rect.width() > 50.0 {
         app.canvas.fit = false;
@@ -1172,7 +1188,10 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect, finished: bool) {
     if app.final_on() {
         // Nobody should wonder why the colours are different, or why nothing
         // happens yet.
+        let node = app.preview.node.and_then(|id| app.project.look_of(app.shot())?.node(id));
+        let one = node.map(|n| format!("Only up to “{}”", n.title()));
         let text = match (finished, app.preview.working) {
+            _ if one.is_some() => one.as_deref().unwrap_or_default(),
             (true, false) => "Final picture",
             (true, true) => "Final picture, still working on it …",
             _ => "Working on the final picture …",

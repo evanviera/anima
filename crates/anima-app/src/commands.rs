@@ -104,6 +104,8 @@ pub enum Cmd {
     NextCameraKey,
     ResetCamera,
     LookThrough,
+    NodeEditor,
+    Groups,
 
     FitView,
     ActualSize,
@@ -255,6 +257,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (LayerDown, "Layer below", &[k(N, Key::ArrowDown)]),
             (MoveLayerUp, "Move layer up", &[k(C, Key::ArrowUp)]),
             (MoveLayerDown, "Move layer down", &[k(C, Key::ArrowDown)]),
+            (Groups, "Groups…", &[]),
             (PickLayer, "Go to the layer under the pointer", &[k(S, Key::V)]),
         ],
     ),
@@ -271,6 +274,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (PrevCameraKey, "Previous camera key", &[]),
             (NextCameraKey, "Next camera key", &[]),
             (ResetCamera, "Reset camera", &[]),
+            (NodeEditor, "Compositor", &[k(S, Key::G), k(S, Key::F3)]),
         ],
     ),
     (

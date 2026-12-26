@@ -23,7 +23,7 @@ pub use nodes::{curve_at, gradient_at};
 use crate::blend::BlendMode;
 use crate::doc::{new_id, Project, Shot};
 use crate::image::Px;
-use crate::keyed::{Key, Keyed};
+use crate::keyed::{Ease, Key, Keyed};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// What a "Layers" node shows.
@@ -220,6 +220,43 @@ impl Value {
             _ => {}
         }
     }
+    pub fn has_key(&self, frame: i32) -> bool {
+        self.ease_at(frame).is_some()
+    }
+    /// Sets a key with the value there is at `frame`, or takes the key away.
+    pub fn toggle_key(&mut self, frame: i32) {
+        if self.has_key(frame) {
+            return self.remove_key(frame);
+        }
+        match self {
+            Value::Number(k) => k.add_key(frame, k.at(frame)),
+            Value::Colour(k) => k.add_key(frame, k.at(frame)),
+            _ => {}
+        }
+    }
+    /// Takes all keys away, keeping what there is at `frame`.
+    pub fn clear_keys(&mut self, frame: i32) {
+        match self {
+            Value::Number(k) => k.clear_keys(frame),
+            Value::Colour(k) => k.clear_keys(frame),
+            _ => {}
+        }
+    }
+    /// How it goes on from the key at `frame`.
+    pub fn ease_at(&self, frame: i32) -> Option<Ease> {
+        match self {
+            Value::Number(k) => k.key_at(frame).map(|k| k.ease),
+            Value::Colour(k) => k.key_at(frame).map(|k| k.ease),
+            _ => None,
+        }
+    }
+    pub fn set_ease(&mut self, frame: i32, ease: Ease) {
+        match self {
+            Value::Number(k) => k.set_ease(frame, ease),
+            Value::Colour(k) => k.set_ease(frame, ease),
+            _ => {}
+        }
+    }
     pub fn remove_key(&mut self, frame: i32) {
         match self {
             Value::Number(k) => drop(k.remove_key(frame)),
@@ -343,7 +380,7 @@ impl Look {
     /// of the layers. Looks like the shot without a look.
     pub fn for_shot(name: impl Into<String>, shot: &Shot) -> Look {
         let mut sources: Vec<Source> = Vec::new();
-        for i in (0..shot.layers.len()).filter(|i| !shot.layers[*i].folder) {
+        for i in (0..shot.layers.len()).filter(|i| !shot.layers[*i].folder && shot.shown(*i)) {
             let s = shot.group_of(i).map_or(Source::Rest, Source::Group);
             if !sources.contains(&s) {
                 sources.push(s);
@@ -526,14 +563,32 @@ impl Look {
         }
     }
 
+    /// The values of these nodes, or of all.
+    fn values<'a>(&'a self, nodes: &'a [u64]) -> impl Iterator<Item = &'a Value> {
+        self.nodes.iter().filter(move |n| nodes.is_empty() || nodes.contains(&n.id)).flat_map(|n| &n.values)
+    }
+    fn values_mut<'a>(&'a mut self, nodes: &'a [u64]) -> impl Iterator<Item = &'a mut Value> {
+        self.nodes.iter_mut().filter(move |n| nodes.is_empty() || nodes.contains(&n.id)).flat_map(|n| &mut n.values)
+    }
+
     /// Frames with keys, of these nodes or of all.
     pub fn key_frames(&self, nodes: &[u64]) -> Vec<i32> {
-        let of = |n: &&Node| nodes.is_empty() || nodes.contains(&n.id);
-        let mut out: Vec<i32> =
-            self.nodes.iter().filter(of).flat_map(|n| &n.values).flat_map(|v| v.key_frames()).collect();
+        let mut out: Vec<i32> = self.values(nodes).flat_map(|v| v.key_frames()).collect();
         out.sort();
         out.dedup();
         out
+    }
+    pub fn move_keys(&mut self, nodes: &[u64], from: i32, to: i32) {
+        self.values_mut(nodes).for_each(|v| v.move_key(from, to));
+    }
+    pub fn remove_keys(&mut self, nodes: &[u64], frame: i32) {
+        self.values_mut(nodes).for_each(|v| v.remove_key(frame));
+    }
+    pub fn ease_at(&self, nodes: &[u64], frame: i32) -> Option<Ease> {
+        self.values(nodes).find_map(|v| v.ease_at(frame))
+    }
+    pub fn set_ease(&mut self, nodes: &[u64], frame: i32, ease: Ease) {
+        self.values_mut(nodes).for_each(|v| v.set_ease(frame, ease));
     }
 }
 

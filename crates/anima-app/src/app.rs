@@ -7,8 +7,10 @@ use crate::commands::{self, Cmd};
 use crate::dialogs::{After, Dialog};
 use crate::files::{Files, Recovery};
 use crate::flip::Flipping;
+use crate::groups;
 use crate::keys::{KeyPrefs, Keymap};
 use crate::library::Library;
+use crate::nodes::{self, Nodes};
 use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
@@ -150,6 +152,9 @@ pub struct App {
     pub timeline: Timeline,
     pub thumbs: Thumbs,
     pub preview: Preview,
+    pub nodes: Nodes,
+    /// The window with the groups is open.
+    pub groups_open: bool,
     pub player: Option<Player>,
     pub selection: Option<Selection>,
     /// The transform tool changes every drawing of the layer.
@@ -204,6 +209,8 @@ impl App {
             timeline: Timeline::default(),
             thumbs: Thumbs::new(files.ctx.clone()),
             preview: Preview::default(),
+            nodes: Nodes::default(),
+            groups_open: false,
             player: None,
             selection: None,
             transform_all: false,
@@ -293,6 +300,7 @@ impl App {
         self.pegs = Pegs::default();
         self.colors = Colors::default();
         self.preview = Preview::default();
+        self.nodes = Nodes::default();
         self.project = Arc::new(project);
         self.saved = self.project.clone();
         self.path = path;
@@ -516,6 +524,8 @@ impl App {
             Cmd::Play => self.player.as_ref().is_some_and(|p| p.home().is_none()),
             Cmd::FlipView => self.canvas.view.flip,
             Cmd::LookThrough => self.canvas.look_through,
+            Cmd::NodeEditor => self.nodes.open,
+            Cmd::Groups => self.groups_open,
             Cmd::CameraKey => self.shot().camera.key_at(self.cursor.frame as i32).is_some(),
             Cmd::Peek => self.final_on(),
             Cmd::HidePanels => self.hide_panels,
@@ -612,6 +622,8 @@ impl App {
                 | Cmd::RotateRight
                 | Cmd::ResetRotation
                 | Cmd::LookThrough
+                | Cmd::NodeEditor
+                | Cmd::Groups
         );
         if self.player.is_some() && !goes_on {
             self.stop();
@@ -1004,10 +1016,8 @@ impl App {
             }),
             Cmd::SplitShot => {
                 let ok = self.edit("Split shot", |p, c| {
-                    let tail = p.shot_mut(c.shot).split_at(c.frame);
-                    let ok = tail.is_some();
-                    if let Some(tail) = tail {
-                        p.shots.insert(c.shot + 1, Arc::new(tail));
+                    let ok = p.split_shot(c.shot, c.frame);
+                    if ok {
                         *c = Cursor { shot: c.shot + 1, layer: c.layer, frame: 0 };
                     }
                     ok
@@ -1032,11 +1042,13 @@ impl App {
             Cmd::CameraKey => self.toggle_camera_key(),
             Cmd::PrevCameraKey | Cmd::NextCameraKey => self.go_to_camera_key(cmd == Cmd::NextCameraKey),
             Cmd::ResetCamera => self.reset_camera(),
+            Cmd::NodeEditor => self.toggle_node_editor(),
+            Cmd::Groups => self.groups_open = !self.groups_open,
             Cmd::LookThrough => {
                 if !self.camera_in_use() {
                     self.tool = Tool::Camera;
                 }
-                self.canvas.look_through = !self.canvas.look_through;
+                self.canvas.switch_view();
             }
             Cmd::HidePanels => self.hide_panels = !self.hide_panels,
             Cmd::FullScreen => {
@@ -1239,6 +1251,7 @@ impl eframe::App for App {
         self.library.poll(&ctx);
 
         if self.dialog.is_none() {
+            self.node_keys(&ctx);
             for cmd in commands::pressed(&ctx) {
                 self.run(cmd, &ctx);
             }
@@ -1256,8 +1269,13 @@ impl eframe::App for App {
             panels::options_bar(self, ui);
             timeline::show(self, ui);
             panels::tool_strip(self, ui);
-            panels::side_panel(self, ui);
+            if self.nodes.open {
+                nodes::show(self, ui);
+            } else {
+                panels::side_panel(self, ui);
+            }
         }
+        groups::window(self, &ctx);
         let area = canvas::show(self, ui);
         dialogs::show(self, &ctx);
         self.show_tasks(&ctx, area);

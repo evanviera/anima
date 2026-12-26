@@ -1,6 +1,7 @@
 //! Thumbnails for drawings and shots, rendered in the background.
 
-use anima_core::{render, IRect, Image, Project, Px, Shot};
+use anima_core::comp::Look;
+use anima_core::{render, Group, IRect, Image, Project, Px, Shot};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -17,11 +18,35 @@ struct Entry {
     used: u64,
 }
 
+/// Everything a thumbnail of a shot depends on.
+struct Seen {
+    shot: Arc<Shot>,
+    look: Option<Arc<Look>>,
+    groups: Vec<Group>,
+    paper: (Option<[u8; 3]>, IRect),
+}
+
+impl Seen {
+    fn new(p: &Project, shot: &Arc<Shot>) -> Seen {
+        let paper = (p.background, p.canvas());
+        Seen { shot: shot.clone(), look: p.look_of(shot).cloned(), groups: p.groups.clone(), paper }
+    }
+    fn is(&self, p: &Project, shot: &Arc<Shot>) -> bool {
+        let look = match (&self.look, p.look_of(shot)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let same = Arc::ptr_eq(&self.shot, shot) && look && self.paper == (p.background, p.canvas());
+        // Depths only matter to the camera and to a look.
+        same && (self.groups == p.groups || anima_core::comp::is_plain(p, shot))
+    }
+}
+
 struct ShotEntry {
     texture: Option<egui::TextureHandle>,
     /// What the texture shows.
-    shot: Option<Arc<Shot>>,
-    pending: Option<Arc<Shot>>,
+    shot: Option<Seen>,
+    pending: Option<Seen>,
     asked: f64,
 }
 
@@ -101,7 +126,7 @@ impl Thumbs {
         let (image, tx, ctx) = (image.clone(), self.tx.clone(), self.ctx.clone());
         crate::files::workers().spawn(move || {
             let (w, h) = size_for(canvas, SIZE);
-            let px = render::thumbnail(&image, canvas, w, h);
+            let px = render::thumbnail(&image, render::thumbnail_area(&image, canvas), w, h);
             let (sum, at) = px.iter().enumerate().fold((0u64, 0u64), |(sum, at), (i, p)| {
                 let a = p[3] as u64;
                 (sum + a, at + a * (i % w) as u64)
@@ -122,13 +147,13 @@ impl Thumbs {
             pending: None,
             asked: f64::NEG_INFINITY,
         });
-        let current = e.shot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shot));
+        let current = e.shot.as_ref().is_some_and(|s| s.is(project, shot));
         if !current && e.pending.is_none() && !busy {
             if now - e.asked < 0.7 {
                 self.ctx.request_repaint_after(std::time::Duration::from_millis(750));
             } else {
                 e.asked = now;
-                e.pending = Some(shot.clone());
+                e.pending = Some(Seen::new(project, shot));
                 self.in_flight += 1;
                 let (project, shot, tx, ctx) = (project.clone(), shot.clone(), self.tx.clone(), self.ctx.clone());
                 crate::files::workers().spawn(move || {

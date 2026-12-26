@@ -356,6 +356,25 @@ pub fn flatten_image(steps: &[Step]) -> Image {
     out
 }
 
+/// The part of the paper for the thumbnail of a drawing: the canvas, or more
+/// if most of the drawing is somewhere else.
+pub fn thumbnail_area(image: &Image, canvas: IRect) -> IRect {
+    let tiles = image.tile_bounds();
+    if tiles.intersect(&canvas).area() * 2 >= tiles.area() {
+        return canvas;
+    }
+    let all = image.content_bounds();
+    if all.intersect(&canvas).area() * 2 >= all.area() {
+        return canvas;
+    }
+    // In the proportions of the canvas, or it would look squashed.
+    let all = all.union(&canvas);
+    let k = (all.width() as f32 / canvas.width() as f32).max(all.height() as f32 / canvas.height() as f32);
+    let (w, h) = ((canvas.width() as f32 * k).ceil() as i32, (canvas.height() as f32 * k).ceil() as i32);
+    let (x, y) = ((all.x0 + all.x1 - w) / 2, (all.y0 + all.y1 - h) / 2);
+    IRect::new(x, y, x + w, y + h)
+}
+
 /// Box-filtered reduction of a drawing's `canvas` area to `tw` x `th`.
 /// Averages every pixel, so thin line art stays visible.
 pub fn thumbnail(image: &Image, canvas: IRect, tw: usize, th: usize) -> Vec<Px> {
@@ -446,6 +465,15 @@ mod tests {
         assert_eq!(t[3], [0; 4]);
         let t = thumbnail(&img, IRect::from_size(101, 2), 202, 2);
         assert_eq!((t[199], t[200]), ([0, 0, 0, 255], [0; 4]));
+    }
+
+    #[test]
+    fn thumbnails_show_drawings_off_the_canvas() {
+        let canvas = IRect::from_size(200, 100);
+        let area = |r: IRect| thumbnail_area(&solid([0, 0, 0, 255], r), canvas);
+        assert_eq!(area(IRect::new(-10, 0, 100, 100)), canvas);
+        assert_eq!(area(IRect::new(190, 10, 230, 90)), IRect::new(0, -7, 230, 108));
+        assert_eq!(thumbnail_area(&Image::default(), canvas), canvas);
     }
 
     fn paint(name: &str, c: Px, r: IRect) -> Layer {

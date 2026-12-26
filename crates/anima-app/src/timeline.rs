@@ -5,6 +5,7 @@ use crate::commands::{self, Cmd};
 use crate::light_table;
 use crate::sounds::{self, Place};
 use crate::theme::{self, Icon};
+use crate::{groups, keyrows, nodes};
 use anima_core::{Behavior, BlendMode, Instance, Layer, Mark};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::ops::RangeInclusive;
@@ -47,6 +48,12 @@ pub enum Drag {
     },
     MarkIn,
     MarkOut,
+    /// A key of the camera or the look, and what they were like before.
+    Key {
+        row: keyrows::Row,
+        from: i32,
+        before: keyrows::Before,
+    },
     /// A sound: its id, the frame it was taken at and where it began.
     Sound {
         id: u64,
@@ -200,6 +207,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 ui.toggle_value(&mut app.prefs.show_shots, "Shots").on_hover_text("Show the shots of this project");
                 ui.toggle_value(&mut app.prefs.play_project, "Play all")
                     .on_hover_text("Play the whole project instead of this shot");
+                nodes::button(app, ui);
             });
         });
     });
@@ -386,6 +394,9 @@ impl Grid {
     pub fn x(&self, frame: f32) -> f32 {
         self.rect.left() + frame * self.cell - self.scroll.x
     }
+    pub fn cell(&self) -> f32 {
+        self.cell
+    }
     pub fn y(&self, row: usize) -> f32 {
         self.rect.top() + row as f32 * ROW - self.scroll.y
     }
@@ -411,8 +422,10 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     let split = area.left() + HEADER;
     let corner = Rect::from_min_max(area.min, pos2(split, area.top() + RULER));
     let ruler = Rect::from_min_max(pos2(split, area.top()), pos2(area.right(), area.top() + RULER));
-    let heads = Rect::from_min_max(pos2(area.left(), ruler.bottom()), pos2(split, area.bottom()));
-    let body = Rect::from_min_max(pos2(split, ruler.bottom()), area.max);
+    let keyed = app.key_rows();
+    let top = ruler.bottom() + keyed.len() as f32 * keyrows::HEIGHT;
+    let heads = Rect::from_min_max(pos2(area.left(), top), pos2(split, area.bottom()));
+    let body = Rect::from_min_max(pos2(split, top), area.max);
 
     let rows = app.timeline_rows();
     let sounds = app.sound_rows();
@@ -423,8 +436,11 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     paint_tracks(app, ui, &grid);
     track_input(app, ui, &grid);
     sounds::input(app, ui, &grid);
+    let keys = Rect::from_min_max(ruler.left_bottom(), body.right_top());
+    keyrows::show(app, ui, &grid, &keyed, keys);
     paint_ruler(app, ui, &grid, ruler);
     headers(app, ui, &grid, heads);
+    keyrows::headers(app, ui, &keyed, Rect::from_min_max(corner.left_bottom(), heads.right_top()));
     layer_bar(app, ui, corner);
     scrollbar(app, ui, &grid);
 
@@ -585,7 +601,7 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
     });
 }
 
-fn scrub_to(app: &mut App, frame: u32) {
+pub fn scrub_to(app: &mut App, frame: u32) {
     if frame != app.cursor.frame {
         app.go_to_frame(frame);
         app.scrub_sound();
@@ -1224,13 +1240,23 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
     if l.blend != BlendMode::Normal && l.blend != BlendMode::PassThrough {
         note.push(l.blend.label().to_owned());
     }
+    // Its group, unless that is the one of the folder.
+    let group = groups::of(&app.project, app.cursor.shot, idx).filter(|g| g.2);
     let font = FontId::proportional(12.0);
-    if note.is_empty() {
+    if note.is_empty() && group.is_none() {
         clip.text(name.left_center(), Align2::LEFT_CENTER, &l.name, font, color);
     } else {
         clip.text(name.left_center() - vec2(0.0, 6.0), Align2::LEFT_CENTER, &l.name, font, color);
         let small = FontId::proportional(9.5);
-        clip.text(name.left_center() + vec2(0.0, 8.0), Align2::LEFT_CENTER, note.join("  "), small, theme::DIM);
+        let mut at = name.left_center() + vec2(0.0, 8.0);
+        if let Some((name, color, _)) = group {
+            let text = clip.layout_no_wrap(name, small.clone(), Color32::WHITE);
+            let chip = Rect::from_min_size(at - vec2(0.0, 5.5), text.size() + vec2(8.0, 1.0));
+            clip.rect_filled(chip, 3.0, color.gamma_multiply(0.75));
+            clip.galley(chip.min + vec2(4.0, 0.5), text, Color32::WHITE);
+            at.x = chip.right() + 5.0;
+        }
+        clip.text(at, Align2::LEFT_CENTER, note.join("  "), small, theme::DIM);
     }
 }
 
@@ -1266,6 +1292,7 @@ fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
         commands::item(app, ui, Cmd::SplitLayer);
         ui.separator();
     }
+    ui.menu_button("Group", |ui| groups::menu(app, ui, idx));
     ui.menu_button("Blend mode", |ui| blend_list(app, ui, idx));
     ui.menu_button("Colour label", |ui| {
         for (i, (name, color)) in theme::TAG_NAMES.iter().zip(theme::TAGS).enumerate() {

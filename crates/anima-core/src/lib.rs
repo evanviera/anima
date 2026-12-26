@@ -44,7 +44,7 @@ pub mod tvpaint;
 
 pub use blend::BlendMode;
 pub use brush::{Brush, InputSample, Stroke, StrokeMode, StrokeParams};
-pub use doc::{Behavior, Coloring, Instance, Layer, Mark, Project, Shot};
+pub use doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot};
 pub use geom::IRect;
 pub use history::History;
 pub use image::{Image, Px, Tile, TILE};

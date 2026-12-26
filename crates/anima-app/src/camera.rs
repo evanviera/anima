@@ -38,6 +38,11 @@ const NEAR: f32 = 11.0;
 /// How far outside of a corner turning begins to work.
 const OUTSIDE: f32 = 60.0;
 
+/// The point of the paper in the middle of the frame.
+fn middle(canvas: IRect, pose: &Pose) -> (f32, f32) {
+    ((canvas.x0 + canvas.x1) as f32 / 2.0 + pose.x, (canvas.y0 + canvas.y1) as f32 / 2.0 + pose.y)
+}
+
 fn part_at(p: Pos2, corners: &[Pos2; 4], inside: bool) -> Part {
     let near = corners.iter().map(|c| c.distance(p)).fold(f32::MAX, f32::min);
     match near {
@@ -51,13 +56,7 @@ impl Grab {
     pub fn dragged(&mut self, canvas: IRect, to: Pos2, shift: bool) -> Pose {
         let s = self.start;
         let at = self.to_paper.apply(to.x, to.y);
-        let c = (
-            (canvas.x0 + canvas.x1) as f32 / 2.0 + if self.through { 0.0 } else { s.x },
-            (canvas.y0 + canvas.y1) as f32 / 2.0 + if self.through { 0.0 } else { s.y },
-        );
-        // Looking through, the frame stands still and its centre is where the
-        // camera is.
-        let c = if self.through { (c.0 + s.x, c.1 + s.y) } else { c };
+        let c = middle(canvas, &s);
         let sign = if self.through { -1.0 } else { 1.0 };
         let (a, b) = ((self.at.0 - c.0, self.at.1 - c.1), (at.0 - c.0, at.1 - c.1));
         let mut out = s;
@@ -114,12 +113,11 @@ impl App {
 
     fn camera_part(&self, p: Pos2, m: &Affine) -> Part {
         let canvas = self.project.canvas();
-        let inside = m.then(&self.pose().to_frame(canvas, 1.0)).det() != 0.0
-            && m.invert().is_some_and(|back| {
-                let at = back.apply(p.x, p.y);
-                let f = self.pose().to_frame(canvas, 1.0).apply(at.0, at.1);
-                (0.0..=canvas.width() as f32).contains(&f.0) && (0.0..=canvas.height() as f32).contains(&f.1)
-            });
+        let inside = m.invert().is_some_and(|back| {
+            let at = back.apply(p.x, p.y);
+            let f = self.pose().to_frame(canvas, 1.0).apply(at.0, at.1);
+            (0.0..=canvas.width() as f32).contains(&f.0) && (0.0..=canvas.height() as f32).contains(&f.1)
+        });
         part_at(p, &self.frame_corners(m), inside)
     }
 
@@ -127,7 +125,7 @@ impl App {
         let (start, canvas) = (self.pose(), self.project.canvas());
         let to_paper = m.invert().unwrap_or(Affine::IDENTITY);
         let at = to_paper.apply(p.x, p.y);
-        let c = ((canvas.x0 + canvas.x1) as f32 / 2.0 + start.x, (canvas.y0 + canvas.y1) as f32 / 2.0 + start.y);
+        let c = middle(canvas, &start);
         let angle = (at.1 - c.1).atan2(at.0 - c.0).to_degrees();
         let through = self.canvas.look_through;
         Grab { part: self.camera_part(p, m), start, to_paper, at, through, turned: 0.0, angle }
@@ -176,7 +174,7 @@ impl App {
         // The way from key to key.
         let c = &self.shot().camera;
         let on_screen = |pose: &Pose| {
-            let (x, y) = ((canvas.x0 + canvas.x1) as f32 / 2.0 + pose.x, (canvas.y0 + canvas.y1) as f32 / 2.0 + pose.y);
+            let (x, y) = middle(canvas, pose);
             let p = m.apply(x, y);
             pos2(p.0, p.1)
         };

@@ -46,6 +46,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                                 | Cmd::LayerLight
                                 | Cmd::SplitShot
                                 | Cmd::NextShot
+                                | Cmd::ResetCamera
                                 | Cmd::ResetRotation
                                 | Cmd::LookThrough
                         );

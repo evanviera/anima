@@ -1,0 +1,872 @@
+//! The surface with the nodes and the links between them.
+
+use super::values::{self, Change, ROW};
+use super::Menu;
+use crate::app::App;
+use crate::commands::Cmd;
+use crate::keys::Keymap;
+use crate::theme::{self, Icon};
+use anima_core::comp::{Backdrop, Family, Kind, Link, Look, Node};
+use egui::emath::TSTransform;
+use egui::epaint::CubicBezierShape;
+use egui::{
+    pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, LayerId, PointerButton, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
+};
+use std::collections::HashMap;
+
+pub const WIDTH: f32 = 196.0;
+const HEAD: f32 = 24.0;
+/// How far around a socket a link snaps to it.
+const SNAP: f32 = 16.0;
+
+/// What a drag does. Places are those of the graph, not of the screen.
+#[derive(Clone)]
+pub enum Gesture {
+    Move {
+        start: Pos2,
+        nodes: Vec<(u64, [f32; 2])>,
+        frames: Vec<(u64, [f32; 4])>,
+        /// Goes with the pointer until the next click, without a button held.
+        free: bool,
+        moved: bool,
+    },
+    Resize {
+        id: u64,
+        start: Pos2,
+        rect: [f32; 4],
+    },
+    Box {
+        start: Pos2,
+        /// Selected before.
+        keep: Vec<u64>,
+    },
+    /// A new link, from an output or backwards from an input.
+    Link {
+        start: Pos2,
+        end: End,
+    },
+}
+
+/// The end of a link that is there already.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum End {
+    From(u64),
+    To(u64, usize),
+}
+
+/// Where the parts of a node are.
+struct Place {
+    rect: Rect,
+    /// Rows of values: which one, and where.
+    values: Vec<(usize, Rect)>,
+    inputs: Vec<Pos2>,
+    output: Option<Pos2>,
+}
+
+fn place(node: &Node, frame: i32) -> Place {
+    let min = pos2(node.pos[0], node.pos[1]);
+    let spec = node.kind.spec();
+    let gives = node.kind != Kind::Output;
+    if node.kind == Kind::Reroute {
+        let rect = Rect::from_min_size(min, vec2(22.0, 16.0));
+        return Place {
+            rect,
+            values: Vec::new(),
+            inputs: vec![rect.left_center() + vec2(4.0, 0.0)],
+            output: Some(rect.right_center() - vec2(4.0, 0.0)),
+        };
+    }
+    let mut y = min.y + HEAD;
+    if node.folded {
+        // All sockets on the title.
+        let n = spec.inputs.len() as f32;
+        let rect = Rect::from_min_size(min, vec2(WIDTH * 0.8, HEAD.max(n * 9.0 + 4.0)));
+        let at = |i: usize| pos2(rect.left(), rect.center().y + (i as f32 - (n - 1.0) / 2.0) * 9.0);
+        return Place {
+            rect,
+            values: Vec::new(),
+            inputs: (0..spec.inputs.len()).map(at).collect(),
+            output: gives.then_some(rect.right_center()),
+        };
+    }
+    y += 3.0;
+    let first = y + ROW / 2.0;
+    let sockets = spec.inputs.len().max(gives as usize);
+    let inputs = (0..spec.inputs.len()).map(|i| pos2(min.x, first + i as f32 * ROW)).collect();
+    y += sockets as f32 * ROW + 2.0;
+    let mut rows = Vec::new();
+    for (i, h) in values::rows(node, frame) {
+        rows.push((i, Rect::from_min_max(pos2(min.x + 10.0, y), pos2(min.x + WIDTH - 6.0, y + h))));
+        y += h;
+    }
+    let rect = Rect::from_min_max(min, pos2(min.x + WIDTH, y + 5.0));
+    Place { rect, values: rows, inputs, output: gives.then_some(pos2(rect.right(), first)) }
+}
+
+/// The colour of a kind's title.
+fn tint(kind: Kind) -> Color32 {
+    match kind.spec().family {
+        Family::InOut => Color32::from_rgb(92, 52, 54),
+        Family::Combine => Color32::from_rgb(82, 76, 44),
+        Family::Colour => Color32::from_rgb(88, 66, 36),
+        Family::Light => Color32::from_rgb(96, 84, 40),
+        Family::Lens => Color32::from_rgb(54, 62, 96),
+        Family::Finish => Color32::from_rgb(40, 82, 78),
+        Family::Layout => Color32::from_rgb(60, 62, 68),
+    }
+}
+
+fn curve(a: Pos2, b: Pos2) -> [Pos2; 4] {
+    let d = ((b.x - a.x).abs() * 0.5).max(24.0).min(a.distance(b));
+    [a, a + vec2(d, 0.0), b - vec2(d, 0.0), b]
+}
+
+fn far_from_curve(points: [Pos2; 4], p: Pos2) -> f32 {
+    let c = CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, Stroke::NONE);
+    let on: Vec<Pos2> = (0..=24).map(|i| c.sample(i as f32 / 24.0)).collect();
+    on.windows(2)
+        .map(|w| {
+            let d = w[1] - w[0];
+            let t = ((p - w[0]).dot(d) / d.length_sq().max(1e-6)).clamp(0.0, 1.0);
+            (w[0] + d * t).distance(p)
+        })
+        .fold(f32::MAX, f32::min)
+}
+
+/// Moves a node and all that follows it to the right, if it would lie on the
+/// one before it.
+fn make_room(look: &mut Look, before: u64, node: u64) {
+    let (Some(a), Some(b)) = (look.node(before), look.node(node)) else { return };
+    let wide = if a.kind == Kind::Reroute { 0.0 } else { WIDTH };
+    let by = a.pos[0] + wide + 36.0 - b.pos[0];
+    if by <= 0.0 {
+        return;
+    }
+    let mut follow = vec![node];
+    let mut i = 0;
+    while i < follow.len() {
+        let next = look.links.iter().filter(|l| l.from == follow[i]).map(|l| l.to);
+        let next: Vec<u64> = next.filter(|n| !follow.contains(n)).collect();
+        follow.extend(next);
+        i += 1;
+    }
+    look.nodes.iter_mut().filter(|n| follow.contains(&n.id)).for_each(|n| n.pos[0] += by);
+}
+
+fn rect_of(b: &Backdrop) -> Rect {
+    Rect::from_min_size(pos2(b.rect[0], b.rect[1]), vec2(b.rect[2], b.rect[3]))
+}
+
+/// What the graph takes up.
+pub fn bounds(look: &Look, only: &[u64], frame: i32) -> Option<Rect> {
+    let of = |id: u64| only.is_empty() || only.contains(&id);
+    let nodes = look.nodes.iter().filter(|n| of(n.id)).map(|n| place(n, frame).rect);
+    let frames = look.backdrops.iter().filter(|b| of(b.id)).map(rect_of);
+    nodes.chain(frames).reduce(|a, b| a.union(b))
+}
+
+impl App {
+    /// The place in the graph for a point on screen.
+    pub fn in_graph(&self, p: Pos2) -> Pos2 {
+        let n = &self.nodes;
+        n.pan.to_pos2() + (p - n.area.center()) / n.zoom
+    }
+
+    /// Selected nodes and frames go with the pointer from now on, also without
+    /// a button held down if `free`. New ones are moved in the same step that
+    /// made them.
+    pub fn grab_nodes(&mut self, start: Pos2, free: bool, new: bool) {
+        let Some(look) = self.project.look_of(self.shot()).cloned() else { return };
+        let picked = &self.nodes.selected;
+        let frames: Vec<&Backdrop> = look.backdrops.iter().filter(|b| picked.contains(&b.id)).collect();
+        let frame = self.cursor.frame as i32;
+        // What lies in a frame moves with it.
+        let inside = |n: &Node| {
+            let c = place(n, frame).rect.center();
+            frames.iter().any(|b| rect_of(b).contains(c))
+        };
+        let nodes: Vec<_> =
+            look.nodes.iter().filter(|n| picked.contains(&n.id) || inside(n)).map(|n| (n.id, n.pos)).collect();
+        let frames: Vec<_> = frames.into_iter().map(|b| (b.id, b.rect)).collect();
+        if !nodes.is_empty() || !frames.is_empty() {
+            self.nodes.drag_id += !new as u64;
+            self.nodes.gesture = Some(Gesture::Move { start, nodes, frames, free, moved: new });
+        }
+    }
+
+    fn drag_nodes(&mut self, at: Pos2) {
+        let key = self.nodes.key();
+        let Some(Gesture::Move { start, nodes, frames, moved, .. }) = &mut self.nodes.gesture else { return };
+        let by = at - *start;
+        if by.length() * self.nodes.zoom < 3.0 && !*moved {
+            return;
+        }
+        let first = !std::mem::replace(moved, true);
+        let (nodes, frames) = (nodes.clone(), frames.clone());
+        self.edit_look("Move nodes", key, |l| {
+            for (id, pos) in &nodes {
+                if let Some(n) = l.node_mut(*id) {
+                    n.pos = [(pos[0] + by.x).round(), (pos[1] + by.y).round()];
+                }
+            }
+            for (id, r) in &frames {
+                if let Some(b) = l.backdrops.iter_mut().find(|b| b.id == *id) {
+                    b.rect = [(r[0] + by.x).round(), (r[1] + by.y).round(), r[2], r[3]];
+                }
+            }
+            if first {
+                // Over the others from now on.
+                l.nodes.sort_by_key(|n| nodes.iter().any(|m| m.0 == n.id));
+            }
+        });
+    }
+
+    /// The link that a single node would be put into where it is now.
+    fn link_under(&self, look: &Look, places: &HashMap<u64, Place>, id: u64) -> Option<Link> {
+        let node = look.node(id)?;
+        let free = !look.links.iter().any(|l| l.from == id || (l.to == id && l.input == 0));
+        if !free || node.kind.spec().inputs.is_empty() || node.kind == Kind::Output {
+            return None;
+        }
+        let rect = places.get(&id)?.rect;
+        // The link may run through the title or through the sockets below it.
+        let (x, y) = (rect.center().x, rect.top());
+        let on = if node.folded {
+            vec![pos2(x, y + 14.0)]
+        } else {
+            [10.0, 26.0, 42.0, 58.0].map(|d| pos2(x, y + d)).to_vec()
+        };
+        let far = |l: &Link| {
+            let ends = (places.get(&l.from).and_then(|p| p.output), places.get(&l.to));
+            let (Some(a), Some(b)) = ends else { return f32::MAX };
+            let Some(b) = b.inputs.get(l.input) else { return f32::MAX };
+            on.iter().map(|p| far_from_curve(curve(a, *b), *p)).fold(f32::MAX, f32::min)
+        };
+        look.links.iter().min_by(|a, b| far(a).total_cmp(&far(b))).copied().filter(|l| far(l) < 14.0)
+    }
+}
+
+pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
+    app.nodes.area = area;
+    let Some(look) = app.project.look_of(app.shot()).cloned() else { return };
+    let ctx = ui.ctx().clone();
+    let frame = app.cursor.frame as i32;
+    if app.nodes.fit != Some(look.id) && area.width() > 50.0 {
+        app.nodes.fit = Some(look.id);
+        app.nodes.selected.clear();
+        app.nodes.gesture = None;
+        app.fit_nodes(&[]);
+    }
+    let ids = |id: &u64| look.node(*id).is_some() || look.backdrops.iter().any(|b| b.id == *id);
+    app.nodes.selected.retain(ids);
+
+    let painter = ui.painter_at(area);
+    painter.rect_filled(area, 0.0, Color32::from_rgb(24, 25, 28));
+    navigate(app, ui, area);
+
+    // Everything on the surface is drawn as it is at a zoom of 1, on a layer
+    // that is scaled as a whole.
+    let zoom = app.nodes.zoom;
+    let t = TSTransform::new(area.center().to_vec2() - app.nodes.pan * zoom, zoom);
+    let layer = LayerId::new(ui.layer_id().order, Id::unique("node-graph"));
+    ctx.set_sublayer(ui.layer_id(), layer);
+    let seen = t.inverse() * area;
+    let mut surface = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(seen));
+    let ui = &mut surface;
+    ui.set_clip_rect(seen);
+    ctx.set_transform_layer(layer, t);
+
+    let (pointer, mods) = ui.input(|i| (i.pointer.latest_pos(), i.modifiers));
+    let at = pointer.map(|p| t.inverse() * p);
+    let free = matches!(app.nodes.gesture, Some(Gesture::Move { free: true, .. }));
+
+    let back = ui.interact(seen, Id::unique("graph-back"), Sense::click_and_drag());
+    dots(ui, seen, zoom);
+    let places: HashMap<u64, Place> = look.nodes.iter().map(|n| (n.id, place(n, frame))).collect();
+
+    for b in &look.backdrops {
+        backdrop(app, ui, b, free);
+    }
+    // Links, with those in use on top.
+    let into = match &app.nodes.gesture {
+        Some(Gesture::Move { nodes, moved: true, .. }) if nodes.len() == 1 => {
+            app.link_under(&look, &places, nodes[0].0)
+        }
+        _ => None,
+    };
+    let mut over = None;
+    for l in &look.links {
+        let ends = (places.get(&l.from).and_then(|p| p.output), places.get(&l.to).map(|p| p.inputs[l.input]));
+        let (Some(a), Some(b)) = ends else { continue };
+        let points = curve(a, b);
+        if back.hovered() && at.is_some_and(|p| far_from_curve(points, p) < 7.0) {
+            over = Some(*l);
+        }
+        let lit = into == Some(*l) || [l.from, l.to].iter().any(|n| app.nodes.selected.contains(n));
+        let muted = look.node(l.to).is_some_and(|n| n.muted) || look.node(l.from).is_some_and(|n| n.muted);
+        let color = match (lit, over == Some(*l)) {
+            (true, _) => theme::ACCENT,
+            (_, true) => theme::TEXT,
+            _ => theme::DIM.gamma_multiply(if muted { 0.5 } else { 0.9 }),
+        };
+        wire(ui, points, color);
+    }
+    if over.is_some() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    for n in &look.nodes {
+        let p = &places[&n.id];
+        if seen.intersects(p.rect.expand(12.0)) {
+            node(app, ui, &look, n, p, free);
+        }
+    }
+
+    background(app, &back, over, at, mods, free);
+    if let (Some(g), Some(at)) = (app.nodes.gesture.clone(), at) {
+        gesture(app, ui, &look, &places, g, at, into);
+    }
+}
+
+fn dots(ui: &Ui, seen: Rect, zoom: f32) {
+    let step = if zoom > 0.6 { 24.0 } else { 96.0 };
+    if zoom < 0.2 {
+        return;
+    }
+    let (x0, y0) = ((seen.left() / step).floor() as i32, (seen.top() / step).floor() as i32);
+    let (x1, y1) = ((seen.right() / step) as i32 + 1, (seen.bottom() / step) as i32 + 1);
+    let mut mesh = egui::Mesh::default();
+    let size = Vec2::splat(1.3 / zoom.min(1.0));
+    for (x, y) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))) {
+        mesh.add_colored_rect(Rect::from_center_size(pos2(x as f32 * step, y as f32 * step), size), theme::RAISED);
+    }
+    ui.painter().add(mesh);
+}
+
+fn wire(ui: &Ui, points: [Pos2; 4], color: Color32) {
+    let line = |w: f32, c: Color32| CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, (w, c));
+    ui.painter().add(line(4.5, Color32::from_black_alpha(110)));
+    ui.painter().add(line(2.0, color));
+}
+
+/// Wheel and touch pad as on the canvas; the middle button and the key for
+/// panning drag the surface.
+fn navigate(app: &mut App, ui: &Ui, area: Rect) {
+    let Some(at) = ui.input(|i| i.pointer.latest_pos()) else { return };
+    let map = Keymap::get(ui.ctx());
+    let (down, pressed, by, key) = ui.input(|i| {
+        let key = map.held(i, Cmd::Pan);
+        let button = i.pointer.middle_down() || (key && i.pointer.primary_down());
+        (button, i.pointer.any_pressed(), i.pointer.delta(), key)
+    });
+    app.nodes.panning = down && (app.nodes.panning || (pressed && app.nodes.hovered));
+    if app.nodes.panning {
+        app.nodes.pan -= by / app.nodes.zoom;
+    }
+    if app.nodes.panning || (key && app.nodes.hovered) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    if !app.nodes.hovered || !area.contains(at) {
+        return;
+    }
+    let zoom_by = |app: &mut App, f: f32| {
+        let before = app.in_graph(at);
+        app.nodes.zoom = (app.nodes.zoom * f).clamp(0.15, 2.0);
+        app.nodes.pan += before - app.in_graph(at);
+    };
+    for e in ui.input(|i| i.events.clone()) {
+        match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
+                let fine = unit == egui::MouseWheelUnit::Point;
+                if fine && !modifiers.command {
+                    app.nodes.pan -= delta / app.nodes.zoom;
+                } else if delta.y != 0.0 {
+                    let steps = if fine { delta.y / 60.0 } else { delta.y.clamp(-4.0, 4.0) };
+                    zoom_by(app, 1.15f32.powf(steps));
+                }
+            }
+            egui::Event::Zoom(f) => zoom_by(app, f),
+            _ => {}
+        }
+    }
+}
+
+fn backdrop(app: &mut App, ui: &mut Ui, b: &Backdrop, free: bool) {
+    let rect = rect_of(b);
+    let color = Color32::from_rgb(b.colour[0], b.colour[1], b.colour[2]);
+    let selected = app.nodes.selected.contains(&b.id);
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 6.0, color.gamma_multiply(0.28));
+    let title = rect.with_max_y(rect.top() + 24.0);
+    p.rect_filled(title, 6.0, color.gamma_multiply(0.55));
+    let line = if selected { Stroke::new(1.5, theme::ACCENT) } else { Stroke::new(1.0, color.gamma_multiply(0.8)) };
+    p.rect_stroke(rect, 6.0, line, StrokeKind::Inside);
+
+    let r = ui.interact(title, Id::unique(("frame", b.id)), Sense::click_and_drag());
+    let corner = Rect::from_min_max(rect.max - Vec2::splat(16.0), rect.max);
+    let c = ui.interact(corner, Id::unique(("frame-size", b.id)), Sense::drag());
+    for k in [4.0, 8.0, 12.0] {
+        p.line_segment([rect.max - vec2(k, 3.0), rect.max - vec2(3.0, k)], (1.0, theme::DIM));
+    }
+    if c.hovered() || c.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+    }
+    if c.drag_started() {
+        if let Some(start) = c.interact_pointer_pos() {
+            app.nodes.drag_id += 1;
+            app.nodes.gesture = Some(Gesture::Resize { id: b.id, start, rect: b.rect });
+        }
+    }
+    if !name_field(app, ui, b.id, title.shrink2(vec2(6.0, 3.0)), "Rename frame") {
+        let at = title.left_center() + vec2(10.0, 0.0);
+        let clip = p.with_clip_rect(title.intersect(p.clip_rect()));
+        clip.text(at, Align2::LEFT_CENTER, &b.name, FontId::proportional(13.0), theme::TEXT);
+    }
+    if r.double_clicked() {
+        app.nodes.rename = Some((b.id, b.name.clone(), true));
+    }
+    pick(app, ui, &r, b.id, free);
+    r.context_menu(|ui| {
+        if ui.button("Rename").clicked() {
+            app.nodes.rename = Some((b.id, b.name.clone(), true));
+            ui.close();
+        }
+        ui.menu_button("Colour", |ui| {
+            for (name, c) in theme::TAG_NAMES.iter().zip(theme::TAGS) {
+                let r = ui.button(format!("      {}", if *name == "None" { "Grey" } else { name }));
+                ui.painter().circle_filled(r.rect.left_center() + vec2(13.0, 0.0), 5.0, c);
+                if r.clicked() {
+                    let id = b.id;
+                    app.edit_look("Frame colour", 0, |l| {
+                        if let Some(b) = l.backdrops.iter_mut().find(|b| b.id == id) {
+                            b.colour = [c.r(), c.g(), c.b()];
+                        }
+                    });
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Remove the frame, keep the nodes").clicked() {
+            app.edit_look("Remove frame", 0, |l| l.remove(&[b.id], false));
+            ui.close();
+        }
+    });
+}
+
+/// Selecting and dragging, for nodes and frames alike.
+fn pick(app: &mut App, ui: &Ui, r: &egui::Response, id: u64, free: bool) {
+    if free {
+        return;
+    }
+    let mods = ui.input(|i| i.modifiers);
+    let sel = &mut app.nodes.selected;
+    let pressed = ui.input(|i| i.pointer.any_pressed()) && r.is_pointer_button_down_on();
+    if pressed && !sel.contains(&id) {
+        if !mods.shift {
+            sel.clear();
+        }
+        sel.push(id);
+        app.nodes.fresh = true;
+    } else if pressed {
+        app.nodes.fresh = false;
+    }
+    if r.clicked() && !app.nodes.fresh {
+        // A click on something selected, without moving it.
+        if mods.shift {
+            app.nodes.selected.retain(|s| *s != id);
+        } else {
+            app.nodes.selected = vec![id];
+        }
+    }
+    if r.clicked() && mods.command && mods.shift {
+        app.view_node(Some(id));
+    }
+    if r.drag_started_by(PointerButton::Primary) && !app.nodes.panning {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        if let Some(o) = origin {
+            let at = app.in_graph(o);
+            app.grab_nodes(at, false, false);
+        }
+    }
+}
+
+/// Text field in place of a name. False if this one is not being renamed.
+fn name_field(app: &mut App, ui: &mut Ui, id: u64, rect: Rect, label: &str) -> bool {
+    let Some((_, text, fresh)) = app.nodes.rename.as_mut().filter(|r| r.0 == id) else { return false };
+    let field = egui::TextEdit::singleline(text).font(FontId::proportional(12.0)).margin(vec2(4.0, 1.0));
+    let r = ui.put(rect, field);
+    if std::mem::take(fresh) {
+        r.request_focus();
+    } else if r.lost_focus() {
+        let (_, text, _) = app.nodes.rename.take().expect("it is there");
+        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let text = text.trim().to_owned();
+            app.edit_look(label, 0, |l| {
+                if let Some(n) = l.node_mut(id) {
+                    n.name = text.clone();
+                } else if let Some(b) = l.backdrops.iter_mut().find(|b| b.id == id) {
+                    b.name = text.clone();
+                }
+            });
+        }
+    }
+    true
+}
+
+fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: bool) {
+    let rect = place.rect;
+    let spec = n.kind.spec();
+    let selected = app.nodes.selected.contains(&n.id);
+    let viewed = app.preview.node == Some(n.id);
+    let frame = app.cursor.frame as i32;
+    let r = ui.interact(rect, Id::unique(("node", n.id)), Sense::click_and_drag());
+    let p = ui.painter().clone();
+    let bend = n.kind == Kind::Reroute;
+    if bend {
+        let color = if selected { theme::ACCENT } else { theme::DIM };
+        p.line_segment([place.inputs[0], rect.right_center()], (2.0, color));
+    } else {
+        p.rect_filled(rect.translate(vec2(2.0, 3.0)).expand(1.0), 7.0, Color32::from_black_alpha(70));
+        p.rect_filled(rect, 6.0, Color32::from_rgb(42, 44, 49));
+        let head = rect.with_max_y(rect.top() + HEAD);
+        let fill = tint(n.kind).gamma_multiply(if n.muted { 0.5 } else { 1.0 });
+        p.rect_filled(if n.folded { rect } else { head }, 6.0, fill);
+        if !n.folded {
+            p.rect_filled(head.with_min_y(head.bottom() - 6.0), 0.0, fill);
+        }
+        let line = match (viewed, selected) {
+            (true, _) => Stroke::new(2.0, Color32::from_rgb(110, 200, 120)),
+            (_, true) => Stroke::new(1.5, theme::ACCENT),
+            _ => Stroke::new(1.0, Color32::from_rgb(62, 65, 71)),
+        };
+        p.rect_stroke(rect, 6.0, line, StrokeKind::Outside);
+        title(app, ui, n, head, viewed);
+        if n.muted {
+            let y = head.center().y;
+            p.hline(head.left() + 22.0..=head.right() - 26.0, y, Stroke::new(1.0, theme::TEXT));
+        }
+    }
+    pick(app, ui, &r, n.id, free);
+    if r.hovered() && !free {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
+    }
+
+    if !bend && !n.folded {
+        for (i, name) in spec.inputs.iter().enumerate() {
+            let at = place.inputs[i] + vec2(11.0, 0.0);
+            let linked = look.input(n.id, i).is_some();
+            let color = if linked { theme::TEXT } else { theme::DIM };
+            p.text(at, Align2::LEFT_CENTER, *name, FontId::proportional(11.5), color);
+        }
+        if let (Some(o), true) = (place.output, spec.inputs.is_empty()) {
+            let at = o - vec2(11.0, 0.0);
+            p.text(at, Align2::RIGHT_CENTER, "Picture", FontId::proportional(11.5), theme::DIM);
+        }
+        for (i, row) in &place.values {
+            let change = values::show(app, ui, *row, n, *i, frame);
+            let (id, i) = (n.id, *i);
+            match change {
+                Some(Change::Set(v)) => {
+                    let label = spec.params[i].label;
+                    let key = 0x4E_0000_0000 + (id.wrapping_mul(97) & 0xFFFF_FFFF) * 64 + i as u64;
+                    app.edit_look(label, key, |l| {
+                        if let Some(n) = l.node_mut(id) {
+                            n.set(spec.params[i].key, v);
+                        }
+                    });
+                }
+                Some(Change::Files) => app.pick_node_pictures(id),
+                None => {}
+            }
+        }
+    }
+
+    // Sockets last, so that they are above everything else.
+    let ends = place.inputs.iter().enumerate().map(|(i, p)| (End::To(n.id, i), *p));
+    let ends: Vec<_> = ends.chain(place.output.map(|p| (End::From(n.id), p))).collect();
+    for (end, at) in ends {
+        // Easy to hit, however far out the surface is zoomed.
+        let size = if n.folded { 9.0 } else { (17.0 / app.nodes.zoom).clamp(17.0, 25.0) };
+        let hit = Rect::from_center_size(at, Vec2::splat(size));
+        let s = ui.interact(hit, Id::unique(("socket", n.id, format!("{end:?}"))), Sense::click_and_drag());
+        let hot = s.hovered() || s.dragged();
+        let color = match end {
+            End::To(id, i) if look.input(id, i).is_none() => Color32::from_rgb(120, 110, 60),
+            _ => Color32::from_rgb(214, 190, 84),
+        };
+        p.circle(at, if hot { 6.0 } else { 4.5 }, color, Stroke::new(1.0, theme::LINE));
+        if let (End::To(_, i), true) = (end, n.folded) {
+            s.clone().on_hover_text(spec.inputs[i]);
+        }
+        if s.drag_started_by(PointerButton::Primary) && !app.nodes.panning {
+            app.nodes.drag_id += 1;
+            let linked = match end {
+                End::To(id, i) => look.input(id, i).copied(),
+                End::From(_) => None,
+            };
+            // Pulling at a link that ends here takes it off.
+            let end = match linked {
+                Some(l) => {
+                    app.edit_look("Disconnect", app.nodes.key(), |k| k.links.retain(|o| *o != l));
+                    End::From(l.from)
+                }
+                None => end,
+            };
+            app.nodes.gesture = Some(Gesture::Link { start: at, end });
+        }
+    }
+    r.context_menu(|ui| super::node_menu(app, ui, n.id));
+}
+
+fn title(app: &mut App, ui: &mut Ui, n: &Node, head: Rect, viewed: bool) {
+    let p = ui.painter().clone();
+    let square = |x: f32| Rect::from_center_size(pos2(x, head.center().y), Vec2::splat(18.0));
+    let arrow = square(head.left() + 12.0);
+    let c = arrow.center();
+    let points = if n.folded {
+        [vec2(-2.5, -4.5), vec2(3.5, 0.0), vec2(-2.5, 4.5)]
+    } else {
+        [vec2(-4.5, -2.5), vec2(4.5, -2.5), vec2(0.0, 3.5)]
+    };
+    let id = n.id;
+    let a = ui.interact(arrow, Id::unique(("fold", id)), Sense::click());
+    let color = if a.hovered() { Color32::WHITE } else { theme::TEXT };
+    p.add(Shape::convex_polygon(points.map(|d| c + d).to_vec(), color, Stroke::NONE));
+    if a.on_hover_text("Fold").clicked() {
+        app.edit_look("Fold node", 0, |l| l.node_mut(id).into_iter().for_each(|n| n.folded = !n.folded));
+    }
+    let right = if n.folded { head.left() + WIDTH * 0.8 } else { head.right() };
+    let text = Rect::from_min_max(pos2(head.left() + 23.0, head.top()), pos2(right - 26.0, head.bottom()));
+    if !name_field(app, ui, id, text.shrink2(vec2(0.0, 3.0)), "Rename node") {
+        let r = ui.interact(text, Id::unique(("title", id)), Sense::hover());
+        r.on_hover_text(n.kind.spec().tip);
+        let clip = p.with_clip_rect(text.intersect(p.clip_rect()));
+        let color = if n.muted { theme::DIM } else { Color32::WHITE };
+        clip.text(text.left_center(), Align2::LEFT_CENTER, n.title(), FontId::proportional(12.5), color);
+        if ui.rect_contains_pointer(text) && ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)) {
+            app.nodes.rename = Some((id, n.title().to_owned(), true));
+        }
+    }
+    if n.kind != Kind::Output {
+        let at = square(right - 13.0);
+        let r = ui.interact(at.expand2(vec2(4.0, 3.0)), Id::unique(("view", id)), Sense::click());
+        let color = if viewed { Color32::from_rgb(130, 220, 140) } else { theme::TEXT };
+        let faint = if viewed || r.hovered() { 1.0 } else { 0.55 };
+        Icon::Eye.paint(&p, at.shrink(1.5), color.gamma_multiply(faint));
+        let tip = if viewed { "Back to the finished picture" } else { "Look at the result of this node" };
+        if r.on_hover_text(tip).clicked() {
+            app.view_node((!viewed).then_some(id));
+        }
+    }
+}
+
+fn background(
+    app: &mut App,
+    r: &egui::Response,
+    over: Option<Link>,
+    at: Option<Pos2>,
+    mods: egui::Modifiers,
+    free: bool,
+) {
+    let Some(at) = at else { return };
+    if free {
+        return;
+    }
+    if r.drag_started_by(PointerButton::Primary) && !app.nodes.panning {
+        let start = r.ctx.input(|i| i.pointer.press_origin()).map_or(at, |o| app.in_graph(o));
+        let keep = if mods.shift { app.nodes.selected.clone() } else { Vec::new() };
+        app.nodes.gesture = Some(Gesture::Box { start, keep });
+    }
+    if r.double_clicked() {
+        if let Some(l) = over {
+            // A bend to lead the link around something.
+            let node = Node::new(Kind::Reroute, [at.x.round() - 11.0, at.y.round() - 8.0]);
+            app.edit_look("Add bend", 0, |k| {
+                let id = k.add(node);
+                k.insert_in(l, id);
+            });
+            return;
+        }
+    }
+    if r.clicked() && !mods.shift {
+        app.nodes.selected.clear();
+    }
+    if r.secondary_clicked() {
+        app.nodes.menu = Some(Menu::new(at, None));
+    }
+}
+
+fn gesture(
+    app: &mut App,
+    ui: &mut Ui,
+    look: &Look,
+    places: &HashMap<u64, Place>,
+    g: Gesture,
+    at: Pos2,
+    into: Option<Link>,
+) {
+    let (down, pressed) = ui.input(|i| (i.pointer.any_down(), i.pointer.any_pressed()));
+    let p = ui.painter().clone();
+    match g {
+        Gesture::Move { nodes, free, moved, .. } => {
+            app.drag_nodes(at);
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            if (free && pressed) || (!free && !down) {
+                app.nodes.gesture = None;
+                if let (true, Some(l), [(id, _)]) = (moved, into, nodes.as_slice()) {
+                    let id = *id;
+                    app.edit_look("Move nodes", app.nodes.key(), |k| {
+                        if k.insert_in(l, id) {
+                            make_room(k, l.from, id);
+                            make_room(k, id, l.to);
+                        }
+                    });
+                }
+            }
+        }
+        Gesture::Resize { id, start, rect } => {
+            let by = at - start;
+            app.edit_look("Resize frame", app.nodes.key(), |l| {
+                if let Some(b) = l.backdrops.iter_mut().find(|b| b.id == id) {
+                    b.rect[2] = (rect[2] + by.x).round().max(80.0);
+                    b.rect[3] = (rect[3] + by.y).round().max(50.0);
+                }
+            });
+            if !down {
+                app.nodes.gesture = None;
+            }
+        }
+        Gesture::Box { start, keep } => {
+            let r = Rect::from_two_pos(start, at);
+            p.rect(r, 0.0, theme::ACCENT.gamma_multiply(0.12), Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+            let hit = look.nodes.iter().filter(|n| places[&n.id].rect.intersects(r)).map(|n| n.id);
+            let frames = look.backdrops.iter().filter(|b| r.contains_rect(rect_of(b))).map(|b| b.id);
+            let mut picked: Vec<u64> = hit.chain(frames).filter(|i| !keep.contains(i)).collect();
+            picked.extend(keep);
+            app.nodes.selected = picked;
+            if !down {
+                app.nodes.gesture = None;
+            }
+        }
+        Gesture::Link { start, end } => {
+            let target = socket_near(look, places, end, at);
+            let to = target.map_or(at, |t| t.1);
+            wire(
+                ui,
+                if matches!(end, End::From(_)) { curve(start_of(places, end, start), to) } else { curve(to, start) },
+                theme::ACCENT,
+            );
+            if let Some((_, at)) = target {
+                p.circle_stroke(at, 8.0, Stroke::new(1.5, theme::ACCENT));
+            }
+            if down {
+                return;
+            }
+            app.nodes.gesture = None;
+            match target {
+                Some((other, _)) => {
+                    let (from, to) = match (end, other) {
+                        (End::From(f), End::To(t, i)) | (End::To(t, i), End::From(f)) => (f, (t, i)),
+                        _ => return,
+                    };
+                    let ok = app.edit_look("Connect", app.nodes.key(), |l| l.connect(from, to.0, to.1));
+                    if ok == Some(false) {
+                        app.toast("That would go round in circles");
+                    }
+                }
+                // Out in the open, a link asks what to go to.
+                None if at.distance(start) > 30.0 && !places.values().any(|p| p.rect.contains(at)) => {
+                    app.nodes.menu = Some(Menu::new(at, Some(end)));
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Where a link begins that was taken off another socket.
+fn start_of(places: &HashMap<u64, Place>, end: End, start: Pos2) -> Pos2 {
+    match end {
+        End::From(id) => places.get(&id).and_then(|p| p.output).unwrap_or(start),
+        End::To(..) => start,
+    }
+}
+
+/// The socket a link would snap to: one close by, or the first free one of
+/// the node below the pointer.
+fn socket_near(look: &Look, places: &HashMap<u64, Place>, end: End, at: Pos2) -> Option<(End, Pos2)> {
+    let own = match end {
+        End::From(id) | End::To(id, _) => id,
+    };
+    let mut found: Vec<(f32, End, Pos2)> = Vec::new();
+    for n in look.nodes.iter().filter(|n| n.id != own) {
+        let p = &places[&n.id];
+        let inside = p.rect.contains(at);
+        match end {
+            End::From(_) => {
+                let free = (0..p.inputs.len()).find(|i| look.input(n.id, *i).is_none());
+                for (i, q) in p.inputs.iter().enumerate() {
+                    let far = q.distance(at);
+                    if far < SNAP {
+                        found.push((far, End::To(n.id, i), *q));
+                    } else if inside && free == Some(i) {
+                        found.push((1000.0, End::To(n.id, i), *q));
+                    }
+                }
+            }
+            End::To(..) => {
+                if let Some(q) = p.output {
+                    let far = q.distance(at);
+                    if far < SNAP || inside {
+                        found.push((far, End::From(n.id), q));
+                    }
+                }
+            }
+        }
+    }
+    found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| (f.1, f.2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anima_core::comp::Source;
+
+    #[test]
+    fn links_snap_to_sockets_and_nodes() {
+        let mut l = Look::empty("t");
+        let a = l.add(Node::layers(Source::Shot, [0.0, 0.0]));
+        let mix = l.add(Node::new(Kind::Mix, [300.0, 0.0]));
+        l.connect(a, mix, 0);
+        let places: HashMap<u64, Place> = l.nodes.iter().map(|n| (n.id, place(n, 0))).collect();
+        let sockets = places[&mix].inputs.clone();
+        let near = |at: Pos2| socket_near(&l, &places, End::From(a), at).map(|t| t.0);
+        assert_eq!(near(sockets[2] + vec2(-5.0, 3.0)), Some(End::To(mix, 2)));
+        assert_eq!(near(places[&mix].rect.center_bottom() - vec2(0.0, 5.0)), Some(End::To(mix, 1)), "the first free");
+        assert_eq!(near(pos2(250.0, 400.0)), None);
+        assert_eq!(socket_near(&l, &places, End::To(mix, 1), pos2(20.0, 20.0)).map(|t| t.0), Some(End::From(a)));
+    }
+
+    #[test]
+    fn every_kind_has_a_place_for_all_its_parts() {
+        for s in &anima_core::comp::SPECS {
+            let mut n = Node::new(s.kind, [10.0, 20.0]);
+            for folded in [false, true] {
+                n.folded = folded;
+                let p = place(&n, 0);
+                assert_eq!(p.inputs.len(), s.inputs.len());
+                assert_eq!(p.output.is_some(), s.kind != Kind::Output);
+                assert!(p.values.iter().all(|v| p.rect.contains_rect(v.1)), "{}", s.name);
+                assert!(p.inputs.iter().chain(&p.output).all(|q| p.rect.expand(0.1).contains(*q)), "{}", s.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_on_a_link_is_on_it() {
+        let c = curve(pos2(0.0, 0.0), pos2(200.0, 100.0));
+        assert!(far_from_curve(c, pos2(100.0, 50.0)) < 1.0);
+        assert!(far_from_curve(c, pos2(100.0, 90.0)) > 15.0);
+    }
+}

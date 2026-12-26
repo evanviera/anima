@@ -257,6 +257,12 @@ impl App {
     /// Looks at the key and the button for the finished picture. Holding it
     /// shows the picture as long as it is held, a tap until the next tap.
     pub fn update_preview(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.preview.node {
+            // Other shots do not have it.
+            if self.project.look_of(self.shot()).is_none_or(|l| l.node(id).is_none()) {
+                self.preview.node = None;
+            }
+        }
         let usable = self.dialog.is_none() && !ctx.egui_wants_keyboard_input();
         let keys = Keymap::get(ctx);
         let (held, now) = ctx.input(|i| (usable && keys.held(i, Cmd::Peek), i.time));

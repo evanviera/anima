@@ -1030,6 +1030,20 @@ impl Project {
         Arc::make_mut(&mut self.shots[idx])
     }
 
+    /// Cuts a shot in two. Keys of its look stay where they are on screen,
+    /// which takes a look of its own for the second half.
+    pub fn split_shot(&mut self, idx: usize, frame: u32) -> bool {
+        let Some(mut tail) = self.shot_mut(idx).split_at(frame) else { return false };
+        if let Some(look) = self.look_of(&tail).filter(|l| !l.key_frames(&[]).is_empty()).cloned() {
+            let mut own = look.duplicate(self.free_look_name(&look.name));
+            own.shift_keys(-(frame as i32));
+            tail.look = Some(own.id);
+            self.looks.push(Arc::new(own));
+        }
+        self.shots.insert(idx + 1, Arc::new(tail));
+        true
+    }
+
     /// Next name in the studio convention 010, 020, 030...
     pub fn free_shot_name(&self) -> String {
         (1..).map(|i| format!("Shot {:03}", i * 10)).find(|n| self.shots.iter().all(|s| s.name != *n)).unwrap()
@@ -1064,6 +1078,32 @@ mod tests {
     /// What is on screen for frames `0..n`, 0 meaning nothing.
     fn sheet(l: &Layer, n: u32) -> Vec<u8> {
         (0..n).map(|f| l.resolve(f).map_or(0, |i| l.instances[i].image.get(0, 0)[0])).collect()
+    }
+
+    #[test]
+    fn a_look_with_keys_is_split_with_its_shot() {
+        use crate::comp::{Kind, Node, Value};
+        let mut p = Project::new("p", 8, 8, 24.0);
+        p.shot_mut(0).layers = vec![Arc::new(layer(0, &[4, 4, 4]))];
+        let mut look = Look::new("Look");
+        let blur = look.add(Node::new(Kind::Blur, [0.0; 2]));
+        p.shot_mut(0).look = Some(look.id);
+        p.looks.push(Arc::new(look));
+        let mut plain = p.clone();
+        assert!(plain.split_shot(0, 5) && !plain.clone().split_shot(0, 0));
+        assert_eq!((plain.looks.len(), plain.shots[0].look), (1, plain.shots[1].look), "both share it");
+
+        let n = p.looks[0].id;
+        let n = p.look_mut(n).unwrap().node_mut(blur).unwrap();
+        let i = n.kind.spec().params.iter().position(|p| p.key == "size").unwrap();
+        let Value::Number(k) = &mut n.values[i] else { panic!() };
+        k.add_key(0, 0.0);
+        k.add_key(10, 100.0);
+        assert!(p.split_shot(0, 5));
+        assert_ne!(p.shots[0].look, p.shots[1].look);
+        let sizes = p.look_of(&p.shots[1]).unwrap().key_frames(&[]);
+        assert_eq!((sizes, p.looks[0].key_frames(&[])), (vec![-5, 5], vec![0, 10]));
+        assert_eq!(p.looks[1].name, "Look 2");
     }
 
     #[test]
