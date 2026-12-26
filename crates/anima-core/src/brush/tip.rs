@@ -1,5 +1,6 @@
 //! Bitmap brush tips and texture patterns.
 
+use crate::image::Px;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -60,6 +61,81 @@ impl TipBitmap {
         let i = (1.0 / scale.max(1e-4)).log2().floor().max(0.0) as usize;
         let i = i.min(self.levels.len() - 1);
         (&self.levels[i], (1u32 << i) as f32)
+    }
+}
+
+/// Premultiplied colour picture used as a brush tip, with smaller versions.
+#[derive(Debug)]
+pub struct Picture {
+    levels: Vec<(usize, usize, Vec<Px>)>,
+}
+
+/// The next smaller version of a picture.
+fn halve((w, h, px): &(usize, usize, Vec<Px>)) -> (usize, usize, Vec<Px>) {
+    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+    let at = |x: usize, y: usize| if x < *w && y < *h { px[y * w + x] } else { [0; 4] };
+    let mut out = Vec::with_capacity(nw * nh);
+    for y in 0..nh {
+        for x in 0..nw {
+            let four = [at(2 * x, 2 * y), at(2 * x + 1, 2 * y), at(2 * x, 2 * y + 1), at(2 * x + 1, 2 * y + 1)];
+            out.push(std::array::from_fn(|c| ((four.iter().map(|p| p[c] as u32).sum::<u32>() + 2) / 4) as u8));
+        }
+    }
+    (nw, nh, out)
+}
+
+impl Picture {
+    pub fn new(w: usize, h: usize, px: Vec<Px>) -> Self {
+        assert!(w > 0 && h > 0 && px.len() == w * h);
+        let mut levels = vec![(w, h, px)];
+        while let Some(l) = levels.last().filter(|l| l.0 > 1 || l.1 > 1) {
+            levels.push(halve(l));
+        }
+        Self { levels }
+    }
+    /// Made smaller until neither side is longer than `max`.
+    pub fn within(mut self, max: usize) -> Self {
+        while self.width().max(self.height()) > max {
+            self.levels.remove(0);
+        }
+        self
+    }
+    pub fn width(&self) -> usize {
+        self.levels[0].0
+    }
+    pub fn height(&self) -> usize {
+        self.levels[0].1
+    }
+    pub fn px(&self) -> &[Px] {
+        &self.levels[0].2
+    }
+    /// False for a drawing in black, white or grey.
+    pub fn is_colored(&self) -> bool {
+        self.px().iter().any(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 24)
+    }
+    /// Like [`TipBitmap::level`].
+    pub(crate) fn level(&self, scale: f32) -> (&(usize, usize, Vec<Px>), f32) {
+        let i = (1.0 / scale.max(1e-4)).log2().floor().max(0.0) as usize;
+        let i = i.min(self.levels.len() - 1);
+        (&self.levels[i], (1u32 << i) as f32)
+    }
+}
+
+impl Serialize for Picture {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Stored as if it were four times as wide.
+        Packed::pack("", "", self.width() * 4, self.height(), self.px().as_flattened()).serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Picture {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let p = Packed::deserialize(d)?;
+        let data = p.unpack().map_err(serde::de::Error::custom)?;
+        let (px, rest) = data.as_chunks::<4>();
+        if p.w % 4 != 0 || !rest.is_empty() {
+            return Err(serde::de::Error::custom("bad picture size"));
+        }
+        Ok(Picture::new(p.w / 4, p.h, px.to_vec()))
     }
 }
 

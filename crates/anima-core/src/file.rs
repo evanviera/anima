@@ -10,8 +10,9 @@
 //! damages the previous version.
 
 use crate::blend::BlendMode;
-use crate::doc::{Behavior, Instance, Layer, Project, Shot, MAX_FRAME};
+use crate::doc::{Behavior, Coloring, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::image::{Image, Px, Tile, TILE_LEN};
+use crate::sound::{Clip, Sound};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -22,7 +23,9 @@ use std::sync::Arc;
 pub const EXTENSION: &str = "anima";
 const MAGIC: &[u8; 8] = b"ANIMA\x01\r\n";
 const HEADER: u64 = 24;
-const VERSION: u32 = 1;
+/// 1: the first one. 2: sound, and layers that colour in lines. Files that do
+/// not use these are still written as version 1.
+const VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -53,6 +56,28 @@ struct Manifest {
     images: Vec<Vec<(i32, i32, u32)>>,
     /// (offset, compressed length)
     blobs: Vec<(u64, u32)>,
+    /// Sound files: (name, offset, length)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    clips: Vec<(String, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sounds: Vec<SoundDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SoundDto {
+    clip: u32,
+    start: i64,
+    volume: f32,
+    #[serde(default)]
+    muted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ColoringDto {
+    /// Indices into the layers of the shot.
+    lines: Vec<u32>,
+    gaps: u32,
+    threshold: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +86,8 @@ struct ShotDto {
     #[serde(default)]
     marks: Option<(u32, u32)>,
     layers: Vec<LayerDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sounds: Vec<SoundDto>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +119,11 @@ struct LayerDto {
     /// Absent for paint layers, otherwise whether the folder is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder: Option<bool>,
+    /// Per instance; absent if none is marked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drawing_marks: Vec<Mark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coloring: Option<ColoringDto>,
 }
 
 pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
@@ -123,12 +155,27 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
             images.len() as u32 - 1
         })
     };
-    let shots = project
+    let mut clips: Vec<&Clip> = Vec::new();
+    let mut add_sounds = |sounds: &'_ [Sound]| -> Vec<SoundDto> {
+        let add = |s: &Sound| {
+            let known = clips.iter().position(|c| c.id == s.clip.id);
+            let clip = known.unwrap_or_else(|| {
+                // Borrowed from the project, which outlives this function.
+                clips.push(project_clip(project, s.clip.id));
+                clips.len() - 1
+            });
+            SoundDto { clip: clip as u32, start: s.start, volume: s.volume, muted: s.muted }
+        };
+        sounds.iter().map(add).collect()
+    };
+    let sounds = add_sounds(&project.sounds);
+    let shots: Vec<ShotDto> = project
         .shots
         .iter()
         .map(|s| ShotDto {
             name: s.name.clone(),
             marks: s.marks,
+            sounds: add_sounds(&s.sounds),
             layers: s
                 .layers
                 .iter()
@@ -148,6 +195,18 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
                     clip: l.clip,
                     depth: l.depth,
                     folder: l.folder.then_some(l.open),
+                    drawing_marks: match l.instances.iter().any(|i| i.mark != Mark::None) {
+                        true => l.instances.iter().map(|i| i.mark).collect(),
+                        false => Vec::new(),
+                    },
+                    coloring: l.coloring.as_ref().map(|c| ColoringDto {
+                        lines: (0..s.layers.len())
+                            .filter(|i| c.lines.contains(&s.layers[*i].id))
+                            .map(|i| i as u32)
+                            .collect(),
+                        gaps: c.gaps,
+                        threshold: c.threshold,
+                    }),
                 })
                 .collect(),
         })
@@ -165,8 +224,15 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
             at += p.len() as u64;
         }
     }
+    let mut stored = Vec::new();
+    for c in &clips {
+        f.write_all(c.file())?;
+        stored.push((c.name.clone(), at, c.file().len() as u64));
+        at += c.file().len() as u64;
+    }
+    let colored = shots.iter().flat_map(|s| &s.layers).any(|l| l.coloring.is_some());
     let manifest = Manifest {
-        version: VERSION,
+        version: if colored || !clips.is_empty() { 2 } else { 1 },
         name: project.name.clone(),
         width: project.width,
         height: project.height,
@@ -175,6 +241,8 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
         shots,
         images,
         blobs,
+        clips: stored,
+        sounds,
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     f.write_all(&json)?;
@@ -184,6 +252,12 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
     f.write_all(&(json.len() as u64).to_le_bytes())?;
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
+}
+
+/// The clip with this id.
+fn project_clip(p: &Project, id: u64) -> &Clip {
+    let all = p.sounds.iter().chain(p.shots.iter().flat_map(|s| &s.sounds));
+    all.map(|s| &*s.clip).find(|c| c.id == id).expect("it is in the project")
 }
 
 pub fn load(path: &Path) -> Result<Project, FileError> {
@@ -237,24 +311,43 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
 
     let mut project = Project::new(m.name, m.width, m.height, m.fps);
     project.background = m.background;
+    let mut clips = Vec::new();
+    for (name, at, len) in m.clips {
+        clips.push(Arc::new(Clip::new(name, slice(at, len)?.to_vec())));
+    }
+    let sounds = |list: Vec<SoundDto>| -> Result<Vec<Sound>, FileError> {
+        let read = |s: SoundDto| {
+            let clip = clips.get(s.clip as usize).ok_or_else(|| damaged("missing sound"))?;
+            let volume = if s.volume.is_finite() { s.volume.clamp(0.0, Sound::MAX_VOLUME) } else { 1.0 };
+            Ok(Sound { volume, muted: s.muted, ..Sound::new(clip.clone(), s.start) })
+        };
+        list.into_iter().map(read).collect()
+    };
+    project.sounds = sounds(m.sounds)?;
     let mut shots = Vec::new();
     for s in m.shots {
         let mut shot = Shot::new(s.name);
         shot.marks = s.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
+        shot.sounds = sounds(s.sounds)?;
         let mut layers = Vec::new();
+        let mut colored = Vec::new();
         for l in s.layers {
             let mut instances = Vec::new();
             let mut total = l.start.min(MAX_FRAME) as u64;
-            for (img, len) in l.instances {
+            for (i, (img, len)) in l.instances.into_iter().enumerate() {
                 let img = images.get(img as usize).ok_or_else(|| damaged("missing drawing"))?;
                 total += len as u64;
                 if total > 2 * MAX_FRAME as u64 {
                     return Err(damaged("a layer is impossibly long"));
                 }
-                instances.push(Instance::new(img.clone(), len));
+                let mark = l.drawing_marks.get(i).copied().unwrap_or_default();
+                instances.push(Instance { mark, ..Instance::new(img.clone(), len) });
             }
             if instances.is_empty() {
                 instances.push(Instance::blank(1));
+            }
+            if let Some(c) = l.coloring {
+                colored.push((layers.len(), c));
             }
             layers.push(Arc::new(Layer {
                 pre: l.pre,
@@ -272,6 +365,11 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
                 open: l.folder.unwrap_or(true),
                 ..Layer::with_instances(l.name, l.start.min(MAX_FRAME), instances)
             }));
+        }
+        for (at, c) in colored {
+            let lines = c.lines.iter().filter_map(|i| layers.get(*i as usize).map(|l| l.id)).collect();
+            let threshold = if c.threshold.is_finite() { c.threshold.clamp(0.01, 1.0) } else { 0.35 };
+            Arc::make_mut(&mut layers[at]).coloring = Some(Coloring { lines, gaps: c.gaps.min(200), threshold });
         }
         shot.set_layers(layers);
         shots.push(Arc::new(shot));
@@ -307,6 +405,38 @@ mod tests {
         shot.layer_mut(1).open = false;
         p.shots.push(Arc::new(Shot::new("Two")));
         p
+    }
+
+    #[test]
+    fn sound_marks_and_colouring_are_kept() {
+        let (mut p, path) = (project(), temp("v2"));
+        save(&p, &path).unwrap();
+        let version = |path: &Path| {
+            let data = std::fs::read(path).unwrap();
+            let at = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
+            serde_json::from_slice::<serde_json::Value>(&data[at..]).unwrap()["version"].as_u64()
+        };
+        assert_eq!(version(&path), Some(1), "older versions of the program can still open it");
+        let clip = Arc::new(Clip::new("voice.wav", vec![1, 2, 3, 4, 5]));
+        p.sounds = vec![Sound { volume: 0.5, ..Sound::new(clip.clone(), -7) }];
+        let shot = p.shot_mut(0);
+        shot.sounds = vec![Sound { muted: true, ..Sound::new(clip, 12) }];
+        shot.layer_mut(0).instances[2].mark = Mark::Breakdown;
+        shot.insert_coloring(0, "Colour");
+        save(&p, &path).unwrap();
+        assert_eq!(version(&path), Some(2));
+        let q = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (a, b) = (&q.sounds[0], &q.shots[0].sounds[0]);
+        assert_eq!((a.start, a.volume, a.muted, a.clip.file()), (-7, 0.5, false, &[1u8, 2, 3, 4, 5][..]));
+        assert_eq!((b.start, b.muted, b.clip.name.as_str()), (12, true, "voice.wav"));
+        assert!(Arc::ptr_eq(&a.clip, &b.clip), "stored once");
+        let l = &q.shots[0].layers;
+        assert_eq!(
+            l[1].instances.iter().map(|i| i.mark).collect::<Vec<_>>(),
+            [Mark::None, Mark::None, Mark::Breakdown]
+        );
+        assert_eq!(l[0].coloring, Some(Coloring::new(vec![l[1].id])));
     }
 
     fn temp(name: &str) -> std::path::PathBuf {

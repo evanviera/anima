@@ -2,7 +2,8 @@
 //! Simulates drawing at 60 fps and reports how long the engine needs per
 //! display frame. The budget is 16.6 ms at 60 Hz and 8.3 ms at 120 Hz.
 
-use anima_core::{brush, doc::*, file, fill, render, Image, InputSample, Project, Stroke, StrokeParams};
+use anima_core::regions::Areas;
+use anima_core::{brush, doc::*, file, fill, render, Image, InputSample, Project, Stroke, StrokeMode, StrokeParams};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,13 @@ fn main() {
             println!("  {preset:18} {size:>5} px {mid:>18.2?} {worst:>10.2?}");
             last = img;
         }
+        // Smudging needs something to smudge.
+        let mut smudge = brush::Brush::smudge();
+        smudge.set_size(120.0);
+        let base = Arc::new(last.clone());
+        let line = brush::Path::line((0..240).map(|i| (w as f32 * i as f32 / 240.0, h as f32 * 0.5)));
+        let params = StrokeParams { mode: StrokeMode::Smudge, ..StrokeParams::new([0.0; 3], p.canvas()) };
+        time("smudge across, 120 px", || Stroke::replay(&line, &smudge, params.clone(), &base).unwrap());
         let image = Arc::new(last);
         let layers =
             (0..10).map(|i| Arc::new(Layer::with_instances(format!("{i}"), 0, vec![Instance::new(image.clone(), 1)])));
@@ -73,6 +81,13 @@ fn main() {
         let flat = image.read_rect(p.canvas());
         let o = fill::FillOptions { close_gaps: 4, ..Default::default() };
         time("flood fill with gap closing", || fill::flood(&flat, w as usize, h as usize, 2, 2, &o));
+        let lines = [image.clone()];
+        let areas = time("find areas for colouring", || Areas::new(&lines, 6, 0.35, p.canvas()));
+        let mut mark = brush::builtin().into_iter().find(|b| b.name == "Ink Pen").unwrap();
+        mark.set_size(30.0);
+        let red = StrokeParams::new([0.8, 0.1, 0.1], p.canvas());
+        let marks = Stroke::replay(&line, &mark, red, &Arc::new(Image::new())).unwrap();
+        time("colour them from marks", || areas.fill(&marks).image());
         time("undo snapshot (clone project)", || p.clone());
         // 100 distinct drawings.
         let px = image.read_rect(p.canvas());

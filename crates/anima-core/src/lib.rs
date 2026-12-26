@@ -7,6 +7,8 @@
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
+//! * [`regions`] colouring in between lines from rough strokes
+//! * [`sound`]   sound files and mixing
 //! * [`file`]    the `.anima` project format
 //!
 //! The whole document is structurally shared through `Arc`s, so cloning a
@@ -27,13 +29,15 @@ pub mod history;
 pub mod image;
 pub mod mask;
 pub mod psd;
+pub mod regions;
 pub mod render;
+pub mod sound;
 pub mod transform;
 pub mod tvpaint;
 
 pub use blend::BlendMode;
 pub use brush::{Brush, InputSample, Stroke, StrokeMode, StrokeParams};
-pub use doc::{Behavior, Instance, Layer, Project, Shot};
+pub use doc::{Behavior, Coloring, Instance, Layer, Mark, Project, Shot};
 pub use geom::IRect;
 pub use history::History;
 pub use image::{Image, Px, Tile, TILE};

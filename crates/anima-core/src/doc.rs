@@ -12,8 +12,11 @@
 //! the path being changed.
 
 use crate::blend::BlendMode;
+use crate::geom::IRect;
 use crate::image::Image;
+use crate::regions;
 use crate::render;
+use crate::sound::Sound;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -50,6 +53,31 @@ impl Behavior {
     }
 }
 
+/// What a drawing is in the animation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Mark {
+    #[default]
+    None,
+    Key,
+    Breakdown,
+    Inbetween,
+    /// Something to come back to.
+    Fix,
+}
+
+impl Mark {
+    pub const ALL: [Mark; 5] = [Mark::None, Mark::Key, Mark::Breakdown, Mark::Inbetween, Mark::Fix];
+    pub fn label(self) -> &'static str {
+        match self {
+            Mark::None => "No mark",
+            Mark::Key => "Key",
+            Mark::Breakdown => "Breakdown",
+            Mark::Inbetween => "In-between",
+            Mark::Fix => "To fix",
+        }
+    }
+}
+
 /// One drawing and how long it is held.
 #[derive(Clone, Debug)]
 pub struct Instance {
@@ -57,14 +85,37 @@ pub struct Instance {
     pub image: Arc<Image>,
     /// Exposure in frames, at least 1.
     pub len: u32,
+    pub mark: Mark,
 }
 
 impl Instance {
     pub fn new(image: Arc<Image>, len: u32) -> Self {
-        Self { id: new_id(), image, len: len.clamp(1, MAX_FRAME) }
+        Self { id: new_id(), image, len: len.clamp(1, MAX_FRAME), mark: Mark::None }
+    }
+    /// The same drawing with an id of its own.
+    pub fn copy(&self) -> Self {
+        Self { id: new_id(), ..self.clone() }
     }
     pub fn blank(len: u32) -> Self {
         Self::new(Arc::new(Image::new()), len)
+    }
+}
+
+/// Makes a layer colour in the areas between the lines of other layers. Its
+/// own drawings are then rough strokes that say which colour goes where.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coloring {
+    /// Ids of the layers with the lines. A folder stands for all it contains.
+    pub lines: Vec<u64>,
+    /// Openings in the lines up to this many pixels wide count as closed.
+    pub gaps: u32,
+    /// How opaque a line has to be to hold back colour, 0..=1.
+    pub threshold: f32,
+}
+
+impl Coloring {
+    pub fn new(lines: Vec<u64>) -> Self {
+        Coloring { lines, gaps: 6, threshold: 0.35 }
     }
 }
 
@@ -98,6 +149,8 @@ pub struct Layer {
     pub folder: bool,
     /// Whether the timeline shows the folder's contents.
     pub open: bool,
+    /// Set on layers that colour in the lines of others.
+    pub coloring: Option<Coloring>,
 }
 
 impl Layer {
@@ -125,6 +178,7 @@ impl Layer {
             depth: 0,
             folder: false,
             open: true,
+            coloring: None,
         }
     }
 
@@ -360,7 +414,8 @@ impl Layer {
                 }
                 Some(i) => {
                     start.get_or_insert(f - from);
-                    out.push(Instance::new(self.instances[i].image.clone(), 1));
+                    let mark = if self.is_head_repeat(f) { self.instances[i].mark } else { Mark::None };
+                    out.push(Instance { mark, ..Instance::new(self.instances[i].image.clone(), 1) });
                 }
                 None => {}
             }
@@ -378,6 +433,21 @@ impl Layer {
     }
 }
 
+/// Copies of layers that belong together.
+fn duplicate_layers(layers: &[Arc<Layer>]) -> Vec<Layer> {
+    let mut out: Vec<Layer> = layers.iter().map(|l| l.duplicate()).collect();
+    let ids = layers.iter().zip(&out).map(|(a, b)| (a.id, b.id)).collect();
+    out.iter_mut().for_each(|l| relink(l, &ids));
+    out
+}
+
+/// Points a colouring layer at the copies of its lines, where there are any.
+fn relink(l: &mut Layer, ids: &HashMap<u64, u64>) {
+    if let Some(c) = &mut l.coloring {
+        c.lines.iter_mut().for_each(|id| *id = ids.get(id).copied().unwrap_or(*id));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Shot {
     pub id: u64,
@@ -387,15 +457,19 @@ pub struct Shot {
     pub layers: Vec<Arc<Layer>>,
     /// Mark in / mark out, inclusive.
     pub marks: Option<(u32, u32)>,
+    /// Sounds that belong to this shot. Frame 0 is its first frame.
+    pub sounds: Vec<Sound>,
 }
 
 impl Shot {
     pub fn new(name: impl Into<String>) -> Self {
-        Shot { id: new_id(), name: name.into(), layers: vec![Arc::new(Layer::new("Layer 1"))], marks: None }
+        let layers = vec![Arc::new(Layer::new("Layer 1"))];
+        Shot { id: new_id(), name: name.into(), layers, marks: None, sounds: Vec::new() }
     }
 
     pub fn duplicate(&self) -> Shot {
-        Shot { id: new_id(), layers: self.layers.iter().map(|l| Arc::new(l.duplicate())).collect(), ..self.clone() }
+        let layers = duplicate_layers(&self.layers).into_iter().map(Arc::new).collect();
+        Shot { id: new_id(), layers, sounds: self.sounds.iter().map(Sound::copy).collect(), ..self.clone() }
     }
 
     /// Frames from 0 to the end of the longest layer, or to a later mark out.
@@ -502,7 +576,7 @@ impl Shot {
     /// Copies a layer, or a folder with its contents, right above itself.
     pub fn duplicate_layer(&mut self, idx: usize) -> usize {
         let span = self.span(idx);
-        let mut copies: Vec<_> = self.layers[span.clone()].iter().map(|l| l.duplicate()).collect();
+        let mut copies = duplicate_layers(&self.layers[span.clone()]);
         let top = copies.last_mut().unwrap();
         top.name = format!("{} copy", top.name);
         let n = copies.len();
@@ -571,6 +645,13 @@ impl Shot {
         }
         match self.layer_mut(idx).split_at(frame) {
             Some(tail) => {
+                // What coloured the whole layer now colours both halves.
+                let (id, new) = (self.layers[idx].id, tail.id);
+                for l in &mut self.layers {
+                    if l.coloring.as_ref().is_some_and(|c| c.lines.contains(&id)) {
+                        Arc::make_mut(l).coloring.as_mut().unwrap().lines.push(new);
+                    }
+                }
                 self.layers.insert(idx + 1, Arc::new(tail));
                 true
             }
@@ -578,9 +659,63 @@ impl Shot {
         }
     }
 
+    /// Adds a layer that colours in the lines of layer `idx`, right below it.
+    /// Its one drawing is held as long as there are lines.
+    pub fn insert_coloring(&mut self, idx: usize, name: impl Into<String>) -> usize {
+        let l = &self.layers[idx];
+        let inside = self.span(idx).start..idx + 1;
+        let (a, b) = inside
+            .filter(|i| !self.layers[*i].folder)
+            .fold((u32::MAX, 1), |r, i| (r.0.min(self.layers[i].start), r.1.max(self.layers[i].end())));
+        let mut new = Layer::with_instances(name, a.min(b - 1), vec![Instance::blank(b - a.min(b - 1))]);
+        (new.pre, new.post) = (Behavior::Hold, Behavior::Hold);
+        new.coloring = Some(Coloring::new(vec![l.id]));
+        new.depth = l.depth;
+        let at = self.span(idx).start;
+        self.layers.insert(at, Arc::new(new));
+        self.fix_depths();
+        at
+    }
+
+    /// Turns a layer that colours in lines into one with ordinary drawings, cut
+    /// wherever the lines change.
+    pub fn bake_coloring(&mut self, idx: usize, canvas: IRect) -> bool {
+        if self.layers[idx].coloring.is_none() {
+            return false;
+        }
+        let l = self.layers[idx].clone();
+        let sources = regions::sources(&self.layers, idx);
+        let end = sources.iter().map(|i| self.layers[*i].end()).max().unwrap_or(0).max(l.end()).max(self.len());
+        let look = |f: u32| -> (Option<usize>, Vec<Option<usize>>) {
+            (l.resolve(f), sources.iter().map(|i| self.layers[*i].resolve(f)).collect())
+        };
+        let mut cuts: Vec<(u32, u32)> = Vec::new();
+        let mut last = None;
+        for f in 0..end {
+            let now = look(f);
+            match cuts.last_mut() {
+                Some(c) if last.as_ref() == Some(&now) => c.1 += 1,
+                _ => cuts.push((f, 1)),
+            }
+            last = Some(now);
+        }
+        let images = cuts.iter().map(|(f, _)| regions::colored(&self.layers, idx, *f, canvas));
+        let mut instances: Vec<Instance> =
+            images.zip(&cuts).map(|(i, (_, n))| Instance::new(i.unwrap_or_default(), *n)).collect();
+        let blank = instances.iter().take_while(|i| i.image.is_blank()).count().min(instances.len() - 1);
+        let start = instances.drain(..blank).map(|i| i.len).sum();
+        while instances.len() > 1 && instances.last().is_some_and(|i| i.image.is_blank()) {
+            instances.pop();
+        }
+        let baked =
+            Layer { start, instances, coloring: None, pre: Behavior::None, post: Behavior::None, ..(*l).clone() };
+        self.layers[idx] = Arc::new(baked);
+        true
+    }
+
     /// Flattens layer `idx` onto the one below, keeping every timing cut.
     /// False when there is no paint layer next to it to merge with.
-    pub fn merge_down(&mut self, idx: usize) -> bool {
+    pub fn merge_down(&mut self, idx: usize, canvas: IRect) -> bool {
         if idx == 0 || idx >= self.layers.len() {
             return false;
         }
@@ -588,6 +723,9 @@ impl Shot {
         if low.folder || top.folder || low.depth != top.depth || (low.clip && !top.clip) {
             return false;
         }
+        self.bake_coloring(idx, canvas);
+        self.bake_coloring(idx - 1, canvas);
+        let (low, top) = (&self.layers[idx - 1], &self.layers[idx]);
         let mut pair = [(**low).clone(), (**top).clone()];
         pair[0].blend = BlendMode::Normal;
         pair[0].clip = false;
@@ -607,11 +745,14 @@ impl Shot {
     }
 
     /// Replaces a folder by a single layer that looks the same.
-    pub fn flatten_folder(&mut self, idx: usize) -> bool {
+    pub fn flatten_folder(&mut self, idx: usize, canvas: IRect) -> bool {
         if !self.layers[idx].folder {
             return false;
         }
         let span = self.span(idx);
+        span.clone().for_each(|i| {
+            self.bake_coloring(i, canvas);
+        });
         let folder = self.layers[idx].clone();
         let flat = self.flatten(&self.layers[span.start..idx]);
         let merged = Layer {
@@ -651,8 +792,9 @@ impl Shot {
             }
             let revs = now.iter().zip(&paint).map(|(i, l)| i.map(|i| l.instances[i].image.rev())).collect();
             last = Some(now);
-            let image =
-                cache.entry(revs).or_insert_with(|| Arc::new(render::flatten_image(&render::steps(parts, f, None))));
+            let image = cache
+                .entry(revs)
+                .or_insert_with(|| Arc::new(render::flatten_image(&render::steps(parts, f, None, &|_| None))));
             out.push(Instance::new(image.clone(), 1));
         }
         if out.is_empty() {
@@ -683,7 +825,10 @@ impl Shot {
                 }
                 l.bake(from, to).map(Arc::new)
             };
-            let v: Vec<_> = self.layers.iter().filter_map(part).collect();
+            let made: Vec<_> = self.layers.iter().map(part).collect();
+            let ids = self.layers.iter().zip(&made).filter_map(|(o, n)| Some((o.id, n.as_ref()?.id))).collect();
+            let mut v: Vec<_> = made.into_iter().flatten().collect();
+            v.iter_mut().filter(|l| l.coloring.is_some()).for_each(|l| relink(Arc::make_mut(l), &ids));
             if v.iter().all(|l| l.folder) {
                 vec![Arc::new(Layer::new("Layer 1"))]
             } else {
@@ -691,9 +836,11 @@ impl Shot {
             }
         };
         let (a, b) = (halves(0, frame), halves(frame, len));
+        // Sounds carry on where they were; the first half just ends earlier.
+        let sounds = self.sounds.iter().map(|s| Sound { start: s.start - frame as i64, ..s.copy() }).collect();
         self.layers = a;
         self.marks = None;
-        Some(Shot { id: new_id(), name: format!("{} (2)", self.name), layers: b, marks: None })
+        Some(Shot { id: new_id(), name: format!("{} (2)", self.name), layers: b, marks: None, sounds })
     }
 }
 
@@ -707,6 +854,8 @@ pub struct Project {
     pub background: Option<[u8; 3]>,
     /// Never empty.
     pub shots: Vec<Arc<Shot>>,
+    /// Sounds that run on across shots. Frame 0 is the first one that plays.
+    pub sounds: Vec<Sound>,
 }
 
 impl Project {
@@ -720,11 +869,17 @@ impl Project {
             fps: fps.clamp(1.0, 240.0),
             background: Some([255; 3]),
             shots: vec![Arc::new(Shot::new("Shot 010"))],
+            sounds: Vec::new(),
         }
     }
 
-    pub fn canvas(&self) -> crate::geom::IRect {
-        crate::geom::IRect::from_size(self.width, self.height)
+    pub fn canvas(&self) -> IRect {
+        IRect::from_size(self.width, self.height)
+    }
+
+    /// The project frame a shot starts at, when everything is played in order.
+    pub fn shot_start(&self, idx: usize) -> u32 {
+        self.shots[..idx].iter().map(|s| s.range().len() as u32).sum()
     }
 
     pub fn shot_mut(&mut self, idx: usize) -> &mut Shot {
@@ -752,7 +907,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::IRect;
+    const CANVAS: IRect = IRect { x0: 0, y0: 0, x1: 8, y1: 8 };
 
     fn drawing(v: u8) -> Arc<Image> {
         Arc::new(Image::from_pixels(IRect::new(0, 0, 1, 1), &[[v, v, v, 255]]))
@@ -856,6 +1011,38 @@ mod tests {
     }
 
     #[test]
+    fn marks_stay_with_their_drawing() {
+        let mut l = layer(0, &[4, 1]);
+        l.instances[0].mark = Mark::Key;
+        assert!(l.split_instance(2));
+        let marks = |l: &Layer| l.instances.iter().map(|i| i.mark).collect::<Vec<_>>();
+        assert_eq!(marks(&l), [Mark::Key, Mark::None, Mark::None]);
+        l.duplicate_instance(0);
+        assert_eq!(marks(&l)[..2], [Mark::Key, Mark::None]);
+        assert_eq!(marks(&l.duplicate()), marks(&l));
+        assert_eq!(marks(&l.bake(0, 7).unwrap()), marks(&l));
+        assert_eq!(marks(&l.bake(1, 7).unwrap())[0], Mark::None, "cut off before its head");
+    }
+
+    #[test]
+    fn colouring_follows_copied_and_split_lines() {
+        let mut s = Shot::new("s");
+        s.layers = vec![Arc::new(layer(2, &[2, 2]))];
+        assert_eq!(s.insert_coloring(0, "Colour"), 0);
+        assert_eq!((s.layers[0].start, s.layers[0].len()), (2, 4));
+        let lines = |s: &Shot| s.layers[0].coloring.as_ref().unwrap().lines.clone();
+        assert_eq!(lines(&s), [s.layers[1].id]);
+        let copy = s.duplicate();
+        assert_eq!(lines(&copy), [copy.layers[1].id]);
+        assert!(s.split_layer(1, 4));
+        assert_eq!(lines(&s), [s.layers[1].id, s.layers[2].id]);
+        let mut first = copy.clone();
+        let second = first.split_at(4).unwrap();
+        assert_eq!(lines(&second), [second.layers[1].id]);
+        assert_eq!(lines(&first), [first.layers[1].id]);
+    }
+
+    #[test]
     fn heads() {
         let l = layer(1, &[2, 3]);
         assert_eq!((l.prev_head(0), l.prev_head(3), l.prev_head(4)), (None, Some(1), Some(3)));
@@ -866,11 +1053,11 @@ mod tests {
     fn merge_down_keeps_every_cut() {
         let mut shot = Shot::new("s");
         shot.layers = vec![Arc::new(layer(0, &[4])), Arc::new(Layer { opacity: 1.0, ..layer(1, &[1, 1]) })];
-        assert!(shot.merge_down(1));
+        assert!(shot.merge_down(1, CANVAS));
         assert_eq!(shot.layers.len(), 1);
         assert_eq!(sheet(&shot.layers[0], 5), [1, 1, 2, 1, 0]);
         assert_eq!(shot.layers[0].instances.len(), 4);
-        assert!(!shot.merge_down(0));
+        assert!(!shot.merge_down(0, CANVAS));
     }
 
     #[test]
@@ -975,7 +1162,7 @@ mod tests {
         let a = Layer { depth: 1, ..layer(1, &[2, 2]) };
         let b = Layer { depth: 1, ..layer(4, &[2]) };
         s.layers = vec![Arc::new(a), Arc::new(b), Arc::new(Layer { opacity: 0.5, ..Layer::folder("F") })];
-        assert!(s.flatten_folder(2));
+        assert!(s.flatten_folder(2, CANVAS));
         assert_eq!(s.layers.len(), 1);
         assert_eq!(sheet(&s.layers[0], 7), [0, 1, 1, 2, 1, 1, 0]);
         assert_eq!((s.layers[0].opacity, s.layers[0].blend), (0.5, BlendMode::Normal));

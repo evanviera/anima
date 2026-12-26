@@ -37,7 +37,7 @@ fn main() {
                 p.notes.iter().for_each(|n| println!("  ! {n}"));
                 let layers: Vec<_> = p.layers.into_iter().map(Arc::new).collect();
                 let canvas = IRect::from_size(p.width, p.height);
-                let steps = render::steps(&layers, 0, None);
+                let steps = render::steps(&layers, 0, None, &|_| None);
                 match psd::flattened(&data) {
                     Ok(theirs) => {
                         // Layers blend with each other first, then the result goes on white.

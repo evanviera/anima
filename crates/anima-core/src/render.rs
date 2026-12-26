@@ -6,6 +6,7 @@ use crate::color::to_u8;
 use crate::doc::{Layer, Project, Shot};
 use crate::geom::IRect;
 use crate::image::{tile_rect, tiles_in, Image, Px, TileKey, TILE, TILE_LEN, TILE_US};
+use crate::regions;
 use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,11 +14,11 @@ use std::sync::Arc;
 /// One instruction of the compositing program for a frame. Folders and
 /// clipping are expressed with `Push` / `Pop`, so that the compositors (this
 /// one and the GPU one) only need a stack of canvases.
-#[derive(Clone, Copy, Debug)]
-pub enum Step<'a> {
+#[derive(Clone, Debug)]
+pub enum Step {
     Draw {
         layer: usize,
-        image: &'a Arc<Image>,
+        image: Arc<Image>,
         opacity: f32,
         blend: BlendMode,
         atop: bool,
@@ -36,19 +37,31 @@ pub enum Step<'a> {
 }
 
 /// The compositing program for `frame`. `live` replaces the drawing of one
-/// layer, for a stroke in progress.
-pub fn steps<'a>(layers: &'a [Arc<Layer>], frame: u32, live: Option<(usize, &'a Arc<Image>)>) -> Vec<Step<'a>> {
+/// layer, for a stroke in progress. `colored` is asked for the picture of
+/// layers that colour in lines; see [`colors`].
+pub fn steps(
+    layers: &[Arc<Layer>],
+    frame: u32,
+    live: Option<(usize, &Arc<Image>)>,
+    colored: &dyn Fn(usize) -> Option<Arc<Image>>,
+) -> Vec<Step> {
     let depth = layers.iter().map(|l| l.depth).min().unwrap_or(0);
-    let mut p = Program { layers, frame, live, out: Vec::new() };
+    let mut p = Program { layers, frame, live, colored, out: Vec::new() };
     p.run(0..layers.len(), depth);
     p.out
+}
+
+/// Works out coloured in layers on the spot, for [`steps`].
+pub fn colors(layers: &[Arc<Layer>], frame: u32, canvas: IRect) -> impl Fn(usize) -> Option<Arc<Image>> + '_ {
+    move |idx| regions::colored(layers, idx, frame, canvas)
 }
 
 struct Program<'a> {
     layers: &'a [Arc<Layer>],
     frame: u32,
     live: Option<(usize, &'a Arc<Image>)>,
-    out: Vec<Step<'a>>,
+    colored: &'a dyn Fn(usize) -> Option<Arc<Image>>,
+    out: Vec<Step>,
 }
 
 impl Program<'_> {
@@ -102,12 +115,11 @@ impl Program<'_> {
         let top = self.out.len();
         if !l.folder {
             let image = match self.live {
-                Some((i, image)) if i == idx => image,
-                _ => match l.resolve(self.frame) {
-                    Some(i) => &l.instances[i].image,
-                    None => return false,
-                },
+                _ if l.coloring.is_some() => (self.colored)(idx),
+                Some((i, image)) if i == idx => Some(image.clone()),
+                _ => l.resolve(self.frame).map(|i| l.instances[i].image.clone()),
             };
+            let Some(image) = image else { return false };
             if image.is_blank() {
                 return false;
             }
@@ -146,8 +158,9 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
     }
     stack[0].fill(paper);
     for step in steps {
-        match *step {
+        match step {
             Step::Draw { image, opacity, blend, atop, .. } => {
+                let (opacity, blend, atop) = (*opacity, *blend, *atop);
                 let Some(t) = image.tile(key) else { continue };
                 over_row(&mut stack[sp], t.px(), opacity, blend, atop);
                 if blend == BlendMode::Erase && floor[sp][3] > 0.0 {
@@ -157,7 +170,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
                     }
                 }
             }
-            Step::Push { copy } => {
+            &Step::Push { copy } => {
                 sp += 1;
                 if stack.len() == sp {
                     stack.push(vec![[0.0; 4]; TILE_LEN]);
@@ -170,7 +183,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
                 }
                 floor.push(if copy { floor[sp - 1] } else { [0.0; 4] });
             }
-            Step::Pop { opacity, blend, atop } => {
+            &Step::Pop { opacity, blend, atop } => {
                 let (low, top) = stack.split_at_mut(sp);
                 let base = floor[sp - 1];
                 for (d, s) in low[sp - 1].iter_mut().zip(&top[0]) {
@@ -194,7 +207,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
 
 /// Flattens one frame to premultiplied pixels of canvas size.
 pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> Vec<Px> {
-    let steps = steps(&shot.layers, frame, None);
+    let steps = steps(&shot.layers, frame, None, &colors(&shot.layers, frame, project.canvas()));
     flatten(&steps, project.canvas(), project.background.filter(|_| background))
 }
 
@@ -418,8 +431,8 @@ mod tests {
     #[test]
     fn live_drawing_replaces_the_stored_one() {
         let l = vec![Arc::new(Layer::new("a"))];
-        assert!(steps(&l, 0, None).is_empty());
+        assert!(steps(&l, 0, None, &|_| None).is_empty());
         let img = solid(RED, span(0, 5));
-        assert_eq!(steps(&l, 0, Some((0, &img))).len(), 1);
+        assert_eq!(steps(&l, 0, Some((0, &img)), &|_| None).len(), 1);
     }
 }

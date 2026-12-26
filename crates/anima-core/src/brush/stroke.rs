@@ -9,6 +9,7 @@
 //! 8-bit banding and stroke opacity never compounds. Only tiles touched since
 //! the last [`Stroke::render`] are recomputed, in parallel.
 
+use super::direct::Direct;
 use super::stamp::{stamp, Placement, Stamp};
 use super::*;
 use crate::blend::{over, BlendMode};
@@ -54,7 +55,7 @@ impl InputSample {
 }
 
 /// TVPaint-style drawing modes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StrokeMode {
     #[default]
     Color,
@@ -67,16 +68,19 @@ pub enum StrokeMode {
     Shade,
     /// Screen onto existing paint.
     Light,
+    /// Drag the paint that is there along.
+    Smudge,
 }
 
 impl StrokeMode {
-    pub const ALL: [StrokeMode; 6] = [
+    pub const ALL: [StrokeMode; 7] = [
         StrokeMode::Color,
         StrokeMode::Behind,
         StrokeMode::Erase,
         StrokeMode::Recolor,
         StrokeMode::Shade,
         StrokeMode::Light,
+        StrokeMode::Smudge,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -86,6 +90,7 @@ impl StrokeMode {
             StrokeMode::Recolor => "Recolor",
             StrokeMode::Shade => "Shade",
             StrokeMode::Light => "Light",
+            StrokeMode::Smudge => "Smudge",
         }
     }
 
@@ -93,8 +98,12 @@ impl StrokeMode {
     #[inline]
     pub fn apply(self, dst: Px, rgb: Rgb, a: f32) -> Px {
         const K: f32 = 1.0 / 255.0;
-        let d = dst.map(|c| c as f32 * K);
-        let out = match self {
+        self.apply_f(dst.map(|c| c as f32 * K), rgb, a).map(to_u8)
+    }
+
+    #[inline]
+    pub(super) fn apply_f(self, d: [f32; 4], rgb: Rgb, a: f32) -> [f32; 4] {
+        match self {
             StrokeMode::Color => {
                 let k = 1.0 - a;
                 [rgb[0] * a + d[0] * k, rgb[1] * a + d[1] * k, rgb[2] * a + d[2] * k, a + d[3] * k]
@@ -113,8 +122,8 @@ impl StrokeMode {
                 // Atop keeps the silhouette: only colour may change.
                 over(d, [rgb[0] * a, rgb[1] * a, rgb[2] * a, a], mode, true)
             }
-        };
-        out.map(to_u8)
+            StrokeMode::Smudge => d, // see `direct`
+        }
     }
 }
 
@@ -126,12 +135,35 @@ pub struct StrokeParams {
     /// Nothing outside is ever touched (usually the canvas).
     pub clip: IRect,
     pub selection: Option<Arc<Mask>>,
+    /// Leave the silhouette of the drawing as it is.
+    pub lock_alpha: bool,
     pub seed: u64,
+}
+
+/// What the pen did during a stroke, to do it again elsewhere.
+#[derive(Clone, Debug, Default)]
+pub struct Path(Vec<Input>);
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Move(InputSample),
+    /// The pen rested until this time.
+    Rest(f64),
+}
+
+impl Path {
+    /// A straight line, as if drawn with a mouse.
+    pub fn line(points: impl IntoIterator<Item = (f32, f32)>) -> Path {
+        let at = |(i, (x, y)): (usize, (f32, f32))| {
+            Input::Move(InputSample { x, y, pressure: 1.0, time: i as f64 * 0.01, ..Default::default() })
+        };
+        Path(points.into_iter().enumerate().map(at).collect())
+    }
 }
 
 impl StrokeParams {
     pub fn new(color: Rgb, clip: IRect) -> Self {
-        Self { color, background: [1.0; 3], mode: StrokeMode::Color, clip, selection: None, seed: 1 }
+        Self { color, background: [1.0; 3], mode: StrokeMode::Color, clip, selection: None, lock_alpha: false, seed: 1 }
     }
 }
 
@@ -195,6 +227,8 @@ pub struct Stroke {
     written: HashMap<TileKey, u64>,
     retired: Vec<u64>,
     finished: bool,
+    path: Path,
+    direct: Option<Direct>,
 }
 
 impl Stroke {
@@ -233,6 +267,8 @@ impl Stroke {
             written: HashMap::new(),
             retired: Vec::new(),
             finished: false,
+            path: Path::default(),
+            direct: (params.mode == StrokeMode::Smudge || brush.stamps_picture()).then(Direct::default),
             brush: brush.clone(),
             params,
             base,
@@ -243,8 +279,32 @@ impl Stroke {
         self.params.mode
     }
 
+    /// Draws a recorded stroke onto another drawing. None if nothing changes.
+    pub fn replay(path: &Path, brush: &Brush, params: StrokeParams, base: &Arc<Image>) -> Option<Image> {
+        let mut stroke = Stroke::new(brush, params, base.clone());
+        for i in &path.0 {
+            match i {
+                Input::Move(s) => stroke.push(*s),
+                Input::Rest(time) => stroke.tick(*time),
+            }
+        }
+        stroke.finish();
+        let mut out = Image::clone(base);
+        stroke.render(&mut out).map(|_| out)
+    }
+
+    /// What was drawn so far.
+    pub fn take_path(&mut self) -> Path {
+        std::mem::take(&mut self.path)
+    }
+
     /// Adds a pen sample in canvas pixels.
     pub fn push(&mut self, s: InputSample) {
+        self.path.0.push(Input::Move(s));
+        self.add(s);
+    }
+
+    fn add(&mut self, s: InputSample) {
         if self.finished || !(s.x.is_finite() && s.y.is_finite()) {
             return;
         }
@@ -268,9 +328,10 @@ impl Stroke {
         if self.finished || time - raw.time < 0.004 {
             return;
         }
+        self.path.0.push(Input::Rest(time));
         let resting = self.smooth.is_some_and(|s| s.dist(&raw) < 0.25);
         if self.tau > 0.0 && !resting {
-            self.push(InputSample { time, ..raw });
+            self.add(InputSample { time, ..raw });
         } else if self.brush.airbrush && time - raw.time > 0.03 {
             self.raw = Some(InputSample { time, ..raw });
             self.each_emitter(|e, paint| {
@@ -291,7 +352,7 @@ impl Stroke {
                     break;
                 }
                 time += 0.016;
-                self.push(InputSample { time, ..raw });
+                self.add(InputSample { time, ..raw });
             }
             self.curve_to(raw);
         }
@@ -355,6 +416,23 @@ impl Stroke {
             Some(s) => self.params.clip.intersect(&s.rect),
             None => self.params.clip,
         };
+        if let Some(direct) = &mut self.direct {
+            let (brush, params) = (&self.brush, &self.params);
+            for d in std::mem::take(&mut self.main.pending) {
+                if params.mode == StrokeMode::Smudge {
+                    direct.smudge(&self.base, brush, params, &d.place, d.flow * d.ceiling);
+                } else {
+                    direct.picture(&self.base, brush, params, &d.place, d.flow * d.ceiling);
+                }
+            }
+            let mut area = IRect::new(0, 0, 0, 0);
+            for (key, tile) in direct.take() {
+                self.retired.extend(self.written.insert(key, tile.id()));
+                out.set_tile(key, Some(Arc::new(tile)));
+                area = area.union(&tile_rect(key));
+            }
+            return (!area.is_empty()).then(|| area.intersect(&clip));
+        }
         let tex = self.texture.as_ref().filter(|t| t.src.each_tip);
         let mut dirty = BTreeSet::new();
         for e in [Some(&mut self.main), self.dual.as_mut()].into_iter().flatten() {
@@ -825,6 +903,93 @@ impl PreparedTexture {
                 tx = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    const CLIP: IRect = IRect::new(0, 0, 300, 200);
+
+    fn bar(x0: i32, x1: i32, c: Px) -> Arc<Image> {
+        let r = IRect::new(x0, 50, x1, 150);
+        Arc::new(Image::from_pixels(r, &vec![c; r.area()]))
+    }
+    fn across(y: f32) -> Path {
+        Path::line((0..=40).map(|i| (60.0 + i as f32 * 5.0, y)))
+    }
+
+    #[test]
+    fn smudging_drags_paint_along() {
+        let base = bar(40, 120, [200, 0, 0, 255]);
+        let params = StrokeParams { mode: StrokeMode::Smudge, ..StrokeParams::new([0.0; 3], CLIP) };
+        let brush = Brush { smoothing: 0.0, ..Brush::smudge() };
+        let out = Stroke::replay(&across(100.0), &brush, params.clone(), &base).unwrap();
+        let alpha: Vec<u8> = [110, 130, 160, 280].iter().map(|x| out.get(*x, 100)[3]).collect();
+        assert!(alpha[0] > 200 && alpha[1] > alpha[2] && alpha[2] > 50 && alpha[3] == 0, "{alpha:?}");
+        assert_eq!(out.get(130, 60), [0; 4], "only under the brush");
+        let p = out.get(130, 100);
+        assert!(p[1] == 0 && (p[0] as f32 / p[3] as f32 - 200.0 / 255.0).abs() < 0.03, "keeps its colour: {p:?}");
+        // Plain areas do not change at all, however often they are gone over.
+        let full = Arc::new(Image::from_pixels(CLIP, &vec![[90, 60, 30, 200]; CLIP.area()]));
+        let out = Stroke::replay(&across(100.0), &brush, params.clone(), &full).unwrap();
+        assert!(out.read_rect(CLIP) == full.read_rect(CLIP));
+        let locked = StrokeParams { lock_alpha: true, ..params };
+        let out = Stroke::replay(&across(100.0), &brush, locked, &base).unwrap();
+        assert_eq!((out.get(110, 100), out.get(125, 100)), ([200, 0, 0, 255], [0; 4]));
+    }
+
+    #[test]
+    fn a_drawing_becomes_a_brush() {
+        let mut px = vec![[0u8, 90, 200, 255]; 400];
+        px[..200].fill([250, 200, 0, 255]);
+        let drawing = Image::from_pixels(IRect::new(50, 60, 70, 80), &px);
+        let brush = Brush::from_drawing("flag", &drawing).unwrap();
+        assert!(brush.own_colors);
+        assert_eq!(brush.shape.size, 20.0);
+        let base = Arc::new(Image::new());
+        let params = StrokeParams::new([0.0; 3], CLIP);
+        let one = Path::line([(100.0, 100.0)]);
+        let out = Stroke::replay(&one, &brush, params.clone(), &base).unwrap();
+        assert_eq!(out.read_rect(IRect::new(90, 90, 110, 110)), px, "exactly as it was drawn");
+        let back: Brush = serde_json::from_str(&serde_json::to_string(&brush).unwrap()).unwrap();
+        assert_eq!(back.picture.unwrap().px(), px);
+        let plain = Brush { own_colors: false, ..brush };
+        let red = StrokeParams { color: [1.0, 0.0, 0.0], ..params };
+        assert_eq!(Stroke::replay(&one, &plain, red, &base).unwrap().get(100, 95), [255, 0, 0, 255]);
+        assert!(Brush::from_drawing("nothing", &Image::new()).is_none());
+    }
+
+    #[test]
+    fn a_recorded_stroke_can_be_drawn_again() {
+        let mut brush = Brush::new("b", "", Shape::round(14.0, 0.3, 0.1));
+        brush.smoothing = 0.7;
+        brush.airbrush = true;
+        brush.scatter = Some(Scatter {
+            amount: Dynamic::OFF.with_jitter(0.8),
+            both_axes: true,
+            count: 2,
+            count_dynamics: Dynamic::OFF,
+        });
+        let params = StrokeParams { seed: 99, ..StrokeParams::new([0.2, 0.4, 0.6], CLIP) };
+        let base = bar(40, 120, [200, 0, 0, 255]);
+        let mut stroke = Stroke::new(&brush, params.clone(), base.clone());
+        let mut out = Image::clone(&base);
+        for i in 0..60 {
+            let t = i as f64 * 0.016;
+            let x = 30.0 + i.min(40) as f32 * 5.0;
+            if i < 40 {
+                stroke.push(InputSample { x, y: 90.0 + (i as f32 * 0.4).sin() * 30.0, time: t, ..Default::default() });
+            } else {
+                stroke.tick(t);
+            }
+            stroke.render(&mut out);
+        }
+        stroke.finish();
+        stroke.render(&mut out);
+        let again = Stroke::replay(&stroke.take_path(), &brush, params, &base).unwrap();
+        assert!(again.read_rect(CLIP) == out.read_rect(CLIP));
     }
 }
 

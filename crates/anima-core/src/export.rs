@@ -5,6 +5,7 @@ use crate::doc::{Instance, Layer, Project};
 use crate::geom::IRect;
 use crate::image::{Image, Px};
 use crate::render;
+use crate::sound::Mix;
 use image::ImageEncoder;
 use rayon::prelude::*;
 use std::io::Write;
@@ -136,6 +137,17 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
         "-i",
         "-",
     ]);
+    // The sound goes through a temporary file next to the movie.
+    let (mix, from) = match range {
+        Range::Shot(i) => (Mix::shot(p, i), p.shots[i].range().start as f64 / p.fps as f64),
+        Range::Project => (Mix::project(p), 0.0),
+    };
+    let sound = (!mix.is_empty()).then(|| Temporary(path.with_extension("sound.tmp.wav")));
+    if let Some(wav) = &sound {
+        mix.write_wav(&wav.0, from, list.len() as f64 / p.fps as f64).map_err(|e| format!("Sound: {e}"))?;
+        cmd.arg("-i").arg(&wav.0).args(["-map", "0:v", "-map", "1:a"]);
+        cmd.args(if mov { &["-c:a", "pcm_s16le"][..] } else { &["-c:a", "aac", "-b:a", "256k"][..] });
+    }
     if mov {
         cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
     } else {
@@ -172,6 +184,15 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
         Ok(())
     } else {
         Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// A file that is deleted when it is no longer needed.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
