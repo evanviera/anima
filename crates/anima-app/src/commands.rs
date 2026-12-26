@@ -588,14 +588,20 @@ impl Cmd {
     }
 }
 
+/// Where it is kept if there was typing before this frame's keys came in.
+/// Escape has ended it by the time they are looked at.
+pub fn typing() -> egui::Id {
+    egui::Id::unique("typing")
+}
+
 /// Commands triggered by this frame's key presses.
 pub fn pressed(ctx: &egui::Context) -> Vec<Cmd> {
     if ctx.egui_wants_keyboard_input() {
         return Vec::new();
     }
     let map = Keymap::get(ctx);
-    // Escape closes an open menu and nothing else.
-    let menu = egui::Popup::is_any_open(ctx);
+    // Escape closes an open menu, or leaves a field, and does nothing else.
+    let menu = egui::Popup::is_any_open(ctx) || ctx.data(|d| d.get_temp(typing())).unwrap_or(false);
     ctx.input(|i| {
         i.events
             .iter()

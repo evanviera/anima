@@ -728,22 +728,57 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     let top = cut.video.iter().enumerate().rev().filter(|(_, t)| t.on);
     let seen: Vec<(Place, Arc<Strip>)> =
         top.filter_map(|(i, t)| Some((Place::video(i), t.at(frame)?.clone()))).filter(|s| s.1.on).collect();
-    // A title can be moved in the picture.
-    let title = seen.iter().find(|(at, s)| {
-        matches!(s.source, Source::Title(_)) && app.film.selected.contains(&s.id) && !cut.track(*at).locked
-    });
-    if let Some((_, s)) = title {
-        move_title(app, ui, r, &b, s);
-    } else if b.clicked() {
-        if let Some((_, s)) = seen.first() {
+    // Titles are taken by their text, and what is below them beside it.
+    let under = |pos: Pos2| {
+        seen.iter().find(|(_, s)| match &s.source {
+            Source::Title(t) if t.card.is_none() => {
+                let [x0, y0, x1, y1] = t.bounds(r.width(), r.height());
+                Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)).translate(r.min.to_vec2()).expand(8.0).contains(pos)
+            }
+            _ => true,
+        })
+    };
+    let is_title = |s: &Strip| matches!(s.source, Source::Title(_));
+    if let Some((at, s)) = b.hover_pos().and_then(under).filter(|(_, s)| is_title(s)) {
+        if !cut.track(*at).locked {
+            ctx.set_cursor_icon(CursorIcon::Move);
+        }
+        if app.film.selected.contains(&s.id) {
+            let Source::Title(t) = &s.source else { return };
+            let [x0, y0, x1, y1] = t.bounds(r.width(), r.height());
+            let around = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)).translate(r.min.to_vec2()).expand(8.0);
+            let line = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7));
+            ui.painter_at(r).rect_stroke(around, 2.0, line, StrokeKind::Inside);
+        }
+    }
+    if b.drag_started_by(egui::PointerButton::Primary) {
+        let on = ui.input(|i| i.pointer.press_origin()).and_then(under);
+        let on = on.filter(|(at, s)| is_title(s) && !cut.track(*at).locked);
+        if let Some((_, s)) = on {
+            app.stop_film();
+            app.film.view.drags += 1;
             app.select_strip(s.id, false);
+        }
+        let from = on.and_then(|(_, s)| match &s.source {
+            Source::Title(t) => Some((s.id, t.x, t.y)),
+            _ => None,
+        });
+        ui.data_mut(|d| d.insert_temp(b.id, from));
+    }
+    if b.dragged() {
+        move_title(app, ui, r, &b);
+    }
+    if b.clicked() {
+        match b.interact_pointer_pos().and_then(under) {
+            Some((_, s)) => app.select_strip(s.id, false),
+            None => app.film.selected.clear(),
         }
     }
     if b.double_clicked() {
-        let shot = seen.iter().find(|(_, s)| matches!(s.source, Source::Shot(_)));
-        match shot {
-            Some((_, s)) if title.is_none() => app.draw_on(s.id),
-            _ => app.film.inspector.type_title = title.is_some(),
+        match b.interact_pointer_pos().and_then(under) {
+            Some((_, s)) if matches!(s.source, Source::Shot(_)) => app.draw_on(s.id),
+            Some((_, s)) => app.film.inspector.type_title = is_title(s),
+            None => {}
         }
     }
     b.context_menu(|ui| {
@@ -753,19 +788,11 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     });
 }
 
-fn move_title(app: &mut App, ui: &mut Ui, r: Rect, b: &egui::Response, s: &Strip) {
-    let Source::Title(t) = &s.source else { return };
-    if b.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Move);
-    }
-    if b.drag_started_by(egui::PointerButton::Primary) {
-        app.stop_film();
-        app.film.view.drags += 1;
-        ui.data_mut(|d| d.insert_temp(b.id, (t.x, t.y)));
-    }
-    let Some(from) = ui.data(|d| d.get_temp::<(f32, f32)>(b.id)).filter(|_| b.dragged()) else { return };
-    let Some(moved) = b.total_drag_delta() else { return };
-    let to = vec2(from.0 + moved.x / r.width(), from.1 + moved.y / r.height());
+fn move_title(app: &mut App, ui: &mut Ui, r: Rect, b: &egui::Response) {
+    let from = ui.data(|d| d.get_temp::<Option<(u64, f32, f32)>>(b.id)).flatten();
+    let (Some((id, x, y)), Some(moved)) = (from, b.total_drag_delta()) else { return };
+    ui.ctx().set_cursor_icon(CursorIcon::Move);
+    let to = vec2(x + moved.x / r.width(), y + moved.y / r.height());
     // It stops at the middle of the frame.
     let snap = |v: f32, size: f32| if (v - 0.5).abs() * size < 6.0 { 0.5 } else { v };
     let (x, y) = (snap(to.x, r.width()), snap(to.y, r.height()));
@@ -777,7 +804,7 @@ fn move_title(app: &mut App, ui: &mut Ui, r: Rect, b: &egui::Response, s: &Strip
         ui.painter().hline(r.x_range(), r.center().y, line);
     }
     let key = app.film.view.drag_key();
-    app.edit_strip("Move title", key, s.id, |s| {
+    app.edit_strip("Move title", key, id, |s| {
         if let Source::Title(t) = &mut s.source {
             let t = Arc::make_mut(t);
             (t.x, t.y) = (x.clamp(-0.5, 1.5), y.clamp(-0.5, 1.5));

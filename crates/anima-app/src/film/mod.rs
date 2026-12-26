@@ -638,6 +638,9 @@ impl App {
         let ids: Vec<u64> = list.iter().map(|(_, s)| s.id).collect();
         self.edit_cut(label, 0, |_, c| c.place(list, insert));
         self.film.selected = ids;
+        if self.film.tool == Tool::Punch {
+            self.film.tool = Tool::Select;
+        }
         (self.film.edge, self.film.gap, self.film.joint) = (None, None, None);
         self.prepare_film();
     }

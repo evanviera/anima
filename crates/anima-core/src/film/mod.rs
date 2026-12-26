@@ -161,7 +161,7 @@ impl Strip {
     /// the start of the strip.
     pub fn when(&self, source_frame: f64) -> Option<f64> {
         let edge = if self.speed < 0.0 { source_frame + 1.0 } else { source_frame };
-        (self.speed != 0.0).then(|| (edge - self.from) / self.speed)
+        (self.speed != 0.0).then_some((edge - self.from) / self.speed)
     }
 
     /// The part of the source that is used.

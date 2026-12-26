@@ -1117,8 +1117,10 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let typing = ctx.egui_wants_keyboard_input();
+        ctx.data_mut(|d| d.insert_temp(crate::commands::typing(), typing));
         // Tab is a key like any other; do not let it wander through the widgets.
-        if self.dialog.is_none() && !ctx.egui_wants_keyboard_input() {
+        if self.dialog.is_none() && !typing {
             raw.events.retain(|e| match e {
                 egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } if !modifiers.command => {
                     self.tab_pressed = pressed.then_some(*modifiers).or(self.tab_pressed);
