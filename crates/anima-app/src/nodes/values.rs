@@ -115,7 +115,11 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
                 }
                 next(20.0);
                 let arrow = next(18.0);
-                ui.painter().text(arrow.center(), Align2::CENTER_CENTER, "→", FontId::proportional(12.0), theme::DIM);
+                let (c, p, line) = (arrow.center(), ui.painter(), Stroke::new(1.2, theme::DIM));
+                let tip = c + vec2(4.0, 0.0);
+                p.line_segment([c - vec2(4.0, 0.0), tip], line);
+                p.line_segment([tip - vec2(3.0, 3.0), tip], line);
+                p.line_segment([tip - vec2(3.0, -3.0), tip], line);
                 if let Some(c) = swatch(app, ui, next(42.0), *to) {
                     (*to, changed) = (c, true);
                 }

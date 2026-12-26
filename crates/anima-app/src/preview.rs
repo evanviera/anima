@@ -378,14 +378,12 @@ impl App {
                 Some(OnScreen { picture, since: now, ..o })
             }
             (_, Some(o)) if live && (o.shot, o.frame) == here && o.before.is_some() => Some(o),
-            (Some((_, picture)), old) => {
+            (Some((have, picture)), old) => {
                 let before = live.then(|| {
                     p.ids += 1;
                     p.ids
                 });
-                if old.is_none() {
-                    report(&mut p.asked, &picture);
-                }
+                report(&mut p.asked, &picture, old.is_none(), have >= scale * 0.99);
                 let pose = project.shots[shot].camera.at(frame as i32);
                 Some(OnScreen { picture, content, shot: here.0, frame, pose, before, since: now })
             }
@@ -461,11 +459,16 @@ impl Preview {
     }
 }
 
-/// With `ANIMA_STATS=1`, reports how long the picture took to appear.
-fn report(asked: &mut Option<Instant>, picture: &Finished) {
-    if let Some(t) = asked.take().filter(|_| std::env::var_os("ANIMA_STATS").is_some()) {
+/// With `ANIMA_STATS=1`, reports how long the picture took to appear, first in
+/// any quality and then in the best.
+fn report(asked: &mut Option<Instant>, picture: &Finished, first: bool, best: bool) {
+    let Some(t) = asked.filter(|_| first || best) else { return };
+    if std::env::var_os("ANIMA_STATS").is_some() {
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         eprintln!("final picture after {ms:.1} ms, {} x {}", picture.width, picture.height);
+    }
+    if best {
+        *asked = None;
     }
 }
 

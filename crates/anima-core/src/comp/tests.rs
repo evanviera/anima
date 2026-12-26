@@ -803,6 +803,39 @@ fn values_have_keys() {
 }
 
 #[test]
+fn keys_of_a_look_are_edited_together() {
+    let mut l = Look::new("l");
+    let a = l.add(Node::new(Kind::Blur, [0.0; 2]));
+    let b = l.add(Node::new(Kind::Glow, [0.0; 2]));
+    for id in [a, b] {
+        let n = l.node_mut(id).unwrap();
+        let i = n.kind.spec().params.iter().position(|p| p.key == "size").unwrap();
+        n.values[i].toggle_key(3);
+        n.values[i].toggle_key(8);
+        assert!(n.values[i].has_key(3) && !n.values[i].has_key(4));
+        n.values[i].toggle_key(8);
+        assert!(!n.values[i].has_key(8));
+        n.values[i].toggle_key(8);
+    }
+    assert_eq!(l.key_frames(&[]), [3, 8]);
+    l.move_keys(&[a], 3, 5);
+    assert_eq!((l.key_frames(&[a]), l.key_frames(&[b])), (vec![5, 8], vec![3, 8]));
+    assert_eq!(l.key_frames(&[]), [3, 5, 8]);
+    l.set_ease(&[], 8, Ease::Hold);
+    assert_eq!((l.ease_at(&[a], 8), l.ease_at(&[b], 8)), (Some(Ease::Hold), Some(Ease::Hold)));
+    l.set_ease(&[b], 8, Ease::In);
+    assert_eq!((l.ease_at(&[a], 8), l.ease_at(&[b], 8), l.ease_at(&[], 7)), (Some(Ease::Hold), Some(Ease::In), None));
+    // A key moved onto another takes its place.
+    l.move_keys(&[a], 5, 8);
+    assert_eq!(l.key_frames(&[a]), [8]);
+    l.remove_keys(&[], 8);
+    assert_eq!(l.key_frames(&[]), [3]);
+    let n = l.node_mut(b).unwrap();
+    n.values.iter_mut().for_each(|v| v.clear_keys(3));
+    assert_eq!(l.key_frames(&[]), [0i32; 0]);
+}
+
+#[test]
 fn equal_frames_are_recognised() {
     let stamp = |p: &Project, f: u32| eval::stamp(&Scene::new(p, &p.shots[0], f));
     let mut p = setup(Node::new(Kind::Blur, [0.0; 2]), block(RED));
