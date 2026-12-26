@@ -500,3 +500,23 @@ fn an_exported_film_is_what_was_edited() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(got, want);
 }
+
+#[test]
+fn files_are_kept_once() {
+    let mut p = project(&[10]);
+    let sound = |b: u8| Source::Sound(Arc::new(Clip::new("a.wav", vec![b; 20])));
+    let first = p.add_media(sound(1));
+    assert!(p.add_media(sound(1)) == first && p.add_media(sound(2)) != first && p.media.len() == 2);
+    let still = |b: u8| Source::Picture(Arc::new(crate::comp::File::new("a.png", vec![b; 20])));
+    let first = p.add_media(still(1));
+    assert!(p.add_media(still(1)) == first && p.add_media(still(2)) != first && p.media.len() == 4);
+
+    // A movie that was made again is the new one in the film as well.
+    let movie = |s: f64| Source::Movie(Arc::new(Movie::new("m.mp4".into(), "/m.mp4".into(), (64, 36), 24.0, s)));
+    let old = p.add_media(movie(2.0));
+    let strip = Strip::new(old.clone(), 100, 24);
+    p.film_mut().place(vec![(Place::video(0), strip)], false);
+    let new = p.add_media(movie(3.0));
+    assert!(new != old && p.media.len() == 5 && p.movies().len() == 1);
+    assert!(p.film().strips().any(|(_, s)| s.source == new) && !p.film().strips().any(|(_, s)| s.source == old));
+}

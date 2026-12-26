@@ -169,7 +169,7 @@ pub(crate) fn program(name: &str) -> Command {
 }
 
 /// How to start ffmpeg. Remembered once it was found.
-pub(crate) fn ffmpeg() -> Result<&'static str, String> {
+pub fn ffmpeg() -> Result<&'static str, String> {
     static FOUND: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
     if let Some(f) = FOUND.get() {
         return Ok(f);

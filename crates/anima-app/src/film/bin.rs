@@ -402,10 +402,16 @@ impl App {
         self.files.task(label, None, move || {
             let read = |path: &PathBuf| -> Result<Source, String> {
                 let e = extension(path);
-                let r = if sound::EXTENSIONS.contains(&e.as_str()) {
-                    Clip::read(path).map(|c| Source::Sound(Arc::new(c))).map_err(|e| e.to_string())
-                } else if movie::EXTENSIONS.contains(&e.as_str()) {
-                    Movie::open(path).map(|m| Source::Movie(Arc::new(m)))
+                let sound = || Clip::read(path).map(|c| Source::Sound(Arc::new(c))).map_err(|e| e.to_string());
+                let r = if movie::EXTENSIONS.contains(&e.as_str()) {
+                    // There are such files with nothing but sound in them.
+                    match Movie::open(path) {
+                        Ok(m) => Ok(Source::Movie(Arc::new(m))),
+                        Err(e) if anima_core::export::ffmpeg().is_err() => Err(e),
+                        Err(e) => sound().map_err(|_| e),
+                    }
+                } else if sound::EXTENSIONS.contains(&e.as_str()) {
+                    sound()
                 } else {
                     anima_core::comp::File::read(path).map(|f| Source::Picture(Arc::new(f))).map_err(|e| e.to_string())
                 };
@@ -424,12 +430,9 @@ impl App {
     }
 
     fn add_sources(&mut self, list: Vec<Source>, at: Option<(Option<Place>, u32)>) {
-        self.edit("Import", |p, _| {
-            for s in &list {
-                p.add_media(s.clone());
-            }
-        });
-        self.film.bin.picked = list.clone();
+        let list: Vec<Source> = self.edit("Import", |p, _| list.into_iter().map(|s| p.add_media(s)).collect());
+        // Several are not selected, or dragging one of them takes all along.
+        self.film.bin.picked = if list.len() == 1 { list.clone() } else { Vec::new() };
         for s in &list {
             let title = match s {
                 Source::Sound(_) => SECTIONS[1],
@@ -453,6 +456,8 @@ impl App {
             });
             let clips = clips.collect();
             self.put_at("Import into the film", clips, false);
+        } else if !self.film.on {
+            self.toast("Movies are for the film. Switch to Edit at the top right to use it");
         } else if list.len() == 1 {
             self.toast("It is in the list on the left. Drag it into the timeline");
         } else {

@@ -510,11 +510,41 @@ impl Project {
     }
 
     /// Remembers a file that was imported for the film, whether it is in use
-    /// or not. If it is there already, returns that one.
+    /// or not. If it is there already, returns that one. A movie that was read
+    /// again takes the place of the old one everywhere, as its file has.
     pub fn add_media(&mut self, source: Source) -> Source {
-        if let Source::Shot(_) | Source::Title(_) = source {
-            return source;
-        }
+        let source = match source {
+            Source::Shot(_) | Source::Title(_) => return source,
+            Source::Sound(s) => {
+                let same = self.clips().into_iter().find(|c| c.name == s.name && c.file() == s.file());
+                Source::Sound(same.cloned().unwrap_or(s))
+            }
+            Source::Picture(f) => {
+                let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
+                let same = film.chain(&self.media).find_map(|s| match s {
+                    Source::Picture(o) if o.name == f.name && o.bytes == f.bytes => Some(o.clone()),
+                    _ => None,
+                });
+                Source::Picture(same.unwrap_or(f))
+            }
+            Source::Movie(m) => {
+                let old = |s: &Source| matches!(s, Source::Movie(o) if o.path == m.path && o.id != m.id);
+                for s in self.media.iter_mut().filter(|s| old(s)) {
+                    *s = Source::Movie(m.clone());
+                }
+                for cut in &mut self.cuts {
+                    if cut.strips().any(|(_, s)| old(&s.source)) {
+                        let cut = Arc::make_mut(cut);
+                        for t in cut.video.iter_mut().chain(&mut cut.audio) {
+                            for s in t.strips.iter_mut().filter(|s| old(&s.source)) {
+                                Arc::make_mut(s).source = Source::Movie(m.clone());
+                            }
+                        }
+                    }
+                }
+                Source::Movie(m)
+            }
+        };
         if !self.media.contains(&source) {
             self.media.push(source.clone());
         }

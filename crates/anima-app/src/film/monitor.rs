@@ -11,7 +11,7 @@ use anima_core::camera::{untouched, Camera, Pose};
 use anima_core::comp::Memo;
 use anima_core::film::movie::Progress;
 use anima_core::film::Moment;
-use anima_core::film::{Cut, Place, Source, Strip};
+use anima_core::film::{Cut, Place, Source, Strip, Title};
 use anima_core::Project;
 use egui::{
     pos2, vec2, Align2, Color32, ColorImage, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -729,12 +729,14 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     let seen: Vec<(Place, Arc<Strip>)> =
         top.filter_map(|(i, t)| Some((Place::video(i), t.at(frame)?.clone()))).filter(|s| s.1.on).collect();
     // Titles are taken by their text, and what is below them beside it.
+    let around = |t: &Title| {
+        let [x0, y0, x1, y1] = t.bounds(r.width(), r.height());
+        let at = |x: f32, y: f32| pos2(egui::lerp(r.x_range(), x), egui::lerp(r.y_range(), y));
+        Rect::from_min_max(at(x0, y0), at(x1, y1)).expand(8.0)
+    };
     let under = |pos: Pos2| {
         seen.iter().find(|(_, s)| match &s.source {
-            Source::Title(t) if t.card.is_none() => {
-                let [x0, y0, x1, y1] = t.bounds(r.width(), r.height());
-                Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)).translate(r.min.to_vec2()).expand(8.0).contains(pos)
-            }
+            Source::Title(t) if t.card.is_none() => around(t).contains(pos),
             _ => true,
         })
     };
@@ -745,10 +747,8 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
         }
         if app.film.selected.contains(&s.id) {
             let Source::Title(t) = &s.source else { return };
-            let [x0, y0, x1, y1] = t.bounds(r.width(), r.height());
-            let around = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)).translate(r.min.to_vec2()).expand(8.0);
             let line = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7));
-            ui.painter_at(r).rect_stroke(around, 2.0, line, StrokeKind::Inside);
+            ui.painter_at(r).rect_stroke(around(t), 2.0, line, StrokeKind::Inside);
         }
     }
     if b.drag_started_by(egui::PointerButton::Primary) {

@@ -584,7 +584,7 @@ impl Cut {
 
     /// Gives the sound of a picture a strip of its own. Returns it.
     pub fn detach_sound(&mut self, id: u64) -> Option<u64> {
-        let (at, _) = self.find(id).filter(|(at, _)| at.video && self.is_free(id))?;
+        self.find(id).filter(|(at, _)| at.video && self.is_free(id))?;
         let s = self.strip_mut(id)?;
         let link = *s.link.get_or_insert_with(new_id);
         let sound = Strip {
@@ -599,7 +599,7 @@ impl Cut {
         s.silent = true;
         s.volume = Keyed::new(1.0);
         let made = sound.id;
-        let track = self.free_audio(&sound.range(), at.track.min(self.audio.len()));
+        let track = self.free_audio(&sound.range(), 0);
         self.place(vec![(Place::audio(track), sound)], false);
         Some(made)
     }
