@@ -127,6 +127,11 @@ impl Rig {
         Grab { part: self.part_at(screen, view), start: self.place, at }
     }
 
+    /// To move the box, wherever it was grabbed.
+    pub fn grab_whole(&self, at: (f32, f32)) -> Grab {
+        Grab { part: Part::Move, start: self.place, at }
+    }
+
     pub fn cursor(&self, p: Pos2, view: &Affine) -> CursorIcon {
         match self.part_at(p, view) {
             Part::Move => CursorIcon::Move,

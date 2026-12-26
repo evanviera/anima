@@ -581,6 +581,7 @@ impl App {
                 | Cmd::PreviewAround
                 | Cmd::OnionSkin
                 | Cmd::HidePanels
+                | Cmd::FullScreen
                 | Cmd::FitView
                 | Cmd::ActualSize
                 | Cmd::ZoomIn
@@ -999,8 +1000,12 @@ impl App {
             Cmd::RotateRight => self.canvas.turn(15.0),
             Cmd::ResetRotation => self.canvas.view.rot = 0.0,
             Cmd::HidePanels => self.hide_panels = !self.hide_panels,
+            Cmd::FullScreen => {
+                let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+            }
 
-            Cmd::Flip | Cmd::Pan | Cmd::Zoom | Cmd::Rotate => {}
+            Cmd::Flip | Cmd::Pan | Cmd::Zoom | Cmd::Rotate | Cmd::Size => {}
         }
     }
 
@@ -1070,7 +1075,7 @@ impl App {
             return;
         }
         let Some(r) = self.chosen_or_seen() else { return };
-        let mask = self.selection.as_ref().map(|s| s.mask.clone());
+        let (mask, keep) = (self.selection.as_ref().map(|s| s.mask.clone()), self.timeline.range.clone());
         self.edit_shot(label, |s, c| {
             let l = s.layer_mut(c.layer);
             for i in r {
@@ -1081,6 +1086,7 @@ impl App {
                 });
             }
         });
+        self.timeline.range = keep;
     }
 
     /// Turns the selection or the drawing into a brush of its own.

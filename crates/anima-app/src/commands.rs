@@ -109,6 +109,7 @@ pub enum Cmd {
     RotateRight,
     ResetRotation,
     HidePanels,
+    FullScreen,
     Shortcuts,
 
     // These work while the key is held down.
@@ -116,6 +117,7 @@ pub enum Cmd {
     Pan,
     Zoom,
     Rotate,
+    Size,
 }
 
 const N: Modifiers = Modifiers::NONE;
@@ -272,6 +274,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (RotateRight, "Turn right by 15°", &[k(S, Key::PageUp)]),
             (ResetRotation, "Reset rotation", &[k(S, Key::R)]),
             (HidePanels, "Hide panels", &[k(N, Key::Tab)]),
+            (FullScreen, "Full screen", &[k(N, Key::F11)]),
             (Shortcuts, "Keyboard shortcuts…", &[k(N, Key::F1)]),
         ],
     ),
@@ -282,6 +285,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (Pan, "Pan", &[k(N, Key::Space)]),
             (Zoom, "Zoom by dragging", &[k(C, Key::Space)]),
             (Rotate, "Rotate the paper", &[k(N, Key::R)]),
+            (Size, "Change the size of the brush by dragging", &[k(N, Key::C)]),
         ],
     ),
     (
@@ -363,7 +367,7 @@ impl Cmd {
 
     /// Held keys are looked at where they matter instead of being run.
     pub fn is_held(self) -> bool {
-        matches!(self, Flip | Pan | Zoom | Rotate)
+        matches!(self, Flip | Pan | Zoom | Rotate | Size)
     }
 }
 

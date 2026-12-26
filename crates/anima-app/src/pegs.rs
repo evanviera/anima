@@ -122,16 +122,18 @@ impl App {
             let image = self.pegs.shown(i, clip);
             (-4..=4).any(|dy| (-4..=4).any(|dx| image.get(x + dx, y + dy)[3] > 40))
         });
-        let (id, rig) = match (hit, current) {
-            (Some(i), _) => (i.id, self.pegs.rig(i)),
-            (None, Some(c)) => c,
+        // The handles of another drawing were not there to be seen, so the
+        // first drag always moves it.
+        let (id, grab) = match (hit, current) {
+            (Some(i), _) => (i.id, self.pegs.rig(i).grab_whole(at)),
+            (None, Some((id, rig))) => (id, rig.grab(screen, at, view)),
             (None, None) => {
                 let i = &l.instances[near.first()?.0];
-                (i.id, self.pegs.rig(i))
+                (i.id, self.pegs.rig(i).grab_whole(at))
             }
         };
         self.pegs.chosen = Some(id);
-        Some((id, rig.grab(screen, at, view)))
+        Some((id, grab))
     }
 
     pub fn drag_peg(&mut self, id: u64, g: &Grab, at: (f32, f32), shift: bool, alt: bool) {

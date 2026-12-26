@@ -498,7 +498,7 @@ impl App {
                 }
                 if !k.unknown.is_empty() {
                     lines.push(
-                        "There is nothing like these here yet, so their keys do what they do in the TVPaint style:"
+                        "Anima has nothing like these yet, so their keys keep what Anima’s TVPaint layout gives them:"
                             .into(),
                     );
                     let list: Vec<String> = k.unknown.iter().map(|(f, k)| format!("{f} ({k})")).collect();

@@ -461,15 +461,17 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
 }
 
 fn brush_list(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        let field = egui::TextEdit::singleline(&mut app.library.search).hint_text("Search brushes");
-        ui.add(field.desired_width(ui.available_width() - 124.0));
-        if ui.button("From art").on_hover_text(Cmd::BrushFromDrawing.tip(ui.ctx())).clicked() {
-            app.run(Cmd::BrushFromDrawing, ui.ctx());
-        }
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    // From the right, so that the field takes what the buttons leave.
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui.button("Import").on_hover_text("Import Photoshop brushes (.abr)").clicked() {
             app.pick_brushes();
         }
+        if ui.button("From art").on_hover_text(Cmd::BrushFromDrawing.tip(ui.ctx())).clicked() {
+            app.run(Cmd::BrushFromDrawing, ui.ctx());
+        }
+        let field = egui::TextEdit::singleline(&mut app.library.search).hint_text("Search brushes");
+        ui.add(field.desired_width(ui.available_width()));
     });
     let search = app.library.search.trim().to_lowercase();
     egui::ScrollArea::vertical().id_salt("brushes").auto_shrink([false, false]).show(ui, |ui| {

@@ -185,6 +185,7 @@ fn mouse(app: &mut App, ui: &mut Ui) {
             (hold(Cmd::Pan), "Pan (or use the middle button)"),
             (hold(Cmd::Zoom), "Zoom"),
             (hold(Cmd::Rotate), "Rotate the paper"),
+            (hold(Cmd::Size), "Size of the brush"),
             (format!("Hold {}, move the pen", Cmd::Flip.shortcut(&ctx)), "Flip through the drawings"),
             ("Shift, Alt with shapes".into(), "Square or circle, and from the middle"),
         ],

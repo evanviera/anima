@@ -10,7 +10,7 @@ use crate::doc::Layer;
 use crate::geom::IRect;
 use crate::image::{tile_rect, tiles_in, Image, Px, Tile, TILE, TILE_LEN};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// The layers whose lines hold back the colour of layer `idx`.
@@ -298,9 +298,17 @@ impl Areas {
         for i in (0..n).filter(|i| blob[*i] != 0 && self.label[*i] != WALL) {
             *touches.entry((self.label[i], blob[i])).or_default() += 1;
         }
-        // A stroke that only just slips over a line does not count there.
+        // Areas at the edge of the picture are mostly what is behind it all.
+        let rim = self.rim();
+        // A stroke that only just slips over a line does not count there. To
+        // fill the background, most of it has to be there: marks that are held
+        // while the drawing moves on often stick out a little.
         touches.retain(|(area, blob), count| {
-            *count * 20 >= blobs[*blob as usize].1 || *count * 20 >= self.size[*area as usize]
+            let all = blobs[*blob as usize].1;
+            match rim.contains(area) {
+                true => *count * 2 >= all,
+                false => *count * 20 >= all || *count * 20 >= self.size[*area as usize],
+            }
         });
         let mut per_area: HashMap<u32, Vec<(u16, u32)>> = HashMap::new();
         for ((area, blob), count) in &touches {
@@ -386,6 +394,72 @@ impl Areas {
         Some(out)
     }
 
+    /// Areas that reach the edge of the picture.
+    fn rim(&self) -> HashSet<u32> {
+        let (w, h) = (self.w, self.h);
+        let rim = (0..w).flat_map(|x| [x, x + (h - 1) * w]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1]));
+        rim.map(|i| self.label[i]).collect()
+    }
+
+    /// How far the drawing as a whole has moved since `before`, judging by
+    /// how well the coloured parts then cover the closed areas now.
+    fn moved_since(&self, before: &Fill) -> (i32, i32) {
+        const STEP: usize = 4;
+        let (gw, gh, rim) = (self.w / STEP, self.h / STEP, self.rim());
+        let at = |x: usize, y: usize| y * STEP * self.w + x * STEP;
+        let (mut then, mut now) = (Vec::new(), vec![false; gw * gh]);
+        // Sums and extent of both.
+        let mut sums = [(0i64, 0i64, 0i64, i32::MAX, i32::MAX, i32::MIN, i32::MIN); 2];
+        for y in 0..gh {
+            for x in 0..gw {
+                let l = self.label[at(x, y)];
+                let (a, b) = (before.index[at(x, y)] != 0, l != WALL && !rim.contains(&l));
+                if a {
+                    then.push((x as i32, y as i32));
+                }
+                now[y * gw + x] = b;
+                for (s, _) in sums.iter_mut().zip([a, b]).filter(|s| s.1) {
+                    let (x, y) = (x as i32, y as i32);
+                    *s = (s.0 + 1, s.1 + x as i64, s.2 + y as i64, s.3.min(x), s.4.min(y), s.5.max(x), s.6.max(y));
+                }
+            }
+        }
+        let [a, b] = sums;
+        if a.0 == 0 || b.0 == 0 {
+            return (0, 0);
+        }
+        let score = |(dx, dy): (i32, i32)| {
+            let hit = |(x, y): &&(i32, i32)| {
+                let (x, y) = (x + dx, y + dy);
+                x >= 0 && y >= 0 && x < gw as i32 && y < gh as i32 && now[y as usize * gw + x as usize]
+            };
+            then.iter().filter(hit).count()
+        };
+        let middle = |s: (i64, i64, i64, i32, i32, i32, i32)| ((s.3 + s.5) / 2, (s.4 + s.6) / 2);
+        let (ma, mb) = (middle(a), middle(b));
+        let centroid = ((b.1 / b.0 - a.1 / a.0) as i32, (b.2 / b.0 - a.2 / a.0) as i32);
+        // Staying in place wins unless something else is clearly better.
+        let still = score((0, 0));
+        let mut best = ((0, 0), still + still / 20);
+        for d in [centroid, (mb.0 - ma.0, mb.1 - ma.1)] {
+            let n = score(d);
+            if n > best.1 {
+                best = (d, n);
+            }
+        }
+        for s in [16, 8, 4, 2, 1] {
+            for _ in 0..12 {
+                let (x, y) = best.0;
+                let around = [(x + s, y), (x - s, y), (x, y + s), (x, y - s)].map(|d| (d, score(d)));
+                match around.into_iter().max_by_key(|a| a.1).filter(|a| a.1 > best.1) {
+                    Some(better) => best = better,
+                    None => break,
+                }
+            }
+        }
+        (best.0 .0 * STEP as i32, best.0 .1 * STEP as i32)
+    }
+
     /// Marks for this drawing that give it the colours of a similar one: every
     /// area gets a dot of the colour that was there before.
     pub fn marks_like(&self, before: &Fill) -> Image {
@@ -395,15 +469,32 @@ impl Areas {
         if !same_size || areas < 2 {
             return Image::new();
         }
+        let (dx, dy) = self.moved_since(before);
+        // Where a pixel of this drawing was in the other one.
+        let was = |i: usize| {
+            let (x, y) = ((i % self.w) as i32 - dx, (i / self.w) as i32 - dy);
+            let inside = x >= 0 && y >= 0 && x < self.w as i32 && y < self.h as i32;
+            inside.then(|| y as usize * self.w + x as usize)
+        };
         let mut votes: Vec<HashMap<u16, u32>> = vec![HashMap::new(); areas];
-        for (l, c) in self.label.iter().zip(&before.index) {
+        for (i, l) in self.label.iter().enumerate() {
+            let c = &was(i).map_or(0, |i| before.index[i]);
             if *l != WALL {
                 *votes[*l as usize].entry(*c).or_default() += 1;
             }
         }
-        let mut color: Vec<u16> = votes
+        // Usually one colour each. An area with an opening in its lines can be
+        // shared by several.
+        let mut color: Vec<Vec<u16>> = votes
             .iter()
-            .map(|v| v.iter().max_by_key(|(c, n)| (**n, std::cmp::Reverse(**c))).map_or(0, |v| *v.0))
+            .enumerate()
+            .map(|(l, v)| match v.iter().max_by_key(|(c, n)| (**n, std::cmp::Reverse(**c))) {
+                None | Some((0, _)) => Vec::new(),
+                Some((main, _)) => {
+                    let large = |c: &&u16| **c != 0 && (*c == main || v[*c] * 6 >= self.size[l]);
+                    v.keys().filter(large).copied().collect()
+                }
+            })
             .collect();
 
         // Small parts can move by more than their own size. Those that landed
@@ -416,27 +507,30 @@ impl Areas {
         }
         // Parts whose colour has already arrived in an area are not missing.
         let mut arrived = vec![false; old.len()];
-        for (l, c) in self.label.iter().zip(&before.part_of(&old)) {
+        let part = before.part_of(&old);
+        for (i, l) in self.label.iter().enumerate() {
+            let c = &was(i).map_or(0, |i| part[i]);
             if *l != WALL && *c != 0 {
                 let part = &old[*c as usize - 1];
-                if color[*l as usize] == part.color {
+                if color[*l as usize].contains(&part.color) {
                     arrived[*c as usize - 1] = true;
                 }
             }
         }
         for l in 1..areas {
             let size = self.size[l] as f64;
-            if color[l] != 0 || size < 12.0 || size > n as f64 / 8.0 {
+            if !color[l].is_empty() || size < 12.0 || size > n as f64 / 8.0 {
                 continue;
             }
             let at = (center[l].0 / size, center[l].1 / size);
             let near = old.iter().enumerate().filter(|(i, _)| !arrived[*i]).map(|(_, p)| {
-                let far = (p.center.0 - at.0).hypot(p.center.1 - at.1) / size.sqrt().max(4.0);
+                let (x, y) = (p.center.0 + dx as f64, p.center.1 + dy as f64);
+                let far = (x - at.0).hypot(y - at.1) / size.sqrt().max(4.0);
                 (p.color, far + 2.0 * (p.size as f64 / size).ln().abs())
             });
             if let Some((c, cost)) = near.min_by(|a, b| a.1.total_cmp(&b.1)) {
                 if cost < 4.0 {
-                    color[l] = c;
+                    color[l].push(c);
                 }
             }
         }
@@ -444,20 +538,32 @@ impl Areas {
         // The roomiest spot of each area gets the dot.
         let walls: Vec<bool> = self.edges();
         let near = distance(&walls, self.w);
-        let mut spot = vec![(0u16, 0u32); areas];
+        let mut spots: HashMap<(usize, u16), (u16, u32)> = HashMap::new();
         for (i, l) in self.label.iter().enumerate() {
-            if *l != WALL && near[i] > spot[*l as usize].0 {
-                spot[*l as usize] = (near[i], i as u32);
+            let list = &color[*l as usize];
+            if *l == WALL || list.is_empty() {
+                continue;
+            }
+            let c = match list[..] {
+                [one] => one,
+                _ => was(i).map_or(0, |i| before.index[i]),
+            };
+            if list.contains(&c) {
+                let spot = spots.entry((*l as usize, c)).or_default();
+                if near[i] > spot.0 {
+                    *spot = (near[i], i as u32);
+                }
             }
         }
         let mut dots = Vec::new();
-        for l in 1..areas {
-            if color[l] != 0 && spot[l].0 > 0 {
-                let r = (spot[l].0 as f32 / 3.0 * 0.6).clamp(1.0, 14.0);
-                let (x, y) = (spot[l].1 as i32 % self.w as i32, spot[l].1 as i32 / self.w as i32);
-                dots.push((x + self.canvas.x0, y + self.canvas.y0, r, before.colors[color[l] as usize - 1]));
+        for ((_, c), (room, i)) in spots {
+            if room > 0 {
+                let r = (room as f32 / 3.0 * 0.6).clamp(1.0, 14.0);
+                let (x, y) = (i as i32 % self.w as i32, i as i32 / self.w as i32);
+                dots.push((x + self.canvas.x0, y + self.canvas.y0, r, before.colors[c as usize - 1]));
             }
         }
+        dots.sort_by_key(|d| (d.1, d.0));
         let area = dots.iter().fold(IRect::new(0, 0, 0, 0), |a, (x, y, r, _)| {
             let r = r.ceil() as i32;
             a.union(&IRect::new(x - r, y - r, x + r + 1, y + r + 1))
@@ -700,6 +806,16 @@ mod tests {
     }
 
     #[test]
+    fn the_background_needs_a_mark_of_its_own() {
+        let a = Areas::new(&[boxes(&[A], 0)], 0, 0.5, CANVAS);
+        // A third of the mark is outside of the box.
+        let i = a.fill(&dabs(&[(IRect::new(5, 50, 50, 60), RED)])).image();
+        assert_eq!((i.get(100, 100), i.get(300, 100)), (RED, [0; 4]));
+        let i = a.fill(&dabs(&[(IRect::new(5, 50, 50, 60), RED), (IRect::new(250, 50, 260, 60), BLUE)])).image();
+        assert_eq!((i.get(100, 100), i.get(300, 100), i.get(5, 55)), (RED, BLUE, BLUE));
+    }
+
+    #[test]
     fn openings_are_closed_and_their_area_is_shared_out() {
         let lines = boxes(&[A], 10);
         let marks = dabs(&[(IRect::new(60, 60, 90, 70), RED)]);
@@ -745,6 +861,31 @@ mod tests {
         let made = next.marks_like(&before);
         let i = next.fill(&made).image();
         assert_eq!((i.get(100, 100), i.get(360, 80), i.get(10, 10)), (RED, BLUE, [0; 4]));
+    }
+
+    #[test]
+    fn colours_follow_a_drawing_that_jumps() {
+        // Two boxes side by side move by the width of one of them.
+        let (a, b) = (IRect::new(20, 40, 100, 120), IRect::new(96, 40, 176, 120));
+        let small = IRect::new(110, 60, 130, 80);
+        let first = Areas::new(&[boxes(&[a, b, small], 0)], 0, 0.5, CANVAS);
+        let marks = [(IRect::new(40, 60, 60, 70), RED), (IRect::new(150, 60, 160, 70), BLUE)];
+        let before = first.fill(&dabs(&[marks[0], marks[1], (IRect::new(116, 66, 122, 72), RED)]));
+        let to = |r: IRect| r.translate(78, 90);
+        let next = Areas::new(&[boxes(&[to(a), to(b), to(small)], 0)], 0, 0.5, CANVAS);
+        assert_eq!(next.moved_since(&before), (76, 88));
+        let i = next.fill(&next.marks_like(&before)).image();
+        let at = |x: i32, y: i32| i.get(x + 78, y + 90);
+        assert_eq!((at(50, 100), at(150, 100), at(120, 70), i.get(5, 5)), (RED, BLUE, RED, [0; 4]));
+    }
+
+    #[test]
+    fn colours_that_share_an_area_are_both_carried() {
+        let areas = |r: IRect| Areas::new(&[boxes(&[r], 0)], 0, 0.5, CANVAS);
+        let before = areas(A).fill(&dabs(&[(IRect::new(30, 60, 40, 70), RED), (IRect::new(120, 60, 130, 70), BLUE)]));
+        let next = areas(A.translate(12, 8));
+        let i = next.fill(&next.marks_like(&before)).image();
+        assert_eq!((i.get(45, 180), i.get(150, 180), i.get(300, 100)), (RED, BLUE, [0; 4]));
     }
 
     #[test]

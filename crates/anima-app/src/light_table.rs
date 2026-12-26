@@ -8,7 +8,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, U
 
 /// One bar for each neighbour; drag them to the strength you want.
 fn bars(ui: &mut Ui, t: &mut Table, colors: [[u8; 3]; 2]) {
-    const W: f32 = 17.0;
+    const W: f32 = 19.0;
     const H: f32 = 74.0;
     const GAP: f32 = 26.0;
     let size = vec2(2.0 * W * LEVELS as f32 + GAP, H + 16.0);
@@ -61,7 +61,7 @@ fn which(ui: &mut Ui, w: &mut Which) {
 
 pub fn settings(app: &mut App, ui: &mut Ui) {
     let o = &mut app.prefs.onion;
-    ui.set_min_width(330.0);
+    ui.set_width(330.0);
     ui.checkbox(&mut o.on, "Show neighbouring drawings");
     ui.horizontal(|ui| {
         ui.color_edit_button_srgb(&mut o.prev_color);
@@ -79,7 +79,6 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     });
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.set_max_width(330.0);
         for (name, table) in Table::presets() {
             if ui.selectable_label(o.table == table, name).clicked() {
                 (o.on, o.table) = (true, table);
@@ -118,7 +117,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
 }
 
 pub fn flip_settings(app: &mut App, ui: &mut Ui) {
-    ui.set_min_width(330.0);
+    ui.set_width(330.0);
     let (flip, around) = (Cmd::Flip.shortcut(ui.ctx()), Cmd::PreviewAround.shortcut(ui.ctx()));
     let hint = |ui: &mut Ui, text: String| ui.label(RichText::new(text).color(theme::DIM));
     let f = &mut app.prefs.flip;

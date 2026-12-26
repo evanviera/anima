@@ -124,6 +124,11 @@ enum Gesture {
         start: f32,
         rot: f32,
     },
+    /// Changes the brush: where it began, and the size then.
+    Size {
+        start: Pos2,
+        size: f32,
+    },
     Pick,
     Rect {
         from: (f32, f32),
@@ -303,6 +308,7 @@ struct Keys {
     pan: bool,
     zoom: bool,
     rotate: bool,
+    size: bool,
 }
 
 impl App {
@@ -430,6 +436,10 @@ impl App {
             self.canvas.gesture = Gesture::Rotate { start: a, rot: self.canvas.view.rot };
             return;
         }
+        if keys.size {
+            self.canvas.gesture = Gesture::Size { start: m.pos, size: self.active_brush().shape.size };
+            return;
+        }
         self.stop();
         if button == PointerButton::Primary && (self.tool == Tool::Picker || (keys.alt && picks(self.tool))) {
             self.canvas.gesture = Gesture::Pick;
@@ -520,6 +530,11 @@ impl App {
                 let turned = (m.pos - center).angle() - *start;
                 let rot = *rot + if self.canvas.view.flip { -turned } else { turned };
                 self.canvas.rotate_to(rot);
+            }
+            Gesture::Size { start, size } => {
+                let size = (*size * ((m.pos.x - start.x) * 0.01).exp()).clamp(1.0, 1000.0);
+                let size = if size < 10.0 { (size * 10.0).round() / 10.0 } else { size.round() };
+                self.active_brush_mut().set_size(size);
             }
             Gesture::Pick => self.pick_color(at.0, at.1),
             Gesture::Rect { to, .. } => *to = at,
@@ -785,6 +800,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         pan: !typing && map.held(i, Cmd::Pan),
         zoom: !typing && map.held(i, Cmd::Zoom),
         rotate: !typing && map.held(i, Cmd::Rotate),
+        size: !typing && map.held(i, Cmd::Size),
     });
     if ctx.input(|i| i.key_pressed(Key::Escape)) && app.canvas.busy() {
         app.canvas.gesture = Gesture::None;
@@ -904,8 +920,12 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
     let shape = &app.active_brush().shape;
     let k = (m.det().abs()).sqrt();
     let radius = shape.size * k * 0.5;
-    let show_brush = app.tool.paints() && !panning && !picking && !keys.rotate;
-    if let Some(c) = pointer.filter(|_| show_brush).or(sizing.then(|| response.rect.center())) {
+    let sized = match &app.canvas.gesture {
+        Gesture::Size { start, .. } => Some(*start),
+        _ => None,
+    };
+    let show_brush = (app.tool.paints() || keys.size) && !panning && !picking && !keys.rotate;
+    if let Some(c) = sized.or(pointer.filter(|_| show_brush)).or(sizing.then(|| response.rect.center())) {
         let ring: Vec<Pos2> = (0..48)
             .map(|i| {
                 let t = i as f32 / 48.0 * std::f32::consts::TAU;
@@ -925,6 +945,7 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
             _ if panning && app.canvas.busy() => CursorIcon::Grabbing,
             _ if panning => CursorIcon::Grab,
             _ if keys.rotate => CursorIcon::AllScroll,
+            _ if sized.is_some() || keys.size => CursorIcon::ResizeHorizontal,
             Tool::Transform => app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m)),
             Tool::Pegs => peg.map_or(CursorIcon::Grab, |(_, rig)| rig.cursor(p, m)),
             _ if show_brush && radius > 5.0 => CursorIcon::None,
