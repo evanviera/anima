@@ -1,7 +1,78 @@
-#![allow(dead_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod canvas;
+mod commands;
+mod dialogs;
+mod files;
 mod gpu;
+mod library;
+mod panels;
+mod player;
+mod prefs;
 mod tablet;
-fn main() {}
-pub fn x(cc: &eframe::CreationContext) {
-    tablet::init(cc)
+mod theme;
+mod thumbs;
+mod timeline;
+mod transform_tool;
+
+use std::path::PathBuf;
+
+/// Graphics memory for tiles. About 60 full HD layers' worth.
+const TILE_BUDGET: usize = 512 << 20;
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut open: Vec<PathBuf> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--version" | "-V") => {
+                println!("Anima {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--help" | "-h") => {
+                println!("Usage: anima [project.anima] [brushes.abr] [picture.png ...]");
+                return Ok(());
+            }
+            _ => open.push(std::path::absolute(&arg).unwrap_or(arg.into())),
+        }
+    }
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Anima")
+        .with_app_id("anima")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([900.0, 560.0])
+        .with_drag_and_drop(true);
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        // One frame of latency at most: the line should stick to the pen.
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            surface: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            ..Default::default()
+        },
+        event_loop_builder: Some(Box::new(|_builder| {
+            // Pen pressure on Linux comes from the X server, so prefer X11
+            // (XWayland on Wayland desktops). ANIMA_WAYLAND=1 opts out.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if std::env::var_os("DISPLAY").is_some() && std::env::var_os("ANIMA_WAYLAND").is_none() {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                _builder.with_x11();
+            }
+        })),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Anima",
+        options,
+        Box::new(move |cc| {
+            let render = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
+            let gpu = gpu::CanvasGpu::new(&render.device, render.target_format, TILE_BUDGET);
+            render.renderer.write().callback_resources.insert(gpu);
+            tablet::init(cc);
+            Ok(Box::new(app::App::new(cc, open)))
+        }),
+    )
 }

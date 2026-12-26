@@ -198,6 +198,18 @@ pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> 
     flatten(&steps, project.canvas(), project.background.filter(|_| background))
 }
 
+/// Colour of a single pixel.
+pub fn sample(steps: &[Step], x: i32, y: i32, paper: Option<[u8; 3]>) -> Px {
+    let paper = paper.map_or([0.0; 4], |c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0]);
+    let key = (x.div_euclid(TILE), y.div_euclid(TILE));
+    let mut stack = Vec::new();
+    if run_tile(steps, key, paper, &mut stack) {
+        stack[0][(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize].map(to_u8)
+    } else {
+        paper.map(to_u8)
+    }
+}
+
 /// Runs a compositing program over the canvas.
 pub fn flatten(steps: &[Step], canvas: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
     let paper = match paper {

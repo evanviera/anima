@@ -479,6 +479,17 @@ impl Shot {
         at
     }
 
+    /// Copies a layer, or a folder with its contents, right above itself.
+    pub fn duplicate_layer(&mut self, idx: usize) -> usize {
+        let span = self.span(idx);
+        let mut copies: Vec<_> = self.layers[span.clone()].iter().map(|l| l.duplicate()).collect();
+        let top = copies.last_mut().unwrap();
+        top.name = format!("{} copy", top.name);
+        let n = copies.len();
+        self.layers.splice(span.end..span.end, copies.into_iter().map(Arc::new));
+        span.end + n - 1
+    }
+
     /// Removes a layer, or a folder with its contents.
     pub fn remove_layer(&mut self, idx: usize) {
         let span = self.span(idx);
