@@ -101,15 +101,25 @@ pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -
     Ok(())
 }
 
-/// True if an `ffmpeg` executable is on the PATH.
+/// Where to look for ffmpeg. Programs started from the macOS Finder do not get
+/// the PATH of the shell, so the folders of the package managers are listed.
+const FFMPEG: &[&str] = if cfg!(target_os = "macos") {
+    &["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
+} else {
+    &["ffmpeg"]
+};
+
+fn find_program<'a>(places: &[&'a str]) -> Option<&'a str> {
+    places.iter().copied().find(|program| {
+        let mut cmd = Command::new(program);
+        cmd.arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.status().is_ok_and(|s| s.success())
+    })
+}
+
+/// True if ffmpeg is installed.
 pub fn has_ffmpeg() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    find_program(FFMPEG).is_some()
 }
 
 /// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension.
@@ -117,7 +127,7 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     let list = frames(p, range);
     progress.total.store(list.len() as u32, Ordering::Relaxed);
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(find_program(FFMPEG).ok_or("ffmpeg is not installed")?);
     cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"]).args([
         "-s",
         &format!("{}x{}", p.width, p.height),
@@ -222,6 +232,13 @@ fn natural_key(s: &str) -> Vec<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn programs_are_found_outside_the_path() {
+        assert_eq!(find_program(&["anima-no-such-program", "/nowhere/ffmpeg"]), None);
+        assert_eq!(find_program(&["/nowhere/ffmpeg", "/usr/bin/true"]), Some("/usr/bin/true"));
+    }
 
     #[test]
     fn natural_order() {

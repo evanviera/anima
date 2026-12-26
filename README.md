@@ -13,7 +13,11 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 
 ## Get it running
 
-**Ready-made builds:** open the latest run of the *Build* workflow under *Actions* and download the one for your system. The builds are not signed, so the first start on macOS needs a right click › *Open*, and on Windows *More info* › *Run anyway*.
+**Ready-made builds:** open the latest run of the *Build* workflow under *Actions* and download the one for your system at the bottom of the page (you have to be signed in to GitHub). The builds are not signed, so the system asks before the first start:
+
+- **macOS** (Intel and Apple Silicon): unzip, move Anima to *Applications* and open it. When macOS refuses, click *Done*, then go to *System Settings › Privacy & Security*, scroll down and click *Open Anyway*.
+- **Windows:** click *More info*, then *Run anyway*.
+- **Linux:** unpack and run `anima`.
 
 **From source:** install [Rust](https://rustup.rs) 1.95 or newer, then:
 
