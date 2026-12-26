@@ -224,13 +224,13 @@ impl Memo {
     pub fn new(limit: usize) -> Self {
         Memo { items: HashMap::new(), clock: 0, bytes: 0, limit }
     }
-    fn get(&mut self, key: u64) -> Option<Arc<Pic>> {
+    pub(crate) fn get(&mut self, key: u64) -> Option<Arc<Pic>> {
         self.clock += 1;
         let item = self.items.get_mut(&key)?;
         item.0 = self.clock;
         Some(item.1.clone())
     }
-    fn put(&mut self, key: u64, pic: Arc<Pic>) {
+    pub(crate) fn put(&mut self, key: u64, pic: Arc<Pic>) {
         let size = |p: &Pic| p.px.len() * 16;
         self.clock += 1;
         self.bytes += size(&pic);

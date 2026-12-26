@@ -3,6 +3,7 @@
 use crate::color::unpremultiply;
 use crate::comp;
 use crate::doc::{Instance, Layer, Project};
+use crate::film;
 use crate::geom::IRect;
 use crate::image::{Image, Px};
 use crate::sound::Mix;
@@ -23,7 +24,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn step(&self) -> Result<(), String> {
+    pub(crate) fn step(&self) -> Result<(), String> {
         self.done.fetch_add(1, Ordering::Relaxed);
         if self.cancel.load(Ordering::Relaxed) {
             Err("Export cancelled".into())
@@ -36,33 +37,57 @@ impl Progress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
     Shot(usize),
+    /// All shots in their order.
     Project,
+    /// The film as it was edited, or the part of it between its marks.
+    Film,
 }
 
-/// (shot, frame) for every picture in playback order.
-fn frames(p: &Project, range: Range) -> Vec<(usize, u32)> {
+/// A picture to export: a frame of a shot, or one of the film.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Still {
+    Shot(usize, u32),
+    Film(u32),
+}
+
+/// Every picture in playback order.
+fn frames(p: &Project, range: Range) -> Vec<Still> {
     let shots = match range {
         Range::Shot(i) => i..i + 1,
         Range::Project => 0..p.shots.len(),
+        Range::Film => return p.film().range().map(Still::Film).collect(),
     };
-    shots.flat_map(|s| p.shots[s].range().map(move |f| (s, f))).collect()
+    shots.flat_map(|s| p.shots[s].range().map(move |f| Still::Shot(s, f))).collect()
 }
 
 /// Straight-alpha bytes of one frame.
-fn frame_rgba(p: &Project, shot: usize, frame: u32, background: bool) -> Vec<u8> {
-    let mut px = comp::final_px(p, &p.shots[shot], frame, background);
+fn frame_rgba(p: &Project, still: Still, background: bool) -> Vec<u8> {
+    let mut px = match still {
+        Still::Shot(shot, frame) => comp::final_px(p, &p.shots[shot], frame, background),
+        Still::Film(frame) => film::final_px(p, &p.film(), frame, background),
+    };
     px.iter_mut().for_each(|p| *p = unpremultiply(*p));
     px.into_flattened()
 }
 
+/// Lets go of the movies in the film when an export is over.
+pub(crate) struct Movies<'a>(pub &'a Project);
+
+impl Drop for Movies<'_> {
+    fn drop(&mut self) {
+        self.0.movies().iter().for_each(|m| m.close());
+    }
+}
+
 /// How many frames to work out side by side. Looks need a lot of memory for
 /// each of them, and use all processors for one frame anyway.
-fn at_once(p: &Project, most: usize) -> usize {
-    if p.shots.iter().all(|s| comp::is_plain(p, s)) {
+pub(crate) fn at_once(p: &Project, range: Range, most: usize) -> usize {
+    let plain = p.shots.iter().all(|s| comp::is_plain(p, s));
+    if plain && range != Range::Film {
         return most;
     }
     let frame = p.width as usize * p.height as usize * 16;
-    most.min(((1usize << 30) / (frame * 8)).clamp(1, 8))
+    most.min(((1usize << 30) / (frame * if plain { 4 } else { 8 })).clamp(1, 8))
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
@@ -74,8 +99,8 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String>
         .map_err(|e| err(&e))
 }
 
-pub fn export_frame(p: &Project, shot: usize, frame: u32, background: bool, path: &Path) -> Result<(), String> {
-    write_png(path, p.width, p.height, &frame_rgba(p, shot, frame, background))
+pub fn export_frame(p: &Project, still: Still, background: bool, path: &Path) -> Result<(), String> {
+    write_png(path, p.width, p.height, &frame_rgba(p, still, background))
 }
 
 /// Writes `prefix.0001.png`, `prefix.0002.png`, ... into `dir`.
@@ -90,10 +115,11 @@ pub fn export_sequence(
     let list = frames(p, range);
     progress.total.store(list.len() as u32, Ordering::Relaxed);
     let list: Vec<_> = list.into_iter().enumerate().collect();
-    for chunk in list.chunks(at_once(p, list.len()).max(1)) {
-        chunk.par_iter().try_for_each(|(i, (shot, frame))| {
+    let _movies = Movies(p);
+    for chunk in list.chunks(at_once(p, range, list.len()).max(1)) {
+        chunk.par_iter().try_for_each(|(i, still)| {
             let path = dir.join(format!("{prefix}.{:04}.png", i + 1));
-            export_frame(p, *shot, *frame, background, &path)?;
+            export_frame(p, *still, background, &path)?;
             progress.step()
         })?;
     }
@@ -108,8 +134,9 @@ pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -
     let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(f), 10);
     enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
     let delay = image::Delay::from_numer_denom_ms((1000.0 * 100.0 / p.fps) as u32, 100);
-    for (shot, frame) in list {
-        let buf = image::RgbaImage::from_raw(p.width, p.height, frame_rgba(p, shot, frame, true)).unwrap();
+    let _movies = Movies(p);
+    for still in list {
+        let buf = image::RgbaImage::from_raw(p.width, p.height, frame_rgba(p, still, true)).unwrap();
         enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
         progress.step()?;
     }
@@ -125,16 +152,114 @@ const FFMPEG: &[&str] = if cfg!(target_os = "macos") {
 };
 
 fn find_program<'a>(places: &[&'a str]) -> Option<&'a str> {
-    places.iter().copied().find(|program| {
-        let mut cmd = Command::new(program);
+    places.iter().copied().find(|name| {
+        let mut cmd = program(name);
         cmd.arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         cmd.status().is_ok_and(|s| s.success())
     })
 }
 
+/// A program to start, without a window of its own on Windows.
+pub(crate) fn program(name: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(name);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd
+}
+
+/// How to start ffmpeg. Remembered once it was found.
+pub(crate) fn ffmpeg() -> Result<&'static str, String> {
+    static FOUND: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    if let Some(f) = FOUND.get() {
+        return Ok(f);
+    }
+    let f = find_program(FFMPEG).ok_or("ffmpeg is not installed")?;
+    Ok(FOUND.get_or_init(|| f))
+}
+
 /// True if ffmpeg is installed.
 pub fn has_ffmpeg() -> bool {
-    find_program(FFMPEG).is_some()
+    ffmpeg().is_ok()
+}
+
+/// Writes colours down the way players expect them of HD movies.
+const HD: &str = "scale=out_color_matrix=bt709:out_range=tv";
+
+/// How the pictures of a movie are stored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Codec {
+    H264,
+    /// For editing, opaque.
+    ProRes,
+    /// For editing, with see-through parts.
+    ProResAlpha,
+}
+
+/// A movie to be written.
+pub(crate) struct Recording<'a> {
+    pub path: &'a Path,
+    pub size: (u32, u32),
+    pub fps: f32,
+    pub codec: Codec,
+    /// A wave file.
+    pub sound: Option<&'a Path>,
+    /// Pictures to work on at the same time.
+    pub at_once: usize,
+}
+
+impl Recording<'_> {
+    /// Writes `count` pictures. They are made ahead in parallel, and fed to
+    /// ffmpeg in order.
+    pub fn write(&self, count: u32, frame: impl Fn(u32) -> Vec<u8> + Sync, progress: &Progress) -> Result<(), String> {
+        let mut cmd = program(ffmpeg()?);
+        cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"]);
+        cmd.args(["-s", &format!("{}x{}", self.size.0, self.size.1), "-r", &self.fps.to_string(), "-i", "-"]);
+        if let Some(wav) = self.sound {
+            cmd.arg("-i").arg(wav).args(["-map", "0:v", "-map", "1:a"]);
+            let aac = &["-c:a", "aac", "-b:a", "256k"][..];
+            cmd.args(if self.codec == Codec::H264 { aac } else { &["-c:a", "pcm_s16le"][..] });
+        }
+        match self.codec {
+            Codec::H264 => {
+                // H.264 needs even dimensions.
+                cmd.args(["-vf", &format!("pad=ceil(iw/2)*2:ceil(ih/2)*2,{HD}"), "-c:v", "libx264", "-crf", "16"]);
+                cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+            }
+            Codec::ProRes => {
+                cmd.args(["-vf", HD, "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]);
+            }
+            Codec::ProResAlpha => {
+                cmd.args(["-vf", HD, "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
+            }
+        }
+        cmd.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
+        cmd.arg(self.path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+        let mut pipe = child.stdin.take().expect("it is piped");
+        let mut fed = Ok(());
+        let step = self.at_once.max(1) as u32;
+        'feed: for first in (0..count).step_by(step as usize) {
+            let ready: Vec<_> = (first..count.min(first + step)).into_par_iter().map(&frame).collect();
+            for px in ready {
+                if pipe.write_all(&px).is_err() {
+                    break 'feed; // ffmpeg stopped; its own message says why
+                }
+                fed = progress.step();
+                if fed.is_err() {
+                    break 'feed;
+                }
+            }
+        }
+        drop(pipe);
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        fed?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()))
+        }
+    }
 }
 
 /// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension.
@@ -142,63 +267,33 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     let list = frames(p, range);
     progress.total.store(list.len() as u32, Ordering::Relaxed);
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
-    let mut cmd = Command::new(find_program(FFMPEG).ok_or("ffmpeg is not installed")?);
-    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"]).args([
-        "-s",
-        &format!("{}x{}", p.width, p.height),
-        "-r",
-        &p.fps.to_string(),
-        "-i",
-        "-",
-    ]);
     // The sound goes through a temporary file next to the movie.
     let (mix, from) = match range {
         Range::Shot(i) => (Mix::shot(p, i), p.shots[i].range().start as f64 / p.fps as f64),
         Range::Project => (Mix::project(p), 0.0),
+        Range::Film => (Mix::film(p, &p.film()), p.film().range().start as f64 / p.fps as f64),
     };
     let sound = (!mix.is_empty()).then(|| Temporary(path.with_extension("sound.tmp.wav")));
     if let Some(wav) = &sound {
         mix.write_wav(&wav.0, from, list.len() as f64 / p.fps as f64).map_err(|e| format!("Sound: {e}"))?;
-        cmd.arg("-i").arg(&wav.0).args(["-map", "0:v", "-map", "1:a"]);
-        cmd.args(if mov { &["-c:a", "pcm_s16le"][..] } else { &["-c:a", "aac", "-b:a", "256k"][..] });
     }
-    if mov {
-        cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
-    } else {
-        // H.264 needs even dimensions.
-        cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-crf", "16"]);
-        cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    let _movies = Movies(p);
+    // Only a single shot can be laid over something else. A film is a film.
+    let background = !mov || range == Range::Film;
+    let codec = match (mov, range) {
+        (false, _) => Codec::H264,
+        (true, Range::Film) => Codec::ProRes,
+        (true, _) => Codec::ProResAlpha,
+    };
+    Recording {
+        path,
+        size: (p.width, p.height),
+        fps: p.fps,
+        codec,
+        sound: sound.as_ref().map(|s| &*s.0),
+        at_once: at_once(p, range, 8),
     }
-    let mut child = cmd
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
-    let mut pipe = child.stdin.take().unwrap();
-    // Render a few frames ahead in parallel, then feed them in order.
-    let mut fed = Ok(());
-    'feed: for chunk in list.chunks(at_once(p, 8)) {
-        let ready: Vec<_> = chunk.par_iter().map(|(s, f)| frame_rgba(p, *s, *f, !mov)).collect();
-        for px in ready {
-            if pipe.write_all(&px).is_err() {
-                break 'feed; // ffmpeg stopped; its own message says why
-            }
-            fed = progress.step();
-            if fed.is_err() {
-                break 'feed;
-            }
-        }
-    }
-    drop(pipe);
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    fed?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()))
-    }
+    .write(list.len() as u32, |i| frame_rgba(p, list[i as usize], background), progress)
 }
 
 /// A file that is deleted when it is no longer needed.

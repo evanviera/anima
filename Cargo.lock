@@ -129,7 +129,9 @@ name = "anima-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "epaint_default_fonts",
  "flate2",
+ "harfrust",
  "image",
  "lz4_flex",
  "rayon",

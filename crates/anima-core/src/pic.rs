@@ -119,11 +119,18 @@ impl Pic {
 
     /// Half the size. Pixel `(0, 0)` of the result covers `(0..2, 0..2)`.
     pub fn half(&self) -> Pic {
+        self.halved(Outside::Nothing)
+    }
+
+    pub fn halved(&self, outside: Outside) -> Pic {
         let r = self.rect;
         let rect =
             IRect::new(r.x0.div_euclid(2), r.y0.div_euclid(2), (r.x1 + 1).div_euclid(2), (r.y1 + 1).div_euclid(2));
         Pic::from_fn(rect, |x, y| {
-            let p = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| self.at(x * 2 + i, y * 2 + j));
+            let p = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| match outside {
+                Outside::Nothing => self.at(x * 2 + i, y * 2 + j),
+                Outside::Frame => self.at((x * 2 + i).clamp(r.x0, r.x1 - 1), (y * 2 + j).clamp(r.y0, r.y1 - 1)),
+            });
             std::array::from_fn(|c| (p[0][c] + p[1][c] + p[2][c] + p[3][c]) * 0.25)
         })
     }
@@ -209,9 +216,45 @@ fn weights(at: f32, wide: f32, out: &mut [f32; TAPS]) -> (i32, usize) {
     (first, n)
 }
 
+/// What is meant to be around a picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outside {
+    /// Nothing, as around a drawing.
+    Nothing,
+    /// The picture was cut there, as at the edge of a photo or a movie. Its
+    /// colours reach right up to the edge, which is sharp.
+    Frame,
+}
+
+/// Moves weights for places outside of `from..to` to its first or last place.
+fn fold((first, n): (i32, usize), w: &mut [f32; TAPS], from: i32, to: i32) -> (i32, usize) {
+    if first >= from && first + n as i32 <= to {
+        return (first, n);
+    }
+    let (a, b) = (first.clamp(from, to - 1), (first + n as i32 - 1).clamp(from, to - 1));
+    let mut out = [0.0; TAPS];
+    for (i, w) in w[..n].iter().enumerate() {
+        out[((first + i as i32).clamp(a, b) - a) as usize] += w;
+    }
+    *w = out;
+    (a, (b - a + 1) as usize)
+}
+
+/// How much of a pixel is between two edges. `at` is its middle and `k` its
+/// size, in the units of the edges.
+#[inline]
+fn cover(at: f32, k: f32, from: i32, to: i32) -> f32 {
+    let k = k.max(1e-6);
+    ((at - from as f32) / k + 0.5).clamp(0.0, 1.0) * ((to as f32 - at) / k + 0.5).clamp(0.0, 1.0)
+}
+
 /// Moves, scales and turns a picture: `m` takes its positions to those of the
 /// result, which covers `rect`. Outside the picture there is nothing.
 pub fn warp(src: &Pic, m: &Affine, rect: IRect) -> Pic {
+    warp_as(src, m, rect, Outside::Nothing)
+}
+
+pub fn warp_as(src: &Pic, m: &Affine, rect: IRect, outside: Outside) -> Pic {
     let whole = |v: f32| v == v.round() && v.abs() < 1e6;
     if (m.a, m.b, m.c, m.d) == (1.0, 0.0, 0.0, 1.0) && whole(m.e) && whole(m.f) {
         let r = src.rect.translate(m.e as i32, m.f as i32);
@@ -230,14 +273,15 @@ pub fn warp(src: &Pic, m: &Affine, rect: IRect) -> Pic {
     let Some(inv) = m.invert().filter(|i| i.e.is_finite() && i.f.is_finite()) else { return Pic::new(rect) };
     let shrink = (inv.a.hypot(inv.b), inv.c.hypot(inv.d));
     if shrink.0.max(shrink.1) >= 2.0 && src.width() > 1 && src.rect.height() > 1 {
-        return warp(&src.half(), &Affine::scale(2.0, 2.0).then(m), rect);
+        return warp_as(&src.halved(outside), &Affine::scale(2.0, 2.0).then(m), rect, outside);
     }
     if src.rect.is_empty() || m.map_rect(&src.rect).inflate(2).intersect(&rect).is_empty() {
         return Pic::new(rect);
     }
     if inv.b.abs() < 1e-7 && inv.c.abs() < 1e-7 {
-        return warp_straight(src, &inv, rect);
+        return warp_straight(src, &inv, rect, outside);
     }
+    let framed = outside == Outside::Frame;
     let (kx, ky) = (inv.a.hypot(inv.c).max(1.0), inv.b.hypot(inv.d).max(1.0));
     let s = src.rect;
     Pic::from_fn(rect, |x, y| {
@@ -250,8 +294,17 @@ pub fn warp(src: &Pic, m: &Affine, rect: IRect) -> Pic {
             return CLEAR;
         }
         let (mut wx, mut wy) = ([0.0; TAPS], [0.0; TAPS]);
-        let (x0, nx) = weights(px, kx, &mut wx);
-        let (y0, ny) = weights(py, ky, &mut wy);
+        let (mut x0, mut nx) = weights(px, kx, &mut wx);
+        let (mut y0, mut ny) = weights(py, ky, &mut wy);
+        let mut part = 1.0;
+        if framed {
+            part = cover(px, inv.a.hypot(inv.c), s.x0, s.x1) * cover(py, inv.b.hypot(inv.d), s.y0, s.y1);
+            if part <= 0.0 {
+                return CLEAR;
+            }
+            (x0, nx) = fold((x0, nx), &mut wx, s.x0, s.x1);
+            (y0, ny) = fold((y0, ny), &mut wy, s.y0, s.y1);
+        }
         let mut out = CLEAR;
         let inside = x0 >= s.x0 && x0 + nx as i32 <= s.x1;
         for (j, wy) in wy[..ny].iter().enumerate() {
@@ -273,7 +326,12 @@ pub fn warp(src: &Pic, m: &Affine, rect: IRect) -> Pic {
             }
             (0..4).for_each(|c| out[c] += line[c] * wy);
         }
-        bounded(out)
+        let out = bounded(out);
+        if part < 1.0 {
+            out.map(|v| v * part)
+        } else {
+            out
+        }
     })
 }
 
@@ -307,26 +365,34 @@ pub fn blend_at(src: &Pic, x: f32, y: f32) -> Rgba {
 }
 
 /// [`warp`] without turning: one direction after the other.
-fn warp_straight(src: &Pic, inv: &Affine, rect: IRect) -> Pic {
-    let plan = |from: i32, to: i32, k: f32, off: f32| -> Vec<(i32, usize, [f32; TAPS])> {
+fn warp_straight(src: &Pic, inv: &Affine, rect: IRect, outside: Outside) -> Pic {
+    // Where to read, the weights, and how much of the pixel is covered.
+    type Read = (i32, usize, [f32; TAPS], f32);
+    let framed = outside == Outside::Frame;
+    let plan = |(from, to): (i32, i32), k: f32, off: f32, (s0, s1): (i32, i32)| -> Vec<Read> {
         let wide = k.abs().max(1.0);
         let one = |i: i32| {
             let mut w = [0.0; TAPS];
-            let (first, n) = weights((i as f32 + 0.5) * k + off, wide, &mut w);
-            (first, n, w)
+            let at = (i as f32 + 0.5) * k + off;
+            let (mut first, mut n) = weights(at, wide, &mut w);
+            let part = if framed { cover(at, k.abs(), s0, s1) } else { 1.0 };
+            if framed && part > 0.0 {
+                (first, n) = fold((first, n), &mut w, s0, s1);
+            }
+            (first, if part > 0.0 { n } else { 0 }, w, part)
         };
         (from..to).map(one).collect()
     };
-    let across = plan(rect.x0, rect.x1, inv.a, inv.e);
-    let down = plan(rect.y0, rect.y1, inv.d, inv.f);
     let s = src.rect;
+    let across = plan((rect.x0, rect.x1), inv.a, inv.e, (s.x0, s.x1));
+    let down = plan((rect.y0, rect.y1), inv.d, inv.f, (s.y0, s.y1));
     // The rows of the source that are needed, already at their new width.
     let first = down.iter().map(|d| d.0).min().unwrap_or(0).clamp(s.y0, s.y1);
     let last = down.iter().map(|d| d.0 + d.1 as i32).max().unwrap_or(0).clamp(first, s.y1);
     let mut mid = Pic::new(IRect::new(rect.x0, first, rect.x1, last));
     mid.rows(|y, row| {
         let line = src.row(y);
-        for (p, (x0, n, w)) in row.iter_mut().zip(&across) {
+        for (p, (x0, n, w, _)) in row.iter_mut().zip(&across) {
             let (a, b) = (*x0.max(&s.x0), (x0 + *n as i32).min(s.x1));
             if a >= b {
                 continue;
@@ -339,7 +405,7 @@ fn warp_straight(src: &Pic, inv: &Affine, rect: IRect) -> Pic {
     });
     let mut out = Pic::new(rect);
     out.rows(|y, row| {
-        let (y0, n, w) = &down[(y - rect.y0) as usize];
+        let (y0, n, w, part) = &down[(y - rect.y0) as usize];
         for (j, w) in w[..*n].iter().enumerate() {
             let y = y0 + j as i32;
             if y >= first && y < last {
@@ -349,6 +415,14 @@ fn warp_straight(src: &Pic, inv: &Affine, rect: IRect) -> Pic {
             }
         }
         row.iter_mut().for_each(|p| *p = bounded(*p));
+        if framed {
+            for (p, x) in row.iter_mut().zip(&across) {
+                let part = part * x.3;
+                if part < 1.0 {
+                    *p = p.map(|v| v * part);
+                }
+            }
+        }
     });
     out
 }
@@ -437,6 +511,34 @@ pub fn blur_reach(sigma: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_framed_picture_has_sharp_edges_and_full_colour() {
+        // Odd sizes too, turned or not, larger and smaller.
+        for (w, h) in [(8, 6), (41, 27)] {
+            let src = Pic::from_fn(IRect::from_size(w, h), |x, _| [x as f32 / w as f32, 0.5, 0.25, 1.0]);
+            for (k, turn) in [(3.0, 0.0), (0.7, 0.0), (1.3, 0.2), (0.3, 0.0), (0.2, 1.0), (1.0, 0.0)] {
+                let middle = Affine::translate(w as f32 / -2.0, h as f32 / -2.0);
+                let m =
+                    middle.then(&Affine::scale(k, k)).then(&Affine::rotate(turn)).then(&Affine::translate(100.3, 90.6));
+                let out = warp_as(&src, &m, IRect::from_size(200, 180), Outside::Frame);
+                let whole: f32 = out.px.iter().map(|p| p[3]).sum();
+                let want = w as f32 * h as f32 * k * k;
+                assert!(
+                    (whole - want).abs() < want * 0.02 + (w + h) as f32 * k * 0.5,
+                    "{w} {k} {turn}: {whole} {want}"
+                );
+                // As opaque as it is coloured, so there is no dark line around it.
+                for p in out.px.iter().filter(|p| p[3] > 0.01) {
+                    assert!((p[1] / p[3] - 0.5).abs() < 0.01 && (p[2] / p[3] - 0.25).abs() < 0.01, "{k} {turn}: {p:?}");
+                }
+            }
+        }
+        // It fits exactly: nothing is lost at the edges.
+        let src = Pic::filled(IRect::from_size(10, 10), [1.0; 4]);
+        let out = warp_as(&src, &Affine::scale(3.2, 3.2), IRect::from_size(32, 32), Outside::Frame);
+        assert!(out.px.iter().all(|p| p.iter().all(|v| (v - 1.0).abs() < 1e-3)));
+    }
 
     const R: IRect = IRect::new(-20, -10, 60, 50);
 

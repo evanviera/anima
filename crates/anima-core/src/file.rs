@@ -13,6 +13,7 @@ use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose};
 use crate::comp::{Backdrop, File, Kind, Look, Node, Source, Value};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
+use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
 use crate::image::{Image, Px, Tile, TILE_LEN};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::sound::{Clip, Sound};
@@ -21,16 +22,16 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const EXTENSION: &str = "anima";
 const MAGIC: &[u8; 8] = b"ANIMA\x01\r\n";
 const HEADER: u64 = 24;
 /// 1: the first one. 2: sound, and layers that colour in lines. 3: cameras,
-/// groups and looks. Files that do not use these are still written in the
-/// oldest version that can hold them.
-const VERSION: u32 = 3;
+/// groups and looks. 4: the edited film. Files that do not use these are still
+/// written in the oldest version that can hold them.
+const VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -74,6 +75,103 @@ struct Manifest {
     /// Picture files of the looks: (name, offset, length)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<(String, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    movies: Vec<MovieDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media: Vec<SourceDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cuts: Vec<CutDto>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    cut: u32,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// Movies are not part of the file, only where they are and their sound.
+#[derive(Serialize, Deserialize)]
+struct MovieDto {
+    name: String,
+    path: String,
+    size: (u32, u32),
+    fps: f64,
+    seconds: f64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    alpha: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    unsaid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sound: Option<u32>,
+}
+
+/// By place in the lists of shots, clips, pictures and movies.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SourceDto {
+    Shot(u32),
+    Sound(u32),
+    Picture(u32),
+    Movie(u32),
+    Title(Title),
+}
+
+#[derive(Serialize, Deserialize)]
+struct CutDto {
+    name: String,
+    video: Vec<TrackDto>,
+    audio: Vec<TrackDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    markers: Vec<(u32, String, u8)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marks: Option<(u32, u32)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TrackDto {
+    name: String,
+    on: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    locked: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    solo: bool,
+    volume: f32,
+    strips: Vec<StripDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StripDto {
+    #[serde(default, skip_serializing_if = "is_default")]
+    name: String,
+    source: SourceDto,
+    start: u32,
+    len: u32,
+    from: f64,
+    speed: f64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    whole: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    off: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    link: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    tag: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view: Option<KeyedDto<PoseDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opacity: Option<KeyedDto<f32>>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    blend: BlendMode,
+    #[serde(default, skip_serializing_if = "is_default")]
+    bare: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<KeyedDto<f32>>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    silent: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    fade: [u32; 2],
+    #[serde(default, skip_serializing_if = "is_default")]
+    dissolve: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,6 +262,181 @@ fn camera_out(c: &Camera) -> KeyedDto<PoseDto> {
 fn camera_in(d: KeyedDto<PoseDto>) -> Camera {
     keyed_in(d, |[x, y, zoom, turn]| Pose { x, y, zoom, turn }.sane())
 }
+
+/// The files that a project makes use of, in the order they are written.
+#[derive(Default)]
+struct Files<'a> {
+    clips: Vec<&'a Clip>,
+    pictures: Vec<Arc<File>>,
+    movies: Vec<&'a Movie>,
+}
+
+/// The place of an item with this id. If it is new, it is added.
+fn place<T>(list: &mut Vec<T>, same: impl Fn(&T) -> bool, new: impl FnOnce() -> T) -> u32 {
+    list.iter().position(same).unwrap_or_else(|| {
+        list.push(new());
+        list.len() - 1
+    }) as u32
+}
+
+impl<'a> Files<'a> {
+    fn clip(&mut self, c: &'a Clip) -> u32 {
+        place(&mut self.clips, |o| o.id == c.id, || c)
+    }
+
+    fn sounds(&mut self, sounds: &'a [Sound]) -> Vec<SoundDto> {
+        let one =
+            |s: &'a Sound| SoundDto { clip: self.clip(&s.clip), start: s.start, volume: s.volume, muted: s.muted };
+        sounds.iter().map(one).collect()
+    }
+
+    /// None if the shot is gone.
+    fn source(&mut self, p: &Project, s: &'a film::Source) -> Option<SourceDto> {
+        Some(match s {
+            film::Source::Shot(id) => SourceDto::Shot(p.shots.iter().position(|s| s.id == *id)? as u32),
+            film::Source::Sound(c) => SourceDto::Sound(self.clip(c)),
+            film::Source::Picture(f) => SourceDto::Picture(place(&mut self.pictures, |o| o.id == f.id, || f.clone())),
+            film::Source::Movie(m) => SourceDto::Movie(place(&mut self.movies, |o| o.id == m.id, || m)),
+            film::Source::Title(t) => SourceDto::Title(Title::clone(t).sane()),
+        })
+    }
+
+    fn cut(&mut self, p: &Project, c: &'a Cut) -> CutDto {
+        let mut links = Vec::new();
+        let mut track = |t: &'a Track| TrackDto {
+            name: t.name.clone(),
+            on: t.on,
+            locked: t.locked,
+            solo: t.solo,
+            volume: t.volume,
+            strips: t.strips.iter().filter_map(|s| self.strip(p, s, &mut links)).collect(),
+        };
+        CutDto {
+            name: c.name.clone(),
+            video: c.video.iter().map(&mut track).collect(),
+            audio: c.audio.iter().map(&mut track).collect(),
+            markers: c.markers.iter().map(|m| (m.frame, m.name.clone(), m.tag)).collect(),
+            marks: c.marks,
+        }
+    }
+
+    fn strip(&mut self, p: &Project, s: &'a Strip, links: &mut Vec<u64>) -> Option<StripDto> {
+        let number = |k: &Keyed<f32>| (*k != Keyed::new(1.0)).then(|| keyed_out(k, |v| *v));
+        Some(StripDto {
+            name: s.name.clone(),
+            source: self.source(p, &s.source)?,
+            start: s.start,
+            len: s.len,
+            from: s.from,
+            speed: s.speed,
+            whole: s.whole,
+            off: !s.on,
+            link: s.link.map(|l| place(links, |o| *o == l, || l)),
+            tag: s.tag,
+            view: (s.view != Camera::default()).then(|| camera_out(&s.view)),
+            opacity: number(&s.opacity),
+            blend: s.blend,
+            bare: !s.paper,
+            volume: number(&s.volume),
+            silent: s.silent,
+            fade: s.fade,
+            dissolve: s.dissolve,
+        })
+    }
+}
+
+/// The same files, when they are read again.
+struct Read {
+    shots: Vec<u64>,
+    clips: Vec<Arc<Clip>>,
+    pictures: Vec<Arc<File>>,
+    movies: Vec<Arc<Movie>>,
+}
+
+impl Read {
+    fn source(&self, s: SourceDto) -> Option<film::Source> {
+        Some(match s {
+            SourceDto::Shot(i) => film::Source::Shot(*self.shots.get(i as usize)?),
+            SourceDto::Sound(i) => film::Source::Sound(self.clips.get(i as usize)?.clone()),
+            SourceDto::Picture(i) => film::Source::Picture(self.pictures.get(i as usize)?.clone()),
+            SourceDto::Movie(i) => film::Source::Movie(self.movies.get(i as usize)?.clone()),
+            SourceDto::Title(t) => film::Source::Title(Arc::new(t.sane())),
+        })
+    }
+
+    fn cut(&self, d: CutDto) -> Cut {
+        let mut links: HashMap<u32, u64> = HashMap::new();
+        let mut track = |t: TrackDto| {
+            let mut out = Track::new(t.name);
+            (out.on, out.locked, out.solo) = (t.on, t.locked, t.solo);
+            out.volume = or(t.volume, 1.0).clamp(0.0, Track::MAX_VOLUME);
+            // In a damaged file they might overlap.
+            let mut end = 0;
+            for s in t.strips.into_iter().take(MAX_STRIPS) {
+                if let Some(s) = self.strip(s, &mut links).filter(|s| s.start >= end && s.end() <= MAX_FRAME) {
+                    end = s.end();
+                    out.strips.push(Arc::new(s));
+                }
+            }
+            out
+        };
+        let mut out = Cut::new(d.name);
+        let (video, audio): (Vec<_>, Vec<_>) = (
+            d.video.into_iter().take(MAX_TRACKS).map(&mut track).collect(),
+            d.audio.into_iter().take(MAX_TRACKS).map(&mut track).collect(),
+        );
+        if !video.is_empty() {
+            out.video = video;
+        }
+        out.audio = audio;
+        out.marks = d.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
+        for (frame, name, tag) in d.markers.into_iter().take(MAX_STRIPS).filter(|m| m.0 <= MAX_FRAME) {
+            if out.markers.last().is_none_or(|m| m.frame < frame) {
+                out.markers.push(Marker { frame, name, tag });
+            }
+        }
+        out
+    }
+
+    fn strip(&self, s: StripDto, links: &mut HashMap<u32, u64>) -> Option<Strip> {
+        let number = |k: Option<KeyedDto<f32>>, most: f32| match k {
+            Some(k) => keyed_in(k, |v| or(v, 1.0).clamp(0.0, most)),
+            None => Keyed::new(1.0),
+        };
+        let limit = MAX_FRAME as f64;
+        let sane = |v: f64, d: f64| if v.is_finite() { v.clamp(-limit, limit) } else { d };
+        let len = s.len.clamp(1, MAX_FRAME);
+        Some(Strip {
+            name: s.name,
+            from: sane(s.from, 0.0),
+            speed: sane(s.speed, 1.0).clamp(-Strip::MAX_SPEED, Strip::MAX_SPEED),
+            whole: s.whole,
+            on: !s.off,
+            link: s.link.map(|l| *links.entry(l).or_insert_with(crate::doc::new_id)),
+            tag: s.tag,
+            view: s.view.map(camera_in).unwrap_or_default(),
+            opacity: number(s.opacity, 1.0),
+            blend: s.blend,
+            paper: !s.bare,
+            volume: number(s.volume, Track::MAX_VOLUME),
+            silent: s.silent,
+            fade: s.fade.map(|f| f.min(len)),
+            dissolve: s.dissolve.min(MAX_FRAME),
+            ..Strip::new(self.source(s.source)?, s.start.min(MAX_FRAME), len)
+        })
+    }
+}
+
+fn or(v: f32, d: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        d
+    }
+}
+
+const MAX_TRACKS: usize = 1000;
+const MAX_STRIPS: usize = 1 << 18;
 
 fn look_out(l: &Look, groups: &[Group], pictures: &mut Vec<Arc<File>>) -> LookDto {
     let mut value = |v: &Value| match v {
@@ -367,35 +640,22 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
             images.len() as u32 - 1
         })
     };
-    let mut clips: Vec<&Clip> = Vec::new();
-    let mut add_sounds = |sounds: &'_ [Sound]| -> Vec<SoundDto> {
-        let add = |s: &Sound| {
-            let known = clips.iter().position(|c| c.id == s.clip.id);
-            let clip = known.unwrap_or_else(|| {
-                // Borrowed from the project, which outlives this function.
-                clips.push(project_clip(project, s.clip.id));
-                clips.len() - 1
-            });
-            SoundDto { clip: clip as u32, start: s.start, volume: s.volume, muted: s.muted }
-        };
-        sounds.iter().map(add).collect()
-    };
-    let sounds = add_sounds(&project.sounds);
+    let mut files = Files::default();
+    let sounds = files.sounds(&project.sounds);
     let usual = Group::usual();
     let groups = project.groups.len() != usual.len()
         || project.groups.iter().zip(&usual).any(|(a, b)| !a.same_as(b))
         || project.shots.iter().flat_map(|s| &s.layers).any(|l| l.group.is_some())
         || !project.looks.is_empty();
     let newest = groups || project.shots.iter().any(|s| s.camera != Camera::default());
-    let mut pictures = Vec::new();
-    let looks: Vec<LookDto> = project.looks.iter().map(|l| look_out(l, &project.groups, &mut pictures)).collect();
+    let looks: Vec<LookDto> = project.looks.iter().map(|l| look_out(l, &project.groups, &mut files.pictures)).collect();
     let shots: Vec<ShotDto> = project
         .shots
         .iter()
         .map(|s| ShotDto {
             name: s.name.clone(),
             marks: s.marks,
-            sounds: add_sounds(&s.sounds),
+            sounds: files.sounds(&s.sounds),
             camera: (s.camera != Camera::default()).then(|| camera_out(&s.camera)),
             look: s.look.and_then(|id| project.looks.iter().position(|l| l.id == id)).map(|i| i as u32),
             layers: s
@@ -439,6 +699,22 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
                 .collect(),
         })
         .collect();
+    let cuts: Vec<CutDto> = project.cuts.iter().map(|c| files.cut(project, c)).collect();
+    let media: Vec<SourceDto> = project.media.iter().filter_map(|s| files.source(project, s)).collect();
+    let movies: Vec<MovieDto> = std::mem::take(&mut files.movies)
+        .into_iter()
+        .map(|m| MovieDto {
+            name: m.name.clone(),
+            path: m.path.to_string_lossy().into_owned(),
+            size: (m.width, m.height),
+            fps: m.fps,
+            seconds: m.seconds,
+            alpha: m.alpha,
+            unsaid: m.unsaid,
+            sound: m.sound.as_ref().map(|c| files.clip(c)),
+        })
+        .collect();
+    let Files { clips, pictures, .. } = files;
 
     let mut f = BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
     f.write_all(&[0; HEADER as usize])?;
@@ -462,6 +738,7 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
     let colored = shots.iter().flat_map(|s| &s.layers).any(|l| l.coloring.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
+            _ if !cuts.is_empty() || !media.is_empty() => 4,
             (true, _) => 3,
             (_, true) => 2,
             _ => 1,
@@ -482,6 +759,10 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
         }),
         looks,
         pictures,
+        movies,
+        media,
+        cuts,
+        cut: project.cut as u32,
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     f.write_all(&json)?;
@@ -493,17 +774,12 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
     Ok(())
 }
 
-/// The clip with this id.
-fn project_clip(p: &Project, id: u64) -> &Clip {
-    let all = p.sounds.iter().chain(p.shots.iter().flat_map(|s| &s.sounds));
-    all.map(|s| &*s.clip).find(|c| c.id == id).expect("it is in the project")
-}
-
 pub fn load(path: &Path) -> Result<Project, FileError> {
-    parse(&std::fs::read(path)?)
+    parse(&std::fs::read(path)?, path.parent())
 }
 
-fn parse(data: &[u8]) -> Result<Project, FileError> {
+/// `folder` is where movies are looked for that are not where they were.
+fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
     if data.len() < HEADER as usize || &data[..8] != MAGIC {
         return Err(FileError::NotAProject);
     }
@@ -635,6 +911,24 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
         shot.set_layers(layers);
         shots.push(Arc::new(shot));
     }
+    let movie = |d: MovieDto| {
+        // The path may be one of another system.
+        let name = d.path.rsplit(['/', '\\']).next().unwrap_or_default();
+        let path = PathBuf::from(&d.path);
+        let near = folder.map(|f| f.join(name)).filter(|n| !path.is_file() && n.is_file());
+        let sane = |v: f64, d: f64, most: f64| if v.is_finite() && v > 0.0 { v.min(most) } else { d };
+        let size = (d.size.0.min(Project::MAX_SIZE), d.size.1.min(Project::MAX_SIZE));
+        let mut m =
+            Movie::new(d.name, near.unwrap_or(path), size, sane(d.fps, 24.0, 1000.0), sane(d.seconds, 1.0, 1e6));
+        (m.alpha, m.unsaid) = (d.alpha, d.unsaid);
+        m.sound = d.sound.and_then(|i| clips.get(i as usize)).cloned();
+        Arc::new(m)
+    };
+    let movies = m.movies.into_iter().map(movie).collect();
+    let read = Read { shots: shots.iter().map(|s| s.id).collect(), clips, pictures, movies };
+    project.media = m.media.into_iter().filter_map(|s| read.source(s)).collect();
+    project.cuts = m.cuts.into_iter().take(MAX_TRACKS).map(|c| Arc::new(read.cut(c))).collect();
+    project.cut = (m.cut as usize).min(project.cuts.len().saturating_sub(1));
     if !shots.is_empty() {
         project.shots = shots;
     }
@@ -644,6 +938,12 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::Pose;
+
+    fn parse(data: &[u8]) -> Result<Project, FileError> {
+        super::parse(data, None)
+    }
+
     use crate::geom::IRect;
 
     fn project() -> Project {
@@ -888,5 +1188,116 @@ mod tests {
             bad[i] ^= 0x5A;
             let _ = parse(&bad);
         }
+    }
+
+    /// Uses everything version 4 has.
+    fn with_film() -> Project {
+        let mut p = project();
+        let clip = Arc::new(Clip::new("music.flac", vec![4; 90]));
+        let voice = Arc::new(Clip::new("voice.wav", vec![5; 40]));
+        let still = Arc::new(File::new("still.png", vec![6; 30]));
+        let mut movie = Movie::new("m.mp4".into(), "/somewhere/m.mp4".into(), (320, 240), 29.97, 3.5);
+        (movie.alpha, movie.sound) = (true, Some(voice));
+        let movie = Arc::new(movie);
+        let sound = p.add_media(film::Source::Sound(clip.clone()));
+        p.add_media(film::Source::Movie(movie.clone()));
+        p.add_media(film::Source::Picture(Arc::new(File::new("unused.png", vec![7; 20]))));
+        let c = p.film_mut();
+        c.name = "First".into();
+        c.add_track(true);
+        c.audio[0].volume = 0.7;
+        c.audio[0].locked = true;
+        c.markers =
+            vec![Marker { frame: 3, name: "Beat".into(), tag: 2 }, Marker { frame: 9, name: String::new(), tag: 0 }];
+        c.marks = Some((1, 30));
+        let first = c.video[0].strips[0].id;
+        let s = c.strip_mut(first).unwrap();
+        s.view.add_key(0, Pose { x: 3.0, y: 4.0, zoom: 2.0, turn: 5.0 });
+        s.view.add_key(2, Pose::default());
+        (s.fade, s.silent, s.paper, s.blend, s.tag) = ([2, 1], true, false, BlendMode::Multiply, 4);
+        s.link = Some(77);
+        let title = Title { text: "The End\n→".into(), size: 0.2, ..Title::default() };
+        let mut t = film::Strip::new(film::Source::Title(Arc::new(title)), 5, 20);
+        t.opacity.add_key(3, 0.5);
+        let mut m = film::Strip::new(film::Source::Movie(movie), 25, 30);
+        (m.from, m.speed, m.dissolve, m.name, m.on) = (12.5, -0.5, 8, "Mine".into(), false);
+        let mut a = film::Strip::new(sound, 0, 40);
+        a.volume.add_key(1, 0.25);
+        a.link = Some(77);
+        let still = film::Strip::new(film::Source::Picture(still), 60, 10);
+        let at = [film::Place::video(1), film::Place::video(1), film::Place::audio(0), film::Place::video(1)];
+        c.audio[0].locked = false;
+        c.place(at.into_iter().zip([t, m, a, still]).collect(), false);
+        c.audio[0].locked = true;
+        let copy = c.duplicate("Second");
+        p.cuts.push(Arc::new(copy));
+        p.cut = 1;
+        p
+    }
+
+    #[test]
+    fn the_edited_film_is_kept() {
+        let p = with_film();
+        assert_eq!(version(&p, "v4a"), 4);
+        let q = parse(&bytes(&p, "v4b")).unwrap();
+        assert_eq!((q.cuts.len(), q.cut, q.media.len()), (2, 1, 3));
+        for (a, b) in p.cuts.iter().zip(&q.cuts) {
+            assert_eq!((&a.name, &a.markers, a.marks), (&b.name, &b.markers, b.marks));
+            for ((i, t), (j, u)) in a.tracks().zip(b.tracks()) {
+                assert_eq!((i, &t.name, t.on, t.locked, t.volume), (j, &u.name, u.on, u.locked, u.volume));
+                assert_eq!(t.strips.len(), u.strips.len());
+                for (s, t) in t.strips.iter().zip(&u.strips) {
+                    assert_eq!(s.title(&p), t.title(&q));
+                    assert_eq!((s.start, s.len, s.from, s.speed), (t.start, t.len, t.from, t.speed));
+                    assert_eq!((&s.view, &s.opacity, &s.volume), (&t.view, &t.opacity, &t.volume));
+                    assert_eq!((s.whole, s.on, s.tag, s.blend, s.paper), (t.whole, t.on, t.tag, t.blend, t.paper));
+                    assert_eq!((s.silent, s.fade, s.dissolve), (t.silent, t.fade, t.dissolve));
+                    assert_eq!((&s.name, s.link.is_some()), (&t.name, t.link.is_some()));
+                }
+            }
+        }
+        let c = &q.cuts[0];
+        let first = &c.video[0].strips[0];
+        assert_eq!(first.link, c.audio[0].strips[0].link, "still linked");
+        assert_eq!(first.source, film::Source::Shot(q.shots[0].id));
+        let movies = q.movies();
+        assert_eq!((movies.len(), movies[0].width, movies[0].fps, movies[0].alpha), (1, 320, 29.97, true));
+        assert_eq!(movies[0].path, Path::new("/somewhere/m.mp4"));
+        assert_eq!(movies[0].sound.as_ref().unwrap().file(), [5; 40]);
+        assert_eq!(q.media[0], c.audio[0].strips[0].source, "stored once");
+        // Movies are found beside the project when they are gone from their place.
+        let dir = std::env::temp_dir().join(format!("anima-near-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.mp4"), b"x").unwrap();
+        save(&p, &dir.join("p.anima")).unwrap();
+        assert_eq!(load(&dir.join("p.anima")).unwrap().movies()[0].path, dir.join("m.mp4"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_films_never_break_the_rules() {
+        let good = bytes(&with_film(), "v4c");
+        let at = u64::from_le_bytes(good[8..16].try_into().unwrap()) as usize;
+        let mut opened = 0;
+        for i in 0..6000usize {
+            let mut bad = good.clone();
+            let place = at + i.wrapping_mul(7919) % (good.len() - at);
+            bad[place] = b"0123456789-.e\",[]{}nul"[i % 22];
+            let Ok(p) = parse(&bad) else { continue };
+            opened += 1;
+            for c in &p.cuts {
+                assert!(!c.video.is_empty() && p.cut < p.cuts.len());
+                for (_, t) in c.tracks() {
+                    assert!(t.strips.windows(2).all(|w| w[0].end() <= w[1].start));
+                    assert!(t.strips.iter().all(|s| s.len > 0 && s.from.is_finite() && s.speed.is_finite()));
+                }
+            }
+            if i % 60 == 0 && p.width as u64 * p.height as u64 <= 1 << 18 {
+                let m = film::Moment { scale: 0.1, ..film::Moment::new(&p, &p.film(), 8) }.picture();
+                assert!(m.is_some());
+                crate::sound::Mix::film(&p, &p.film());
+            }
+        }
+        assert!(opened > 1000, "{opened}");
     }
 }

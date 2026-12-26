@@ -14,6 +14,7 @@
 //! * [`comp`]    the node compositor
 //! * [`regions`] colouring in between lines from rough strokes
 //! * [`sound`]   sound files and mixing
+//! * [`film`]    the edit: shots, sounds and more cut together on tracks
 //! * [`file`]    the `.anima` project format
 //!
 //! The whole document is structurally shared through `Arc`s, so cloning a
@@ -31,6 +32,7 @@ pub mod doc;
 pub mod export;
 pub mod file;
 pub mod fill;
+pub mod film;
 pub mod geom;
 pub mod history;
 pub mod image;

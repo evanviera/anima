@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::files::{Pick, PickKind};
 use crate::prefs::NewProject;
 use crate::{presets, shortcuts, theme, timing};
-use anima_core::export::{self, Progress, Range};
+use anima_core::export::{self, Progress, Range, Still};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
 use std::path::PathBuf;
@@ -332,7 +332,7 @@ fn start_export(app: &mut App, format: Format, whole: bool, background: bool) {
                     Format::Png => export::export_sequence(&project, range, background, &path, &name, &progress),
                     Format::Mp4 | Format::Mov => export::export_movie(&project, range, &path, &progress),
                     Format::Gif => export::export_gif(&project, range, &path, &progress),
-                    Format::Frame => export::export_frame(&project, s, frame, background, &path),
+                    Format::Frame => export::export_frame(&project, Still::Shot(s, frame), background, &path),
                 };
                 Box::new(move |app| match r {
                     Ok(()) => app.toast(format!("Exported to {}", path.display())),

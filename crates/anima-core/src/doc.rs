@@ -14,6 +14,7 @@
 use crate::blend::BlendMode;
 use crate::camera::{self, Camera};
 use crate::comp::Look;
+use crate::film::Cut;
 use crate::geom::IRect;
 use crate::image::{Image, TILE};
 use crate::regions;
@@ -922,6 +923,12 @@ pub struct Project {
     pub sounds: Vec<Sound>,
     pub groups: Vec<Group>,
     pub looks: Vec<Arc<Look>>,
+    /// Versions of the film. None as long as it is just all shots in a row.
+    pub cuts: Vec<Arc<Cut>>,
+    /// The version that is being worked on.
+    pub cut: usize,
+    /// Files that were imported for the film.
+    pub media: Vec<crate::film::Source>,
 }
 
 impl Project {
@@ -938,6 +945,9 @@ impl Project {
             sounds: Vec::new(),
             groups: Group::usual(),
             looks: Vec::new(),
+            cuts: Vec::new(),
+            cut: 0,
+            media: Vec::new(),
         }
     }
 
@@ -1028,6 +1038,9 @@ impl Project {
             tail.look = Some(own.id);
             self.looks.push(Arc::new(own));
         }
+        for cut in &mut self.cuts {
+            Arc::make_mut(cut).shot_was_split(self.shots[idx].id, frame, tail.id);
+        }
         self.shots.insert(idx + 1, Arc::new(tail));
         true
     }
@@ -1038,7 +1051,8 @@ impl Project {
     }
 
     pub fn remove_shot(&mut self, idx: usize) {
-        self.shots.remove(idx);
+        let gone = self.shots.remove(idx).id;
+        self.cuts.iter_mut().for_each(|c| Arc::make_mut(c).forget_shot(gone));
         if self.shots.is_empty() {
             self.shots.push(Arc::new(Shot::new("Shot 010")));
         }
