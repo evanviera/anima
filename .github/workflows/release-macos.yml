@@ -132,6 +132,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v7
         with:
           name: Anima-macOS-signed
@@ -144,9 +148,9 @@ jobs:
           TAG: v${{ needs.check.outputs.version }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --target "$GITHUB_SHA"
+            gh release edit "$TAG" --target "$GITHUB_SHA" --notes-file release-notes.md
           else
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Anima ${TAG#v}" --generate-notes
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Anima ${TAG#v}" --notes-file release-notes.md
           fi
           gh release upload "$TAG" dist/*.dmg dist/*-update.zip dist/update.json dist/update.sig --clobber
           echo "The draft is under Releases. Publish it there when you are happy with it." >> "$GITHUB_STEP_SUMMARY"

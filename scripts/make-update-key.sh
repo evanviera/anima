@@ -34,7 +34,7 @@ on run argv
   if item 2 of argv is "" then
     return POSIX path of (choose file name with prompt question default name (item 1 of argv))
   end if
-  return POSIX path of (choose file name with prompt question default name (item 1 of argv) default location (POSIX file (item 2 of argv)))
+  return POSIX path of (choose file name with prompt question default name (item 1 of argv) default location ((POSIX file (item 2 of argv)) as alias))
 end run
 SCRIPT
 }
@@ -53,7 +53,8 @@ for v in /Volumes/*[Ss]ign*; do
   if [ -d "$v" ]; then volume=$v; break; fi
 done
 if [ -z "$file" ] && [ -n "$volume" ]; then
-  file=$(find "$volume" -maxdepth 5 -name "$name" 2>/dev/null | head -1)
+  # There are always folders that it may not look into.
+  file=$({ find "$volume" -maxdepth 5 -name "$name" 2>/dev/null || true; } | head -1)
 fi
 if [ -n "$file" ] && [ -e "$file" ] && ! $new; then
   [ -n "$(key_in "$file")" ] || fail "there is no update key in $file."
