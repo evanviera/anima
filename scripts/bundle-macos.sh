@@ -22,6 +22,7 @@ cat > "$app/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Anima records your voice into the film when you press the record button.</string>
 </dict>
 </plist>
 PLIST

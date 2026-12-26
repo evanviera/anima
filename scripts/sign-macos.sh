@@ -69,7 +69,17 @@ echo "== The app"
 ditto -x -k "$zip" "$work/image"
 app=$work/image/Anima.app
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
-sign --options runtime "$app"
+# Without this the system keeps the microphone from a signed app.
+cat > "$work/entitlements.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>
+PLIST
+sign --options runtime --entitlements "$work/entitlements.plist" "$app"
 codesign --verify --strict --verbose=2 "$app"
 if $notarize; then
   ditto -c -k --keepParent "$app" "$work/Anima.zip"
