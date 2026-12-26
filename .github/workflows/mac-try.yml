@@ -46,9 +46,23 @@ jobs:
           sleep 25; shot start; alive started
           quit_key; alive "quit with nothing unsaved"; ls -R home || true
           kill $pid 2>/dev/null || true
+          cat > drag.swift <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+          func at(_ k: Double) -> CGPoint { CGPoint(x: 150 + 400 * k, y: 230 + 70 * sin(k * 9)) }
+          func send(_ t: CGEventType, _ p: CGPoint) {
+            CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(12000)
+          }
+          send(.mouseMoved, at(0)); usleep(300000); send(.leftMouseDown, at(0))
+          for i in 1...80 { send(.leftMouseDragged, at(Double(i) / 80)) }
+          send(.leftMouseUp, at(1))
+          SWIFT
+          swiftc -o drag drag.swift
           echo "=== something unsaved"
           $app > log2.txt 2>&1 & pid=$!
           sleep 15; tell 'set frontmost of (first process whose unix id is '$pid') to true'; sleep 1
+          ./drag; sleep 1; shot stroke
           tell 'keystroke "n"'; sleep 1; tell 'keystroke "d"'; sleep 2; shot dirty
           quit_key; shot asked; alive "quit with unsaved work"
           osascript -e 'ignoring application responses' -e 'tell application id "app.anima.Anima" to quit' -e 'end ignoring' || true
