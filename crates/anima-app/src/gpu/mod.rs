@@ -110,7 +110,10 @@ struct Target {
     size: (u32, u32),
     /// The canvas itself, then one more per open folder.
     levels: Vec<Level>,
-    backdrop: Level,
+    /// A copy of each level for blend modes to read. One would be enough if
+    /// all drivers kept the order of copies and draws; Mesa 23's software
+    /// renderer only does where one depends on the result of the other.
+    backdrops: Vec<Level>,
     view_bind: wgpu::BindGroup,
 }
 
@@ -389,7 +392,7 @@ impl CanvasGpu {
             ],
         });
         queue.write_buffer(&self.canvas_uniform, 0, bytemuck::bytes_of(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
-        self.target = Some(Target { size, levels: vec![canvas], backdrop, view_bind });
+        self.target = Some(Target { size, levels: vec![canvas], backdrops: vec![backdrop], view_bind });
     }
 
     /// Brings the canvas texture up to date with `job`.
@@ -536,8 +539,10 @@ impl CanvasGpu {
 
         let size = (job.width, job.height);
         while self.target.as_ref().unwrap().levels.len() <= passes.iter().map(|p| p.level).max().unwrap_or(0) {
-            let level = self.level(device, size);
-            self.target.as_mut().unwrap().levels.push(level);
+            let (level, backdrop) = (self.level(device, size), self.level(device, size));
+            let target = self.target.as_mut().unwrap();
+            target.levels.push(level);
+            target.backdrops.push(backdrop);
         }
 
         let target = self.target.as_ref().unwrap();
@@ -560,7 +565,7 @@ impl CanvasGpu {
             let level = &target.levels[p.level];
             match p.start {
                 Start::CopyParent => copy(encoder, &target.levels[p.level - 1], level),
-                Start::CopyBackdrop => copy(encoder, level, &target.backdrop),
+                Start::CopyBackdrop => copy(encoder, level, &target.backdrops[p.level]),
                 _ => {}
             }
             let load = match p.start {
@@ -604,7 +609,7 @@ impl CanvasGpu {
                     &[],
                 );
                 match d.pipe {
-                    Pipe::Blend => pass.set_bind_group(2, &target.backdrop.bind, &[]),
+                    Pipe::Blend => pass.set_bind_group(2, &target.backdrops[p.level].bind, &[]),
                     Pipe::Fade => {
                         let k = d.fade as f64;
                         pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
