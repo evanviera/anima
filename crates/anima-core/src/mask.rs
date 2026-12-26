@@ -1,6 +1,6 @@
 //! Dense 8-bit masks: selections and fill results.
 
-use crate::geom::IRect;
+use crate::geom::{Affine, IRect};
 use crate::image::{tile_rect, Image, TILE};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +100,25 @@ impl Mask {
         m
     }
 
+    /// The same area on a sheet of paper that `m` leads to.
+    pub fn moved(&self, m: &Affine, clip: IRect) -> Mask {
+        let from = self.bounds();
+        let Some(back) = m.invert().filter(|_| !from.is_empty()) else { return Mask::new(IRect::new(0, 0, 0, 0)) };
+        let mut out = Mask::new(m.map_rect(&from.inflate(1)).intersect(&clip));
+        let (r, w) = (out.rect, out.rect.width().max(1) as usize);
+        for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
+            for (x, d) in row.iter_mut().enumerate() {
+                let p = back.apply((r.x0 + x as i32) as f32 + 0.5, (r.y0 + y as i32) as f32 + 0.5);
+                let (x, y) = (p.0 - 0.5, p.1 - 0.5);
+                let (ix, iy, ax, ay) = (x.floor() as i32, y.floor() as i32, x - x.floor(), y - y.floor());
+                let at = |x, y| self.get(ix + x, iy + y) as f32;
+                let (a, b) = (at(0, 0) * (1.0 - ax) + at(1, 0) * ax, at(0, 1) * (1.0 - ax) + at(1, 1) * ax);
+                *d = (a * (1.0 - ay) + b * ay + 0.5) as u8;
+            }
+        }
+        out
+    }
+
     /// Splits `img` into (selected part, remainder).
     pub fn cut(&self, img: &Image) -> (Image, Image) {
         let area = img.tile_bounds();
@@ -132,6 +151,20 @@ mod tests {
         assert_eq!(m.rect, m.bounds(), "no larger than needed");
         let half = Mask::polygon(IRect::from_size(4, 4), &[(0.5, 0.0), (3.0, 0.0), (3.0, 4.0), (0.5, 4.0)]);
         assert_eq!(half.get(0, 1), 128);
+    }
+
+    #[test]
+    fn a_mask_can_be_moved_to_another_sheet() {
+        let clip = IRect::from_size(200, 200);
+        let m = Mask::full(IRect::new(10, 20, 30, 50));
+        assert_eq!(m.moved(&Affine::translate(7.0, -5.0), clip).bounds(), IRect::new(17, 15, 37, 45));
+        let turn = Affine::rotate(std::f32::consts::FRAC_PI_2).then(&Affine::translate(100.0, 0.0));
+        let turned = m.moved(&turn, clip);
+        assert_eq!((turned.get(60, 20), turned.get(60, 35)), (255, 0));
+        assert_eq!(turned.moved(&turn.invert().unwrap(), clip).get(20, 30), 255);
+        let big = m.moved(&Affine::scale(3.0, 3.0), clip);
+        assert_eq!((big.get(60, 100), big.get(20, 100)), (255, 0));
+        assert!(m.moved(&Affine::scale(0.0, 1.0), clip).is_empty());
     }
 
     #[test]

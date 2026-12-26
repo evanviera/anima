@@ -30,6 +30,7 @@ mod repeat;
 mod rough;
 mod shortcuts;
 mod sounds;
+mod spaces;
 mod swap;
 mod tablet;
 mod theme;

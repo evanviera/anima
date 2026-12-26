@@ -17,7 +17,7 @@ use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
 use crate::preview::Preview;
-use crate::repeat::Action;
+use crate::repeat::{Action, Spot};
 use crate::rough::{Altered, Hold};
 use crate::swap::{self, Swap};
 use crate::theme::{self, Icon};
@@ -120,6 +120,10 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn spot(&self) -> Spot {
+        Spot(self.layer, self.frame)
+    }
+
     /// Puts a changed picture in its place.
     pub fn put(&self, shot: &mut Shot, image: Arc<Image>) {
         let l = shot.layer_mut(self.layer);
@@ -464,6 +468,9 @@ impl App {
         if !self.shot().shown(layer) {
             return Err(format!("“{}” is hidden", l.name));
         }
+        if self.place_of(layer).is_some_and(|m| m.invert().is_none()) {
+            return Err(format!("“{}” is scaled down to nothing here", l.name));
+        }
         if l.coloring.is_some() {
             // Marks belong to the lines they are painted on: they count from
             // the frame on where these lines appear.
@@ -506,6 +513,8 @@ impl App {
     fn selectable(&self) -> IRect {
         let drawing = self.layer().resolve(self.cursor.frame).map(|i| self.layer().instances[i].image.tile_bounds());
         let stage = self.project.stage(self.shot());
+        let back = self.place_of(self.cursor.layer).and_then(|m| m.invert());
+        let stage = back.map_or(stage, |m| m.map_rect(&stage).intersect(&self.project.sheet()));
         drawing.map_or(stage, |d| stage.union(&d))
     }
 

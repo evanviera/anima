@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Placement {
-    pos: (f32, f32),
-    scale: (f32, f32),
-    rot: f32,
+    /// Where the pivot is.
+    pub pos: (f32, f32),
+    pub scale: (f32, f32),
+    /// Radians, clockwise.
+    pub rot: f32,
 }
 
 /// A box with handles around something that can be moved, turned and scaled.
@@ -23,6 +25,8 @@ pub struct Placement {
 pub struct Rig {
     /// Where it was to begin with.
     pub bounds: IRect,
+    /// The point there that it is scaled and turned around.
+    pub pivot: (f32, f32),
     pub place: Placement,
 }
 
@@ -34,6 +38,15 @@ struct Piece {
     lifted: Arc<Image>,
     preview: Arc<Image>,
     composed: Arc<Image>,
+    /// From here to the current layer and back, if they lie differently.
+    ways: Option<(Affine, Affine)>,
+}
+
+impl Piece {
+    /// What a move on the current layer is on this one.
+    fn matrix(&self, m: &Affine) -> Affine {
+        self.ways.map_or(*m, |(there, back)| there.then(m).then(&back))
+    }
 }
 
 /// Lifted pixels, from all selected layers. They move together.
@@ -71,6 +84,8 @@ pub struct Grab {
     part: Part,
     start: Placement,
     at: (f32, f32),
+    /// From the pointer to the handle.
+    off: (f32, f32),
 }
 
 const HANDLES: [(f32, f32); 8] =
@@ -78,16 +93,16 @@ const HANDLES: [(f32, f32); 8] =
 
 impl Rig {
     pub fn new(bounds: IRect) -> Rig {
-        let pos = ((bounds.x0 + bounds.x1) as f32 / 2.0, (bounds.y0 + bounds.y1) as f32 / 2.0);
-        Rig { bounds, place: Placement { pos, scale: (1.0, 1.0), rot: 0.0 } }
+        let pos = middle(&bounds);
+        Rig { bounds, pivot: pos, place: Placement { pos, scale: (1.0, 1.0), rot: 0.0 } }
     }
 
     fn center(&self) -> (f32, f32) {
-        ((self.bounds.x0 + self.bounds.x1) as f32 / 2.0, (self.bounds.y0 + self.bounds.y1) as f32 / 2.0)
+        middle(&self.bounds)
     }
 
     pub fn matrix(&self) -> Affine {
-        let (c, p) = (self.center(), self.place);
+        let (c, p) = (self.pivot, self.place);
         Affine::translate(-c.0, -c.1)
             .then(&Affine::scale(p.scale.0, p.scale.1))
             .then(&Affine::rotate(p.rot))
@@ -96,10 +111,15 @@ impl Rig {
 
     /// Handle position on screen.
     fn handle(&self, h: (f32, f32), view: &Affine) -> Pos2 {
-        let c = self.center();
-        let (hw, hh) = (self.bounds.width() as f32 / 2.0, self.bounds.height() as f32 / 2.0);
-        let p = self.matrix().then(view).apply(c.0 + h.0 * hw, c.1 + h.1 * hh);
+        let at = self.on_edge(h);
+        let p = self.matrix().then(view).apply(at.0, at.1);
         pos2(p.0, p.1)
+    }
+
+    /// Where a handle was to begin with.
+    fn on_edge(&self, h: (f32, f32)) -> (f32, f32) {
+        let c = self.center();
+        (c.0 + h.0 * self.bounds.width() as f32 / 2.0, c.1 + h.1 * self.bounds.height() as f32 / 2.0)
     }
 
     fn part_at(&self, p: Pos2, view: &Affine) -> Part {
@@ -133,12 +153,21 @@ impl Rig {
     }
 
     pub fn grab(&self, screen: Pos2, at: (f32, f32), view: &Affine) -> Grab {
-        Grab { part: self.part_at(screen, view), start: self.place, at }
+        let part = self.part_at(screen, view);
+        let off = match part {
+            Part::Scale(x, y) => {
+                let on = self.on_edge((x, y));
+                let to = self.matrix().apply(on.0, on.1);
+                (to.0 - at.0, to.1 - at.1)
+            }
+            _ => (0.0, 0.0),
+        };
+        Grab { part, start: self.place, at, off }
     }
 
     /// To move the box, wherever it was grabbed.
     pub fn grab_whole(&self, at: (f32, f32)) -> Grab {
-        Grab { part: Part::Move, start: self.place, at }
+        Grab { part: Part::Move, start: self.place, at, off: (0.0, 0.0) }
     }
 
     pub fn cursor(&self, p: Pos2, view: &Affine) -> CursorIcon {
@@ -159,8 +188,9 @@ impl Rig {
         }
     }
 
-    /// Where the box goes when what was grabbed is dragged to `at`.
-    pub fn dragged(&self, g: &Grab, at: (f32, f32), shift: bool, alt: bool) -> Placement {
+    /// Where the box goes when what was grabbed is dragged to `at`. Scaling
+    /// leaves the pivot where it is, or else the opposite edge.
+    pub fn dragged(&self, g: &Grab, at: (f32, f32), shift: bool, by_pivot: bool) -> Placement {
         let s = g.start;
         let mut place = s;
         match g.part {
@@ -184,15 +214,19 @@ impl Rig {
                 }
             }
             Part::Scale(hx, hy) => {
+                let at = (at.0 + g.off.0, at.1 + g.off.1);
                 let (w, h) = (self.bounds.width() as f32, self.bounds.height() as f32);
                 let rot = Affine::rotate(s.rot);
                 let back = Affine::rotate(-s.rot);
-                // The opposite edge stays put, or the centre with Alt.
-                let anchor = if alt { (0.0, 0.0) } else { (-hx * w / 2.0, -hy * h / 2.0) };
+                let from_pivot = |p: (f32, f32)| (p.0 - self.pivot.0, p.1 - self.pivot.1);
+                let anchor = if by_pivot { (0.0, 0.0) } else { from_pivot(self.on_edge((-hx, -hy))) };
+                let handle = from_pivot(self.on_edge((hx, hy)));
+                // From what stays to the handle. A handle that is right there
+                // cannot scale anything.
+                let span = (handle.0 - anchor.0, handle.1 - anchor.1);
                 let a = rot.apply(anchor.0 * s.scale.0, anchor.1 * s.scale.1);
                 let world = (s.pos.0 + a.0, s.pos.1 + a.1);
                 let v = back.apply(at.0 - world.0, at.1 - world.1);
-                let span = if alt { 0.5 } else { 1.0 };
                 let limit = |v: f32, size: f32| {
                     let min = 1.0 / size.max(1.0);
                     if v.abs() < min {
@@ -201,11 +235,11 @@ impl Rig {
                         v
                     }
                 };
-                if hx != 0.0 {
-                    place.scale.0 = limit(v.0 / (hx * w * span), w);
+                if hx != 0.0 && span.0.abs() > 0.5 {
+                    place.scale.0 = limit(v.0 / span.0, w);
                 }
-                if hy != 0.0 {
-                    place.scale.1 = limit(v.1 / (hy * h * span), h);
+                if hy != 0.0 && span.1.abs() > 0.5 {
+                    place.scale.1 = limit(v.1 / span.1, h);
                 }
                 if shift {
                     let (kx, ky) = ((place.scale.0 / s.scale.0).abs(), (place.scale.1 / s.scale.1).abs());
@@ -235,10 +269,15 @@ impl Rig {
             let r = Rect::from_center_size(self.handle(h, view), Vec2::splat(8.0));
             painter.rect(r, 1.5, Color32::WHITE, Stroke::new(1.0, theme::ACCENT_DIM), egui::StrokeKind::Outside);
         }
-        let c = self.handle((0.0, 0.0), view);
+        let c = view.apply(self.place.pos.0, self.place.pos.1);
+        let c = pos2(c.0, c.1);
         painter.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], (1.0, theme::ACCENT));
         painter.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], (1.0, theme::ACCENT));
     }
+}
+
+fn middle(r: &IRect) -> (f32, f32) {
+    ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
 }
 
 impl Float {
@@ -270,7 +309,7 @@ impl Float {
     fn refresh(&mut self) {
         let (m, clip) = (self.rig.matrix(), self.clip);
         self.pieces.par_iter_mut().for_each(|p| {
-            p.preview = Arc::new(transform(&p.lifted, &m, clip));
+            p.preview = Arc::new(transform(&p.lifted, &p.matrix(&m), clip));
             p.composed = Arc::new(paste(&p.rest, &p.preview));
         });
     }
@@ -281,8 +320,8 @@ impl Float {
     }
 
     /// The moved pixels of each layer.
-    pub fn previews(&self) -> impl Iterator<Item = &Arc<Image>> {
-        self.pieces.iter().map(|p| &p.preview)
+    pub fn previews(&self) -> impl Iterator<Item = (usize, &Arc<Image>)> {
+        self.pieces.iter().map(|p| (p.target.layer, &p.preview))
     }
 }
 
@@ -299,8 +338,10 @@ impl App {
     fn lift(&mut self, parts: Vec<(Target, Arc<Image>, Arc<Image>)>, pasted: bool) {
         let of = parts.iter().map(|p| p.0.clone()).collect();
         let parts = parts.into_iter().filter(|p| !p.2.content_bounds().is_empty());
+        let current = self.cursor.layer;
         let pieces: Vec<Piece> = parts
             .map(|(target, rest, lifted)| Piece {
+                ways: self.between(target.layer, current).zip(self.between(current, target.layer)),
                 composed: target.image.clone(),
                 preview: lifted.clone(),
                 target,
@@ -308,7 +349,11 @@ impl App {
                 lifted,
             })
             .collect();
-        let Some(bounds) = pieces.iter().map(|p| p.lifted.content_bounds()).reduce(|a, b| a.union(&b)) else { return };
+        let bounds = |p: &Piece| {
+            let r = p.lifted.content_bounds();
+            p.ways.map_or(r, |(m, _)| m.map_rect(&r))
+        };
+        let Some(bounds) = pieces.iter().map(bounds).reduce(|a, b| a.union(&b)) else { return };
         let mut f = Float {
             of,
             pieces,
@@ -357,9 +402,9 @@ impl App {
             return;
         }
         self.canvas.float = None;
-        let mask = self.selection.as_ref().map(|s| s.mask.clone());
+        let masks = self.masks(None);
         let parts = targets.into_par_iter().map(|t| {
-            let (lifted, rest) = match &mask {
+            let (lifted, rest) = match &masks.on(t.layer) {
                 Some(m) => m.cut(&t.image),
                 None => ((*t.image).clone(), Image::new()),
             };
@@ -427,20 +472,19 @@ impl App {
                 })
                 .collect();
             let keep = self.timeline.range.clone();
-            let (mask, clip) = (f.selection.clone(), f.clip);
+            let (masks, clip, current) = (self.masks(f.selection.clone()), f.clip, self.cursor.layer);
+            let ways: Vec<Affine> = chosen.iter().map(|(i, _)| self.seen_from_layer(&matrix, current, *i)).collect();
             self.edit_shot("Transform drawings", |s, _| {
                 // Drawings that are used twice stay the same drawing.
-                let mut images: HashMap<u64, Arc<Image>> = HashMap::new();
-                for (i, r) in &chosen {
-                    images.extend(s.layers[*i].instances[r.clone()].iter().map(|i| (i.image.rev(), i.image.clone())));
-                }
-                images.par_iter_mut().for_each(|(_, image)| {
-                    *image = Arc::new(transform_drawing(image, mask.as_deref(), &matrix, clip));
-                });
-                for (i, r) in chosen {
-                    for d in &mut s.layer_mut(i).instances[r] {
-                        d.image = images[&d.image.rev()].clone();
-                    }
+                for ((i, r), way) in chosen.into_iter().zip(ways) {
+                    let list = &mut s.layer_mut(i).instances[r];
+                    let mut images: HashMap<u64, Arc<Image>> =
+                        list.iter().map(|i| (i.image.rev(), i.image.clone())).collect();
+                    let mask = masks.on(i);
+                    images.par_iter_mut().for_each(|(_, image)| {
+                        *image = Arc::new(transform_drawing(image, mask.as_deref(), &way, clip));
+                    });
+                    list.iter_mut().for_each(|d| d.image = images[&d.image.rev()].clone());
                 }
             });
             self.timeline.range = keep;
@@ -506,6 +550,7 @@ mod tests {
             lifted: image.clone(),
             preview: image.clone(),
             composed: image.clone(),
+            ways: None,
         };
         Float {
             of: Vec::new(),

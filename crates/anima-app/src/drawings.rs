@@ -3,8 +3,9 @@
 
 use crate::app::{App, Clip, Row};
 use crate::commands::Cmd;
-use anima_core::transform::paste;
+use anima_core::transform::{paste, transform};
 use anima_core::{Image, Instance, Layer, Mark, Timing};
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -164,15 +165,24 @@ impl App {
 
     // ---- Clipboard ----------------------------------------------------------
 
+    /// A picture from one layer as it lies on the current one.
+    fn brought(&self, image: &Arc<Image>, from: usize) -> Arc<Image> {
+        match self.between(from, self.cursor.layer) {
+            Some(way) => Arc::new(transform(image, &way, self.project.sheet())),
+            None => image.clone(),
+        }
+    }
+
     /// The selected area of all selected layers, as one picture.
     fn selected_pixels(&self) -> Option<Arc<Image>> {
         let parts: Vec<Arc<Image>> = match self.canvas.float.as_ref().filter(|f| f.touched) {
-            Some(f) => f.previews().cloned().collect(),
+            Some(f) => f.previews().map(|(i, image)| self.brought(image, i)).collect(),
             None => {
-                let mask = &self.selection.as_ref()?.mask;
+                let masks = self.selection.as_ref().map(|_| self.masks(None))?;
                 let shown = |i: usize| {
                     let l = &self.shot().layers[i];
-                    l.resolve(self.cursor.frame).map(|d| Arc::new(mask.cut(&l.instances[d].image).0))
+                    let image = &l.instances[l.resolve(self.cursor.frame)?].image;
+                    Some(self.brought(&Arc::new(masks.on(i)?.cut(image).0), i))
                 };
                 self.drawn().into_iter().filter_map(shown).collect()
             }
@@ -223,10 +233,12 @@ impl App {
             return;
         }
         let list = self.paintable();
-        let mask = self.selection.as_ref().map(|s| s.mask.clone());
+        let masks = self.masks(None);
+        let on: HashMap<u64, _> = list.iter().map(|i| (self.shot().layers[*i].id, masks.on(*i))).collect();
         self.edit_chosen(label, &list, App::seen_on, |l, r| {
+            let mask = on.get(&l.id).and_then(|m| m.as_ref());
             for i in &mut l.instances[r] {
-                i.image = Arc::new(mask.as_ref().map_or_else(Image::new, |m| m.cut(&i.image).1));
+                i.image = Arc::new(mask.map_or_else(Image::new, |m| m.cut(&i.image).1));
             }
         });
     }

@@ -667,6 +667,15 @@ pub fn place(layers: &[Arc<Layer>], idx: usize, frame: u32) -> Option<Affine> {
     m.filter(|m| !same_place(m, &Affine::IDENTITY))
 }
 
+/// The layers with everything where it was drawn, and nothing fading.
+pub fn at_home(layers: &[Arc<Layer>]) -> Vec<Arc<Layer>> {
+    let home = |l: &Arc<Layer>| match l.motion.is_still() {
+        true => l.clone(),
+        false => Arc::new(Layer { motion: Motion::default(), ..Layer::clone(l) }),
+    };
+    layers.iter().map(home).collect()
+}
+
 /// Whether a layer is ever seen anywhere else than where it was drawn.
 pub fn moves(layers: &[Arc<Layer>], idx: usize) -> bool {
     !of(layers, idx).stays() || parent(layers, idx).is_some_and(|p| moves(layers, p))

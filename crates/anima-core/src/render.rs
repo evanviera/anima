@@ -422,6 +422,35 @@ pub fn sample(steps: &[Step], x: i32, y: i32, paper: Option<[u8; 3]>) -> Px {
     stack[0].0.map(to_u8)
 }
 
+/// The topmost layer with paint within `reach` pixels of a point.
+pub fn layer_at(steps: &[Step], x: f32, y: f32, reach: i32) -> Option<usize> {
+    let mut found = None;
+    let mut places = vec![Some(Affine::IDENTITY)];
+    for s in steps {
+        let now = places[places.len() - 1];
+        match s {
+            Step::Push { place, .. } => {
+                let back = place.map_or(Some(Affine::IDENTITY), |m| m.invert());
+                places.push(now.zip(back).map(|(a, b)| a.then(&b)));
+            }
+            Step::Pop { .. } => _ = places.pop(),
+            Step::Draw { layer, image, .. } => {
+                let paint = |m: Affine| {
+                    let hit = |(dx, dy)| {
+                        let p = m.apply(x.floor() + 0.5 + dx as f32, y.floor() + 0.5 + dy as f32);
+                        image.get(p.0.floor() as i32, p.1.floor() as i32)[3] > 40
+                    };
+                    (-reach..=reach).any(|dy| (-reach..=reach).any(|dx| hit((dx, dy))))
+                };
+                if now.is_some_and(paint) {
+                    found = Some(*layer);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Blends one colour onto another. Erasing reveals `floor`.
 fn put(low: [f32; 4], top: [f32; 4], blend: BlendMode, atop: bool, floor: [f32; 4]) -> [f32; 4] {
     let out = over(low, top, blend, atop);
@@ -689,6 +718,20 @@ mod tests {
         assert_eq!(area(IRect::new(-10, 0, 100, 100)), canvas);
         assert_eq!(area(IRect::new(190, 10, 230, 90)), IRect::new(0, -7, 230, 108));
         assert_eq!(thumbnail_area(&Image::default(), canvas), canvas);
+    }
+
+    #[test]
+    fn the_layer_under_a_point_is_found_where_it_was_moved_to() {
+        let mut p = Project::new("p", 100, 100, 24.0);
+        let low = paint("low", RED, IRect::new(0, 0, 100, 100));
+        let mut top = paint("top", BLUE, IRect::new(0, 0, 10, 10));
+        top.motion.set_pose(0, &motion::Pose { x: 50.0, ..motion::Pose::default() });
+        p.shot_mut(0).layers = vec![Arc::new(low), Arc::new(top)];
+        let steps = steps(&p.shots[0].layers, 0, &[], &|_| None);
+        assert_eq!(layer_at(&steps, 55.0, 5.0, 0), Some(1));
+        assert_eq!(layer_at(&steps, 5.0, 5.0, 0), Some(0), "it is not there any more");
+        assert_eq!(layer_at(&steps, 61.0, 5.0, 2), Some(1), "just beside it");
+        assert_eq!(layer_at(&steps, 150.0, 5.0, 0), None);
     }
 
     fn paint(name: &str, c: Px, r: IRect) -> Layer {
