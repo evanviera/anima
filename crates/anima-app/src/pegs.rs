@@ -109,7 +109,7 @@ impl App {
         at: (f32, f32),
         view: &anima_core::geom::Affine,
     ) -> Option<(u64, Grab)> {
-        let clip = self.project.canvas();
+        let clip = self.project.sheet();
         let near = self.neighbours(self.cursor.layer);
         let current = self.pegged().map(|(i, rig)| (i.id, rig));
         if let Some((id, rig)) = current.filter(|(_, r)| r.touches(screen, view)) {

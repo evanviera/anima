@@ -1301,8 +1301,8 @@ fn colouring_menu(app: &mut App, ui: &mut Ui, idx: usize) {
     });
     let tip = "Keeps the colours as they are now, as drawings to paint on";
     if ui.button("Turn into a normal layer").on_hover_text(tip).clicked() {
-        let canvas = app.project.canvas();
-        app.edit_shot("Turn into a normal layer", |s, _| s.bake_coloring(idx, canvas));
+        let area = app.project.stage(app.shot());
+        app.edit_shot("Turn into a normal layer", |s, _| s.bake_coloring(idx, area));
         ui.close();
     }
 }

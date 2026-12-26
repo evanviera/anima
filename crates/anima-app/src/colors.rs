@@ -53,7 +53,7 @@ impl App {
     /// worked out.
     pub fn colored(&self, idx: usize) -> Option<Arc<Image>> {
         let (shot, frame) = (self.shot(), self.cursor.frame);
-        let r = Request::new(&shot.layers, idx, frame, self.project.canvas())?;
+        let r = Request::new(&shot.layers, idx, frame, self.project.stage(shot))?;
         let id = shot.layers[idx].id;
         let mut last = self.colors.last.borrow_mut();
         if let Some(image) = r.known() {
@@ -67,7 +67,8 @@ impl App {
 
     /// Gets the colours of a frame ready. Returns them if they are.
     pub fn prepare_colors(&self, shot: usize, idx: usize, frame: u32) -> Option<Arc<Image>> {
-        let r = Request::new(&self.project.shots[shot].layers, idx, frame, self.project.canvas())?;
+        let r =
+            Request::new(&self.project.shots[shot].layers, idx, frame, self.project.stage(&self.project.shots[shot]))?;
         let known = r.known();
         if known.is_none() {
             self.colors.start(r, &self.files.ctx);
@@ -89,7 +90,7 @@ impl App {
     /// Copies the marks of the current drawing to the ones after it, moved to
     /// where the same areas are now.
     pub fn carry_colors(&mut self) {
-        let (layer, canvas) = (self.cursor.layer, self.project.canvas());
+        let (layer, canvas) = (self.cursor.layer, self.project.stage(self.shot()));
         let l = self.layer().clone();
         let Some((at, _)) = l.locate(self.cursor.frame).filter(|_| l.coloring.is_some()) else {
             return self.toast("Go to a drawing with marks on a colour layer first");

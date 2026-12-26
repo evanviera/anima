@@ -12,13 +12,15 @@ use crate::library::Library;
 use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
+use crate::preview::Preview;
 use crate::repeat::Action;
 use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
 use crate::{canvas, dialogs, panels, timeline};
+use anima_core::camera;
 use anima_core::history::Cursor;
-use anima_core::{Behavior, Brush, History, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode};
+use anima_core::{Behavior, Brush, History, IRect, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -36,11 +38,12 @@ pub enum Tool {
     Transform,
     /// Moves light table drawings, not the ones on the layer.
     Pegs,
+    Camera,
     Hand,
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 12] = [
+    pub const ALL: [(Tool, Icon); 13] = [
         (Tool::Brush, Icon::Brush),
         (Tool::Eraser, Icon::Eraser),
         (Tool::Smudge, Icon::Smudge),
@@ -52,6 +55,7 @@ impl Tool {
         (Tool::Lasso, Icon::Lasso),
         (Tool::Transform, Icon::Move),
         (Tool::Pegs, Icon::Pegs),
+        (Tool::Camera, Icon::Camera),
         (Tool::Hand, Icon::Hand),
     ];
 
@@ -145,6 +149,7 @@ pub struct App {
     pub canvas: Canvas,
     pub timeline: Timeline,
     pub thumbs: Thumbs,
+    pub preview: Preview,
     pub player: Option<Player>,
     pub selection: Option<Selection>,
     /// The transform tool changes every drawing of the layer.
@@ -198,6 +203,7 @@ impl App {
             canvas: Canvas::default(),
             timeline: Timeline::default(),
             thumbs: Thumbs::new(files.ctx.clone()),
+            preview: Preview::default(),
             player: None,
             selection: None,
             transform_all: false,
@@ -286,6 +292,7 @@ impl App {
         self.flip = None;
         self.pegs = Pegs::default();
         self.colors = Colors::default();
+        self.preview = Preview::default();
         self.project = Arc::new(project);
         self.saved = self.project.clone();
         self.path = path;
@@ -395,6 +402,14 @@ impl App {
         });
     }
 
+    /// What there is to select: all that the camera sees, and the paint of the
+    /// current drawing.
+    fn selectable(&self) -> IRect {
+        let drawing = self.layer().resolve(self.cursor.frame).map(|i| self.layer().instances[i].image.tile_bounds());
+        let stage = self.project.stage(self.shot());
+        drawing.map_or(stage, |d| stage.union(&d))
+    }
+
     pub fn set_selection(&mut self, mask: Option<Mask>) {
         self.selection =
             mask.filter(|m| !m.is_empty()).map(|m| Selection { outline: canvas::outline(&m), mask: Arc::new(m) });
@@ -500,6 +515,9 @@ impl App {
             Cmd::OnionSkin => self.prefs.onion.on,
             Cmd::Play => self.player.as_ref().is_some_and(|p| p.home().is_none()),
             Cmd::FlipView => self.canvas.view.flip,
+            Cmd::LookThrough => self.canvas.look_through,
+            Cmd::CameraKey => self.shot().camera.key_at(self.cursor.frame as i32).is_some(),
+            Cmd::Peek => self.final_on(),
             Cmd::HidePanels => self.hide_panels,
             Cmd::ClipLayer => self.layer().clip,
             _ => false,
@@ -519,6 +537,9 @@ impl App {
             Cmd::PrevShot => self.cursor.shot > 0,
             Cmd::NextShot => self.cursor.shot + 1 < self.project.shots.len(),
             Cmd::MovePegs => self.pegs.on || self.pegs.any_moved(),
+            Cmd::PrevCameraKey => self.shot().camera.prev_key(self.cursor.frame as i32).is_some_and(|f| f >= 0),
+            Cmd::NextCameraKey => self.shot().camera.next_key(self.cursor.frame as i32).is_some(),
+            Cmd::ResetCamera => !camera::untouched(&self.shot().camera),
             Cmd::NewColorLayer => l.coloring.is_none(),
             Cmd::CarryColors => l.coloring.is_some(),
             Cmd::SplitDrawing
@@ -590,6 +611,7 @@ impl App {
                 | Cmd::RotateLeft
                 | Cmd::RotateRight
                 | Cmd::ResetRotation
+                | Cmd::LookThrough
         );
         if self.player.is_some() && !goes_on {
             self.stop();
@@ -633,6 +655,14 @@ impl App {
                 self.clear("Cut");
             }
             Cmd::Paste => self.paste(),
+            Cmd::Clear | Cmd::DeleteDrawing if self.tool == Tool::Camera => {
+                // The keys in hand are those of the camera.
+                if self.shot().camera.key_at(frame as i32).is_some() {
+                    self.toggle_camera_key();
+                } else {
+                    self.toast("The camera has no key here. Choose another tool to clear drawings.");
+                }
+            }
             Cmd::Clear => {
                 self.clear("Clear");
                 self.last_action = Some(Arc::new(Action::Clear));
@@ -647,11 +677,11 @@ impl App {
                     self.toast("Copied to the spare page");
                 }
             }
-            Cmd::SelectAll => self.set_selection(Some(Mask::full(self.project.canvas()))),
+            Cmd::SelectAll => self.set_selection(Some(Mask::full(self.selectable()))),
             Cmd::Deselect => self.selection = None,
             Cmd::InvertSelection => {
                 if let Some(s) = &self.selection {
-                    let mut full = Mask::new(self.project.canvas());
+                    let mut full = Mask::new(self.selectable());
                     let r = full.rect;
                     let w = r.width() as usize;
                     for (y, row) in full.data.chunks_exact_mut(w.max(1)).enumerate() {
@@ -902,7 +932,7 @@ impl App {
             }
             Cmd::MergeDown => {
                 let folder = self.layer().folder;
-                let canvas = self.project.canvas();
+                let canvas = self.project.stage(self.shot());
                 let ok = self.edit_shot(if folder { "Flatten folder" } else { "Merge down" }, |s, c| {
                     if folder {
                         let start = s.span(c.layer).start;
@@ -999,13 +1029,22 @@ impl App {
             Cmd::RotateLeft => self.canvas.turn(-15.0),
             Cmd::RotateRight => self.canvas.turn(15.0),
             Cmd::ResetRotation => self.canvas.view.rot = 0.0,
+            Cmd::CameraKey => self.toggle_camera_key(),
+            Cmd::PrevCameraKey | Cmd::NextCameraKey => self.go_to_camera_key(cmd == Cmd::NextCameraKey),
+            Cmd::ResetCamera => self.reset_camera(),
+            Cmd::LookThrough => {
+                if !self.camera_in_use() {
+                    self.tool = Tool::Camera;
+                }
+                self.canvas.look_through = !self.canvas.look_through;
+            }
             Cmd::HidePanels => self.hide_panels = !self.hide_panels,
             Cmd::FullScreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
             }
 
-            Cmd::Flip | Cmd::Pan | Cmd::Zoom | Cmd::Rotate | Cmd::Size => {}
+            Cmd::Flip | Cmd::Peek | Cmd::Pan | Cmd::Zoom | Cmd::Rotate | Cmd::Size => {}
         }
     }
 
@@ -1209,6 +1248,7 @@ impl eframe::App for App {
             }
         }
         self.update_flip(&ctx);
+        self.update_preview(&ctx);
         self.advance_playback(&ctx);
 
         if !self.hide_panels {

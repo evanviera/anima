@@ -7,10 +7,11 @@ use anima_core::brush::Path;
 use anima_core::color::to_u8;
 use anima_core::fill::{flood, FillOptions};
 use anima_core::geom::Affine;
-use anima_core::image::tile_rect;
-use anima_core::regions::{Areas, Request};
+use anima_core::image::{tile_rect, TILE};
+use anima_core::regions::{self, Areas, Request};
+use anima_core::render::Step;
 use anima_core::transform::{paste, transform};
-use anima_core::{render, Brush, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
+use anima_core::{render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -87,23 +88,36 @@ struct Fill {
 
 impl Fill {
     fn run(&self, frame: u32, image: &Arc<Image>, x: i32, y: i32) -> Option<Image> {
-        let (p, f, canvas) = (&self.project, &self.options, self.project.canvas());
+        let (p, f) = (&self.project, &self.options);
         let shot = &p.shots[self.shot];
+        let stage = p.stage(shot);
         if let Some(c) = &shot.layers[self.layer].coloring {
             // On a colour layer this gives the area another mark.
-            let lines = Request::new(&shot.layers, self.layer, frame, canvas)
-                .map_or_else(|| anima_core::regions::lines_at(&shot.layers, self.layer, frame), |r| r.lines);
+            let lines = Request::new(&shot.layers, self.layer, frame, stage)
+                .map_or_else(|| regions::lines_at(&shot.layers, self.layer, frame), |r| r.lines);
             let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
-            return Areas::new(&lines, c.gaps, c.threshold, canvas).give(image, x, y, color);
+            return Areas::new(&lines, c.gaps, c.threshold, stage).give(image, x, y, color);
         }
-        let px = if f.all_layers { render::compose(p, shot, frame, false) } else { image.read_rect(canvas) };
+        let steps = render::steps(&shot.layers, frame, None, &|i| regions::colored(&shot.layers, i, frame, stage));
+        let mut area = stage;
+        if !stage.contains(x, y) {
+            // Out there the paint around it is the only border.
+            let paint = |s: &Step| match s {
+                Step::Draw { image, .. } => image.tile_bounds(),
+                _ => IRect::new(0, 0, 0, 0),
+            };
+            area = steps.iter().map(paint).fold(area, |a, b| a.union(&b));
+            area = area.union(&IRect::new(x, y, x + 1, y + 1).inflate(TILE)).intersect(&p.sheet());
+        }
+        let px = if f.all_layers { render::flatten(&steps, area, None) } else { image.read_rect(area) };
         let o = FillOptions {
             tolerance: f.tolerance,
             expand: f.expand,
             close_gaps: f.close_gaps,
             contiguous: f.contiguous,
         };
-        let mask = flood(&px, canvas.width() as usize, canvas.height() as usize, x, y, &o)?;
+        let mut mask = flood(&px, area.width() as usize, area.height() as usize, x - area.x0, y - area.y0, &o)?;
+        mask.rect = mask.rect.translate(area.x0, area.y0);
         Some(paint_mask(image, &mask, &self.params))
     }
 }
@@ -122,7 +136,7 @@ impl App {
             color: self.prefs.fg,
             background: self.prefs.bg,
             mode,
-            clip: self.project.canvas(),
+            clip: self.project.sheet(),
             selection: self.selection.as_ref().map(|s| s.mask.clone()),
             lock_alpha: l.alpha_lock,
             seed,
@@ -156,7 +170,7 @@ impl App {
 
     /// `seed` decides about everything that is random in a brush.
     pub fn work(&self, action: &Action, seed: u64) -> (&'static str, Work) {
-        let canvas = self.project.canvas();
+        let sheet = self.project.sheet();
         match action {
             Action::Stroke { path, tool, erase } => {
                 let params = self.stroke_params(*tool, *erase, seed);
@@ -167,7 +181,7 @@ impl App {
             Action::Shape { points, filled, erase } => {
                 let params = self.stroke_params(Tool::Brush, *erase, seed);
                 if *filled {
-                    let mask = Mask::polygon(canvas, points);
+                    let mask = Mask::polygon(sheet, points);
                     return ("Shape", Box::new(move |_, i| Some(paint_mask(i, &mask, &params))));
                 }
                 let (path, brush) = (outline(points), Brush { smoothing: 0.0, ..self.brush.clone() });
@@ -191,7 +205,7 @@ impl App {
             Action::Transform { matrix, mask } => {
                 let mask = self.selection.as_ref().map(|s| s.mask.clone()).or(mask.clone());
                 let m = *matrix;
-                ("Transform", Box::new(move |_, i| Some(transform_drawing(i, mask.as_deref(), &m, canvas))))
+                ("Transform", Box::new(move |_, i| Some(transform_drawing(i, mask.as_deref(), &m, sheet))))
             }
             Action::Clear => {
                 let mask = self.selection.as_ref().map(|s| s.mask.clone());
@@ -260,7 +274,7 @@ pub fn stroke_label(mode: StrokeMode) -> &'static str {
 }
 
 /// Moves a whole drawing, or the part of it inside `mask`.
-pub fn transform_drawing(image: &Arc<Image>, mask: Option<&Mask>, m: &Affine, clip: anima_core::IRect) -> Image {
+pub fn transform_drawing(image: &Arc<Image>, mask: Option<&Mask>, m: &Affine, clip: IRect) -> Image {
     match mask {
         Some(mask) => {
             let (lifted, rest) = mask.cut(image);
@@ -274,7 +288,6 @@ pub fn transform_drawing(image: &Arc<Image>, mask: Option<&Mask>, m: &Affine, cl
 mod tests {
     use super::*;
     use anima_core::brush::Shape;
-    use anima_core::IRect;
 
     #[test]
     fn outlined_shapes_have_sharp_corners() {

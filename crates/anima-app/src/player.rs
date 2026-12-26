@@ -86,6 +86,12 @@ impl Player {
         ((now - self.started).max(0.0) * fps as f64) as u32
     }
 
+    /// The next `n` frames, with their shots.
+    pub fn ahead(&self, p: &Project, now: f64, n: usize) -> Vec<(usize, u32)> {
+        let (at, total) = (self.offset(p) + self.frames_since(now, p.fps), self.part.total(p));
+        (1..=n as u32).take(total as usize).map(|i| self.part.locate(p, (at + i) % total)).collect()
+    }
+
     /// Where the playhead goes when playback is stopped.
     pub fn home(&self) -> Option<Cursor> {
         self.home
@@ -173,13 +179,8 @@ impl App {
         };
         match &self.player {
             Some(p) => {
-                let n = p.part.total(&self.project);
                 let now = self.files.ctx.input(|i| i.time);
-                let at = p.offset(&self.project) + p.frames_since(now, self.project.fps);
-                for ahead in 1..=12 {
-                    let (s, f) = p.part.locate(&self.project, (at + ahead) % n);
-                    add(s, f);
-                }
+                p.ahead(&self.project, now, 12).into_iter().for_each(|(s, f)| add(s, f));
             }
             None => {
                 let c = self.cursor;

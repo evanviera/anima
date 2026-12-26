@@ -21,9 +21,40 @@ impl Rig {
     }
 
     fn draw(&mut self, job: &Job) -> Vec<[u8; 4]> {
-        let (w, h) = (job.width, job.height);
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.gpu.compose(&self.device, &self.queue, &mut enc, job);
+        let canvas = self.gpu.canvas_texture().unwrap().clone();
+        self.read(enc, &canvas)
+    }
+
+    /// What is on screen, `size` pixels large.
+    fn screen(&mut self, c: &CanvasCallback, size: (u32, u32)) -> Vec<[u8; 4]> {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.gpu.prepare(&self.device, &self.queue, &mut enc, c);
+        let to = texture(&self.device, "screen", size);
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &to.create_view(&Default::default()),
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        self.gpu.show(&mut pass, c.finished.is_some());
+        drop(pass);
+        self.read(enc, &to)
+    }
+
+    fn read(&mut self, mut enc: wgpu::CommandEncoder, from: &wgpu::Texture) -> Vec<[u8; 4]> {
+        let (w, h) = (from.width(), from.height());
         let stride = (w * 4).next_multiple_of(256);
         let out = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -32,7 +63,7 @@ impl Rig {
             mapped_at_creation: false,
         });
         enc.copy_texture_to_buffer(
-            self.gpu.canvas_texture().unwrap().as_image_copy(),
+            from.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &out,
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
@@ -71,7 +102,7 @@ fn picture(seed: u32, r: IRect) -> Arc<Image> {
 fn job(p: &Project) -> Job {
     let steps = render::steps(&p.shots[0].layers, 0, None, &|_| None);
     let paper = p.background.map_or([0.0; 4], |b| [b[0], b[1], b[2], 255].map(|c| c as f32 / 255.0));
-    Job { width: p.width, height: p.height, paper, ops: steps.iter().map(Op::from).collect(), ..Default::default() }
+    Job { paper, ops: steps.iter().map(Op::from).collect(), ..Job::new(p.canvas()) }
 }
 
 /// Modes that divide or threshold blow up the rounding of the 8-bit canvas
@@ -209,7 +240,7 @@ fn cache_evicts_and_recovers() {
         for (i, image) in shots.iter().enumerate() {
             let item =
                 DrawItem { image: image.clone(), opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] };
-            let job = Job { width: 500, height: 380, ops: vec![Op::Draw(item)], ..Default::default() };
+            let job = Job { ops: vec![Op::Draw(item)], ..Job::new(IRect::from_size(500, 380)) };
             let got = rig.draw(&job);
             assert_close(&got, &image.read_rect(IRect::from_size(500, 380)), 0, &format!("round {round} drawing {i}"));
         }
@@ -222,6 +253,106 @@ fn tint_replaces_colour_but_keeps_alpha() {
     let mut rig = rig!(64 << 20);
     let image = Arc::new(Image::from_pixels(IRect::new(0, 0, 10, 10), &[[0, 0, 0, 200]; 100]));
     let item = DrawItem { image, opacity: 0.5, blend: BlendMode::Normal, atop: false, tint: [1.0, 0.0, 0.0, 1.0] };
-    let px = rig.draw(&Job { width: 16, height: 16, ops: vec![Op::Draw(item)], ..Default::default() });
+    let px = rig.draw(&Job { ops: vec![Op::Draw(item)], ..Job::new(IRect::from_size(16, 16)) });
     assert_eq!((px[0], px[15]), ([100, 0, 0, 100], [0; 4]));
+}
+
+#[test]
+fn paint_past_the_canvas_has_no_paper() {
+    let mut rig = rig!(64 << 20);
+    for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Erase, BlendMode::Screen] {
+        for opacity in [None, Some(0.5)] {
+            let mut p = project(mode, Some([90, 140, 30]));
+            if let Some(o) = opacity {
+                // Folders have to end in the right place, too.
+                let f = p.shot_mut(0).group(1, "folder");
+                let blend = std::mem::replace(&mut p.shot_mut(0).layer_mut(1).blend, BlendMode::Normal);
+                let folder = p.shot_mut(0).layer_mut(f);
+                (folder.opacity, folder.blend) = (o, blend);
+            }
+            let area = IRect::new(-64, -40, 330, 250);
+            let got = rig.draw(&Job { area, ..job(&p) });
+            let steps = render::steps(&p.shots[0].layers, 0, None, &|_| None);
+            let (paper, bare) = (render::flatten(&steps, area, p.background), render::flatten(&steps, area, None));
+            let mut want = Vec::new();
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    let from = if p.canvas().contains(x, y) { &paper } else { &bare };
+                    want.push(from[want.len()]);
+                }
+            }
+            assert_close(&got, &want, 3, &format!("{mode:?} {opacity:?}"));
+        }
+    }
+}
+
+/// The canvas on screen the way the app shows it.
+fn view(p: &Project, m: &anima_core::geom::Affine, zoom: f32, size: (u32, u32)) -> ViewUniform {
+    let (sx, sy) = (2.0 / size.0 as f32, -2.0 / size.1 as f32);
+    let (w, h) = (p.width as f32, p.height as f32);
+    let all = corners(p.canvas());
+    ViewUniform {
+        row0: [m.a * sx, m.c * sx, m.e * sx - 1.0, 0.0],
+        row1: [m.b * sy, m.d * sy, m.f * sy + 1.0, 0.0],
+        frame0: [1.0 / w, 0.0, 0.0, 1.0],
+        frame1: [0.0, 1.0 / h, 0.0, 0.0],
+        paper0: [w, 0.0, 0.0, 0.0],
+        paper1: [0.0, h, 0.0, 0.0],
+        quad: all,
+        area: all,
+        inner: all,
+        zoom,
+        frame_size: [1e6; 2],
+        final_size: [w, h],
+        final_zoom: if zoom >= 1.0 { -zoom } else { zoom },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_finished_picture_lies_exactly_on_the_canvas() {
+    use anima_core::geom::Affine;
+    let mut rig = rig!(64 << 20);
+    let p = project(BlendMode::Normal, Some([250, 240, 200]));
+    let px = render::compose(&p, &p.shots[0], 0, true);
+    let finished = Some(Arc::new(Finished { id: 1, width: p.width, height: p.height, px: px.clone() }));
+    let size = (300, 200);
+    let plain = |view| CanvasCallback { job: job(&p), view, finished: None };
+    // One to one, everything arrives as it is.
+    let one = view(&p, &Affine::IDENTITY, 1.0, size);
+    assert_close(&rig.screen(&plain(one), size), &px, 2, "as it is");
+    for (zoom, turn, flip) in [(1.0, 0.0, 1.0), (0.37, 0.0, 1.0), (2.6, 0.5, 1.0), (0.8, -1.1, -1.0), (7.0, 0.1, -1.0)]
+    {
+        let m = Affine::translate(-150.0, -100.0)
+            .then(&Affine::rotate(turn))
+            .then(&Affine::scale(zoom * flip, zoom))
+            // No edge runs through the middle of a pixel.
+            .then(&Affine::translate(150.2, 100.3));
+        let v = view(&p, &m, zoom, size);
+        let a = rig.screen(&plain(v), size);
+        let b = rig.screen(&CanvasCallback { finished: finished.clone(), ..plain(v) }, size);
+        assert_close(&a, &b, 2, &format!("zoom {zoom}, turn {turn}, flip {flip}"));
+    }
+}
+
+#[test]
+fn new_paint_shows_on_an_older_finished_picture() {
+    let mut rig = rig!(64 << 20);
+    let mut p = project(BlendMode::Normal, Some([255; 3]));
+    let size = (300, 200);
+    let v = view(&p, &anima_core::geom::Affine::IDENTITY, 1.0, size);
+    let grey = Arc::new(Finished { id: 5, width: 300, height: 200, px: vec![[128, 128, 128, 255]; 60000] });
+    let show =
+        |p: &Project, before| CanvasCallback { job: Job { before, ..job(p) }, view: v, finished: Some(grey.clone()) };
+    assert_eq!(rig.screen(&show(&p, None), size)[0], [128, 128, 128, 255]);
+    let spot = IRect::new(130, 90, 150, 110);
+    let red = Image::from_pixels(spot, &vec![[200, 0, 0, 255]; spot.area()]);
+    p.shot_mut(0).layers.push(Arc::new(Layer::with_instances("new", 0, vec![Instance::new(Arc::new(red), 1)])));
+    let at = |x: usize, y: usize| y * 300 + x;
+    for _ in 0..2 {
+        let px = rig.screen(&show(&p, Some(1)), size);
+        assert_eq!((px[at(140, 100)], px[at(120, 100)]), ([200, 0, 0, 255], [128, 128, 128, 255]));
+    }
+    // The next finished picture has it.
+    assert_eq!(rig.screen(&show(&p, None), size)[at(140, 100)], [128, 128, 128, 255]);
 }

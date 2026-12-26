@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod camera;
 mod canvas;
 mod colors;
 mod commands;
@@ -16,6 +17,7 @@ mod panels;
 mod pegs;
 mod player;
 mod prefs;
+mod preview;
 mod repeat;
 mod shortcuts;
 mod sounds;

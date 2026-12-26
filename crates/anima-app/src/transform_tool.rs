@@ -285,7 +285,7 @@ impl App {
             rest,
             lifted,
             rig: Rig::new(bounds),
-            clip: self.project.canvas(),
+            clip: self.project.sheet(),
             touched: pasted,
             pasted,
             selection: self.selection.as_ref().map(|s| s.mask.clone()),
