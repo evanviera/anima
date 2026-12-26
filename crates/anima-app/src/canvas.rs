@@ -855,10 +855,10 @@ fn grown(p: &Project, shot: &Shot, old: &(IRect, Option<(u64, IRect)>), ops: &[O
     // Tiles stick out a little on the right and at the bottom.
     let whole = |v: i32| (v + TILE - 1) / TILE * TILE;
     let base = IRect::new(0, 0, whole(canvas.x1), whole(canvas.y1));
-    let mut paint = ops.iter().fold(canvas, |r, op| match op {
-        Op::Draw(d) => r.union(&d.image.tile_bounds()),
-        _ => r,
-    });
+    // What moves can get anywhere. It counts as far as the camera sees, and a
+    // little more.
+    let view = canvas.union(&p.stage(shot)).inflate(canvas.width() / 4);
+    let mut paint = canvas.union(&gpu::needed(ops, view));
     if old.1 == Some((shot.id, canvas)) {
         paint = paint.union(&old.0);
     } else {

@@ -7,6 +7,7 @@
 
 mod atlas;
 
+use anima_core::geom::Affine;
 use anima_core::image::{tile_rect, TileKey};
 use anima_core::render::Step;
 use anima_core::{BlendMode, IRect, Image, Px};
@@ -34,7 +35,7 @@ pub struct DrawItem {
 #[derive(Clone)]
 pub enum Op {
     Draw(DrawItem),
-    Push { copy: bool },
+    Push { copy: bool, place: Option<Affine> },
     Pop { opacity: f32, blend: BlendMode, atop: bool },
 }
 
@@ -60,7 +61,7 @@ impl From<&Step> for Op {
             Step::Draw { ref image, opacity, blend, atop, .. } => {
                 Op::Draw(DrawItem { image: image.clone(), opacity, blend, atop, tint: [0.0; 4] })
             }
-            Step::Push { copy } => Op::Push { copy },
+            Step::Push { copy, place } => Op::Push { copy, place },
             Step::Pop { opacity, blend, atop } => Op::Pop { opacity, blend, atop },
         }
     }
@@ -132,6 +133,8 @@ struct Inst {
     tint: [f32; 4],
     opacity: f32,
     mode: u32,
+    /// From the canvas to a source that is moved.
+    back: [f32; 6],
 }
 
 /// What was done for one op, to compare with the next frame.
@@ -139,6 +142,8 @@ struct Inst {
 struct Done {
     /// Everything about the op except its tiles.
     params: (u8, f32, BlendMode, bool, [f32; 4]),
+    /// Where it takes what comes next.
+    place: Option<Affine>,
     tiles: Vec<(TileKey, u64)>,
 }
 
@@ -218,6 +223,8 @@ enum Start {
 struct Pass {
     start: Start,
     level: usize,
+    /// The part of this level that is worked on.
+    dirty: IRect,
     draws: Vec<Draw>,
 }
 
@@ -326,7 +333,7 @@ impl CanvasGpu {
 
         let composite = device.create_shader_module(wgpu::include_wgsl!("composite.wgsl"));
         let view = device.create_shader_module(wgpu::include_wgsl!("view.wgsl"));
-        let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Float32, 5 => Uint32];
+        let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Float32, 5 => Uint32, 6 => Float32x3, 7 => Float32x3];
         let tile_buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<Inst>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -533,6 +540,7 @@ impl CanvasGpu {
             .map(|op| match op {
                 Op::Draw(i) => Done {
                     params: (0, i.opacity, i.blend, i.atop, i.tint),
+                    place: None,
                     tiles: i
                         .image
                         .tiles()
@@ -540,9 +548,12 @@ impl CanvasGpu {
                         .map(|(k, t)| (k, t.id()))
                         .collect(),
                 },
-                Op::Push { copy } => Done { params: (1, 0.0, BlendMode::Normal, *copy, [0.0; 4]), tiles: Vec::new() },
+                Op::Push { copy, place } => {
+                    let params = (1, 0.0, BlendMode::Normal, *copy, [0.0; 4]);
+                    Done { params, place: *place, tiles: Vec::new() }
+                }
                 Op::Pop { opacity, blend, atop } => {
-                    Done { params: (2, *opacity, *blend, *atop, [0.0; 4]), tiles: Vec::new() }
+                    Done { params: (2, *opacity, *blend, *atop, [0.0; 4]), place: None, tiles: Vec::new() }
                 }
             })
             .collect();
@@ -582,41 +593,60 @@ impl CanvasGpu {
         dirty: IRect,
     ) {
         let mut inst: Vec<Inst> = Vec::new();
-        let mut passes = vec![Pass { start: Start::Paper, level: 0, draws: Vec::new() }];
-        // What erasing reveals on each open canvas, where there is paper.
-        let mut floor = vec![job.paper];
+        let mut passes = vec![Pass { start: Start::Paper, level: 0, dirty, draws: Vec::new() }];
+        let mut open = vec![Open { floor: job.paper, dirty, paint: job.area, place: None }];
         let origin = (job.area.x0, job.area.y0);
         let place =
             |r: IRect| ([(r.x0 - origin.0) as f32, (r.y0 - origin.1) as f32], [r.width() as f32, r.height() as f32]);
         for op in &job.ops {
-            let level = floor.len() - 1;
+            let level = open.len() - 1;
+            let dirty = open[level].dirty;
             match op {
-                Op::Push { copy } => {
+                Op::Push { copy, place } => {
                     let start = if *copy { Start::CopyParent } else { Start::Clear };
-                    passes.push(Pass { start, level: level + 1, draws: Vec::new() });
-                    floor.push(if *copy { floor[level] } else { [0.0; 4] });
+                    let floor = if *copy { open[level].floor } else { [0.0; 4] };
+                    let none = IRect::new(0, 0, 0, 0);
+                    let dirty = place.map_or(dirty, |m| m.invert().map_or(none, |b| source(&b, dirty)));
+                    let dirty = dirty.intersect(&job.area);
+                    passes.push(Pass { start, level: level + 1, dirty, draws: Vec::new() });
+                    open.push(Open { floor, dirty, paint: if *copy { job.area } else { none }, place: *place });
                 }
                 Op::Pop { opacity, blend, atop } => {
-                    floor.pop();
+                    let done = open.pop().expect("groups are complete");
+                    let below = &mut open[level - 1];
                     let pipe = pipe_for(*blend, *atop);
                     let start = if pipe == Pipe::Blend { Start::CopyBackdrop } else { Start::Load };
                     let at = inst.len() as u32;
-                    for (r, bare) in parts(job.area, job.sheet, *blend) {
-                        let (dst, size) = place(r);
-                        inst.push(Inst {
-                            dst,
-                            src: dst,
-                            size,
-                            tint: if *blend == BlendMode::Erase && !bare { floor[level - 1] } else { [0.0; 4] },
-                            opacity: *opacity,
-                            mode: blend.index() | if *atop { ATOP } else { 0 },
-                        });
+                    // Something moved only covers where it ends up.
+                    let (mut to, mut back, mut mode) = (job.area, [0.0; 6], blend.index());
+                    if *atop {
+                        mode |= ATOP;
+                    }
+                    if let Some(m) = done.place {
+                        to = target_of(&m, done.paint).intersect(&job.area);
+                        let (x, y) = (origin.0 as f32, origin.1 as f32);
+                        let local = Affine::translate(x, y).then(&m).then(&Affine::translate(-x, -y));
+                        match local.invert() {
+                            Some(b) => back = [b.a, b.c, b.e, b.b, b.d, b.f],
+                            None => to = IRect::new(0, 0, 0, 0),
+                        }
+                        mode |= MOVED;
+                    }
+                    below.paint = below.paint.union(&if done.place.is_some() { to } else { done.paint });
+                    if !to.is_empty() {
+                        for (r, bare) in parts(to, job.sheet, *blend) {
+                            let (dst, size) = place(r);
+                            let tint = if *blend == BlendMode::Erase && !bare { below.floor } else { [0.0; 4] };
+                            inst.push(Inst { dst, src: dst, size, tint, opacity: *opacity, mode, back });
+                        }
                     }
                     let range = at..inst.len() as u32;
                     let draw = Draw { pipe, source: Source::Level(level), range, fade: *opacity };
-                    passes.push(Pass { start, level: level - 1, draws: vec![draw] });
+                    passes.push(Pass { start, level: level - 1, dirty: below.dirty, draws: vec![draw] });
                 }
                 Op::Draw(item) => {
+                    let paint = &mut open[level].paint;
+                    *paint = paint.union(&item.image.tile_bounds().intersect(&job.area));
                     let mut tiles: Vec<(Slot, TileKey)> = item
                         .image
                         .tiles()
@@ -629,7 +659,7 @@ impl CanvasGpu {
                     tiles.sort_unstable_by_key(|(s, _)| s.page);
                     let pipe = pipe_for(item.blend, item.atop);
                     if pipe == Pipe::Blend {
-                        passes.push(Pass { start: Start::CopyBackdrop, level, draws: Vec::new() });
+                        passes.push(Pass { start: Start::CopyBackdrop, level, dirty, draws: Vec::new() });
                     }
                     let draws = &mut passes.last_mut().unwrap().draws;
                     for (slot, key) in tiles {
@@ -648,11 +678,12 @@ impl CanvasGpu {
                                 size,
                                 tint: match item.blend {
                                     BlendMode::Erase if bare => [0.0; 4],
-                                    BlendMode::Erase => floor[level],
+                                    BlendMode::Erase => open[level].floor,
                                     _ => item.tint,
                                 },
                                 opacity: item.opacity,
                                 mode: item.blend.index() | if item.atop { ATOP } else { 0 },
+                                back: [0.0; 6],
                             });
                         }
                     }
@@ -686,10 +717,12 @@ impl CanvasGpu {
         let target = self.target.as_ref().unwrap();
         let backdrop = |level: usize| target.backdrops[level].as_ref().expect("it was made above");
         let scissor = |r: IRect| {
-            ((r.x0 - origin.0) as u32, (r.y0 - origin.1) as u32, r.width().max(0) as u32, r.height().max(0) as u32)
+            // There has to be something.
+            let r = if r.is_empty() { IRect::new(origin.0, origin.1, origin.0 + 1, origin.1 + 1) } else { r };
+            ((r.x0 - origin.0) as u32, (r.y0 - origin.1) as u32, r.width() as u32, r.height() as u32)
         };
-        let (x, y, w, h) = scissor(dirty);
-        let copy = |encoder: &mut wgpu::CommandEncoder, from: &Level, to: &Level| {
+        let copy = |encoder: &mut wgpu::CommandEncoder, from: &Level, to: &Level, part: IRect| {
+            let (x, y, w, h) = scissor(part);
             let info = |texture| wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
@@ -705,8 +738,8 @@ impl CanvasGpu {
             }
             let level = &target.levels[p.level];
             match p.start {
-                Start::CopyParent => copy(encoder, &target.levels[p.level - 1], level),
-                Start::CopyBackdrop => copy(encoder, level, backdrop(p.level)),
+                Start::CopyParent => copy(encoder, &target.levels[p.level - 1], level, p.dirty),
+                Start::CopyBackdrop => copy(encoder, level, backdrop(p.level), p.dirty),
                 _ => {}
             }
             let load = match p.start {
@@ -726,6 +759,7 @@ impl CanvasGpu {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
+            let (x, y, w, h) = scissor(p.dirty);
             pass.set_scissor_rect(x, y, w, h);
             pass.set_bind_group(0, &self.canvas_bind, &[]);
             if p.start == Start::Paper {
@@ -821,6 +855,56 @@ fn texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Textur
     })
 }
 
+/// A canvas that is being drawn on.
+struct Open {
+    /// What erasing reveals on it, where there is paper.
+    floor: [f32; 4],
+    /// The part that is worked on.
+    dirty: IRect,
+    /// Where there may be anything.
+    paint: IRect,
+    /// Where it goes when it is done.
+    place: Option<Affine>,
+}
+
+/// Everything that counts for the pixels in `to`. `back` leads to the source.
+fn source(back: &Affine, to: IRect) -> IRect {
+    let shrink = back.a.hypot(back.c).max(back.b.hypot(back.d)).clamp(1.0, 1e4);
+    back.map_rect(&to).inflate(4 * shrink.ceil() as i32 + 2)
+}
+
+/// Where the pixels in `from` end up, with all that they have an effect on.
+fn target_of(m: &Affine, from: IRect) -> IRect {
+    m.map_rect(&from.inflate(2)).inflate(3)
+}
+
+/// The part of the paper that has to be worked on for all that is drawn, and
+/// for what is seen of it in `view`.
+pub fn needed(ops: &[Op], view: IRect) -> IRect {
+    let none = IRect::new(0, 0, 0, 0);
+    let mut out = none;
+    let mut open: Vec<(IRect, Option<Affine>)> = vec![(none, None)];
+    for op in ops {
+        match op {
+            Op::Draw(d) => {
+                let r = d.image.tile_bounds();
+                let top = open.last_mut().expect("there is always one");
+                top.0 = top.0.union(&r);
+                out = out.union(&r);
+            }
+            Op::Push { place, .. } => open.push((none, *place)),
+            Op::Pop { .. } => {
+                let (r, place) = open.pop().expect("groups are complete");
+                let last = open.last_mut().expect("groups are complete");
+                let to = place.map_or(r, |m| target_of(&m, r).intersect(&view));
+                last.0 = last.0.union(&to);
+                out = out.union(&to);
+            }
+        }
+    }
+    out
+}
+
 /// Splits what is erased where the paper ends, as something else shows on the
 /// other side. True for parts without paper.
 fn parts(r: IRect, sheet: IRect, blend: BlendMode) -> Vec<(IRect, bool)> {
@@ -842,8 +926,9 @@ fn parts(r: IRect, sheet: IRect, blend: BlendMode) -> Vec<(IRect, bool)> {
     out
 }
 
-/// Must match the constant in the shader.
+/// Must match the constants in the shader.
 const ATOP: u32 = 256;
+const MOVED: u32 = 512;
 
 fn pipe_for(blend: BlendMode, atop: bool) -> Pipe {
     match blend {
@@ -854,14 +939,16 @@ fn pipe_for(blend: BlendMode, atop: bool) -> Pipe {
     }
 }
 
-/// Union of all tiles that differ between two frames.
+/// Union of all tiles that differ between two frames, where they are seen.
 fn changed_area(a: &[Done], b: &[Done], canvas: IRect) -> IRect {
     let none = IRect::new(0, 0, 0, 0);
-    let all = |d: &Done| d.tiles.iter().fold(none, |r, (k, _)| r.union(&tile_rect(*k)));
     let mut out = none;
+    // The way from each open canvas to the lowest one.
+    let mut open: Vec<Option<Affine>> = vec![None];
     for i in 0..a.len().max(b.len()) {
+        let seen = |r: IRect| open[open.len() - 1].map_or(r, |m| target_of(&m, r));
         match (a.get(i), b.get(i)) {
-            (Some(a), Some(b)) if a.params == b.params => {
+            (Some(a), Some(b)) if a.params == b.params && a.place == b.place => {
                 // Both lists are sorted by key: walk them together.
                 let (mut i, mut j) = (0, 0);
                 while i < a.tiles.len() || j < b.tiles.len() {
@@ -879,12 +966,22 @@ fn changed_area(a: &[Done], b: &[Done], canvas: IRect) -> IRect {
                     };
                     i += x.is_some_and(|x| x.0 == key) as usize;
                     j += y.is_some_and(|y| y.0 == key) as usize;
-                    out = out.union(&tile_rect(key));
+                    out = out.union(&seen(tile_rect(key)));
+                }
+                match a.params.0 {
+                    1 => open.push(anima_core::motion::join(a.place, open[open.len() - 1])),
+                    2 => {
+                        open.pop();
+                    }
+                    _ => {}
                 }
             }
             // A folder changed; its area is not tracked.
             (a, b) if [a, b].into_iter().flatten().any(|d| !d.is_draw()) => return canvas,
-            (a, b) => out = [a, b].into_iter().flatten().fold(out, |r, d| r.union(&all(d))),
+            (a, b) => {
+                let tiles = [a, b].into_iter().flatten().flat_map(|d| &d.tiles);
+                out = tiles.fold(out, |r, (k, _)| r.union(&seen(tile_rect(*k))));
+            }
         }
     }
     out

@@ -181,7 +181,8 @@ impl Program<'_> {
                 self.out.push(Step::Draw { layer: idx, image, opacity, blend, atop });
                 return true;
             };
-            if blend != BlendMode::Normal || atop {
+            // As sharp edges ring a little, it has to fade after it is moved.
+            if blend != BlendMode::Normal || atop || opacity < 1.0 {
                 self.out.push(Step::Push { copy: false, place: Some(place) });
                 self.out.push(Step::Draw { layer: idx, image, opacity: 1.0, blend: BlendMode::Normal, atop: false });
                 self.out.push(Step::Pop { opacity, blend, atop });
@@ -252,18 +253,18 @@ fn settle(steps: &[Step], area: IRect) -> Cow<'_, [Step]> {
         let end = group_end(steps, at);
         let (inner, last) = (&steps[at + 1..end], &steps[end]);
         at = end + 1;
-        let (image, faded) = match inner {
-            [Step::Draw { image, opacity, blend: BlendMode::Normal, .. }] => (image.clone(), *opacity),
+        let image = match inner {
+            [Step::Draw { image, opacity: 1.0, blend: BlendMode::Normal, .. }] => image.clone(),
             // Inside, no more is needed than what comes into view.
             _ => {
                 let seen = place.invert().map_or(IRect::new(0, 0, 0, 0), |m| m.map_rect(&area).inflate(16));
-                (Arc::new(flatten_image(inner, seen)), 1.0)
+                Arc::new(flatten_image(inner, seen))
             }
         };
         let layer = inner.iter().find_map(|s| if let Step::Draw { layer, .. } = s { Some(*layer) } else { None });
         let (Some(layer), Step::Pop { opacity, blend, atop }) = (layer, last) else { continue };
         let image = Arc::new(moved(&image, place, area));
-        out.push(Step::Draw { layer, image, opacity: faded * opacity, blend: *blend, atop: *atop });
+        out.push(Step::Draw { layer, image, opacity: *opacity, blend: *blend, atop: *atop });
     }
     Cow::Owned(out)
 }
