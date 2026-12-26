@@ -4,7 +4,7 @@ use crate::app::{App, Form, Tool};
 use crate::commands::{self, Cmd, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::library::{OWN, PREVIEW};
-use crate::{camera, light_table, rough, theme};
+use crate::{camera, light_table, presets, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, Mark, StrokeMode};
@@ -18,9 +18,16 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
             for (section, list) in TABLE.iter().filter(|s| ![HELD, PAINT].contains(&s.0)) {
                 ui.menu_button(*section, |ui| {
                     for (cmd, ..) in *list {
+                        // These two are in a menu of their own.
+                        if matches!(cmd, Cmd::LayerPresets | Cmd::SavePreset) {
+                            continue;
+                        }
                         commands::item(app, ui, *cmd);
                         if *cmd == Cmd::Open {
                             recent_menu(app, ui);
+                        }
+                        if *cmd == Cmd::NewLayer {
+                            ui.menu_button("New layer from a preset", |ui| presets::menu(app, ui));
                         }
                         let last = matches!(
                             cmd,

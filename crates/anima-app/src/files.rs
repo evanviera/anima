@@ -484,7 +484,9 @@ impl App {
     }
 
     pub fn import_keys(&mut self, path: PathBuf) {
-        let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|data| keys::read_tvpaint(&data));
+        let r = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|data| keys::read_tvpaint(&data, &self.prefs.keys));
         match r {
             Ok(k) => {
                 self.set_keys(k.keys);
@@ -498,7 +500,7 @@ impl App {
                 }
                 if !k.unknown.is_empty() {
                     lines.push(
-                        "Anima has nothing like these yet, so their keys keep what Anima’s TVPaint layout gives them:"
+                        "Anima has nothing like these yet. Their keys do what else the file or Anima’s TVPaint layout gives them:"
                             .into(),
                     );
                     let list: Vec<String> = k.unknown.iter().map(|(f, k)| format!("{f} ({k})")).collect();

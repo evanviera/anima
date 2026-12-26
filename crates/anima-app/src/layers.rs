@@ -291,6 +291,10 @@ impl App {
         match cmd {
             Cmd::AddLayerUp | Cmd::AddLayerDown => self.extend_layers(cmd == Cmd::AddLayerUp),
             Cmd::SelectLayers => self.select_layers(&self.timeline_rows()),
+            Cmd::Preset(id) => self.new_from_preset(id),
+            Cmd::NewLayer if self.prefs.layers.usual.is_some_and(|id| self.prefs.layers.get(id).is_some()) => {
+                self.new_from_preset(self.prefs.layers.usual.expect("just checked"));
+            }
             Cmd::NewLayer => {
                 self.edit_shot("New layer", |s, c| c.layer = s.insert_above(c.layer, Layer::new(s.free_layer_name())));
                 self.timeline.reveal_layer = true;

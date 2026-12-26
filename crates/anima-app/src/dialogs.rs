@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::files::{Pick, PickKind};
 use crate::prefs::NewProject;
-use crate::{shortcuts, theme, timing};
+use crate::{presets, shortcuts, theme, timing};
 use anima_core::export::{self, Progress, Range};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -67,6 +67,7 @@ pub enum Dialog {
     Unsaved(After),
     Recover(Vec<PathBuf>),
     Shortcuts(shortcuts::Editor),
+    Presets(presets::Editor),
     Repeat(timing::Repeat),
     Stretch(timing::Stretch),
     /// A report to read, such as what an import had to leave out.
@@ -88,7 +89,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(18);
     // An id each, or a dialog would start out with the size of the last one.
     let kind = std::mem::discriminant(&dialog);
-    let modal = Modal::new(Id::unique(("dialog", kind))).frame(frame).show(ctx, |ui| {
+    let id = Id::unique(("dialog", kind));
+    // One level below menus. On the same one, a quick tap on a button raises
+    // the dialog over the menu that it opens.
+    let area = Modal::default_area(id).order(egui::Order::Middle);
+    let modal = Modal::new(id).area(area).frame(frame).show(ctx, |ui| {
         ui.set_min_width(340.0);
         ui.spacing_mut().item_spacing.y = 8.0;
         match &mut dialog {
@@ -98,6 +103,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Unsaved(after) => unsaved(ui, after),
             Dialog::Recover(files) => recover(ui, files),
             Dialog::Shortcuts(e) => match shortcuts::show(ui, e, app) {
+                true => Outcome::Close,
+                false => Outcome::Stay,
+            },
+            Dialog::Presets(e) => match presets::show(ui, e, app) {
                 true => Outcome::Close,
                 false => Outcome::Stay,
             },
@@ -117,6 +126,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 app.dialog = Some(dialog);
             }
         }
+        // What was set up there took some work.
+        Outcome::Close if matches!(dialog, Dialog::Shortcuts(_) | Dialog::Presets(_)) => app.prefs.save(),
         Outcome::Close => {}
         Outcome::Do(f) => f(app),
     }

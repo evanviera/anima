@@ -1,6 +1,7 @@
 //! Settings that survive a restart.
 
 use crate::keys::KeyPrefs;
+use crate::presets::Presets;
 use anima_core::Mark;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -216,6 +217,7 @@ pub struct Prefs {
     pub flip: Flip,
     pub fill: Fill,
     pub rough: Rough,
+    pub layers: Presets,
     pub new: NewProject,
     /// Drawing where there is no drawing makes one.
     pub auto_create: bool,
@@ -251,6 +253,7 @@ impl Default for Prefs {
             flip: Flip::default(),
             fill: Fill::default(),
             rough: Rough::default(),
+            layers: Presets::default(),
             new: NewProject::default(),
             auto_create: true,
             auto_break: false,

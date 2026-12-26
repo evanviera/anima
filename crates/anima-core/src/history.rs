@@ -14,6 +14,8 @@ pub struct Cursor {
 }
 
 struct Step {
+    /// Counts up.
+    id: u64,
     label: String,
     /// Consecutive steps with the same non-zero key merge (slider drags).
     key: u64,
@@ -25,6 +27,8 @@ struct Step {
 pub struct History {
     undo: VecDeque<Step>,
     redo: Vec<Step>,
+    /// Id of the newest step ever recorded.
+    count: u64,
     max_steps: usize,
     max_bytes: usize,
 }
@@ -37,7 +41,7 @@ impl Default for History {
 
 impl History {
     pub fn new(max_steps: usize, max_bytes: usize) -> Self {
-        History { undo: VecDeque::new(), redo: Vec::new(), max_steps, max_bytes }
+        History { undo: VecDeque::new(), redo: Vec::new(), count: 0, max_steps, max_bytes }
     }
 
     pub fn clear(&mut self) {
@@ -60,7 +64,9 @@ impl History {
         if let Some(last) = self.undo.back_mut() {
             last.bytes = replaced_bytes(&last.project, project);
         }
-        self.undo.push_back(Step { label: label.into(), key, project: project.clone(), cursor, bytes: 0 });
+        self.count += 1;
+        let id = self.count;
+        self.undo.push_back(Step { id, label: label.into(), key, project: project.clone(), cursor, bytes: 0 });
         let mut bytes: usize = self.undo.iter().map(|s| s.bytes).sum();
         while self.undo.len() > self.max_steps || (bytes > self.max_bytes && self.undo.len() > 1) {
             bytes -= self.undo.pop_front().map_or(0, |s| s.bytes);
@@ -72,6 +78,22 @@ impl History {
         if let Some(s) = self.undo.back_mut() {
             s.key = 0;
         }
+    }
+
+    /// To give to [`join`](Self::join) later.
+    pub fn mark(&mut self) -> u64 {
+        self.seal();
+        self.count
+    }
+
+    /// Makes one step of all that were recorded since the mark.
+    pub fn join(&mut self, mark: u64, label: &str) {
+        let since = self.undo.partition_point(|s| s.id <= mark);
+        if self.undo.len() > since + 1 {
+            self.undo.truncate(since + 1);
+            self.undo[since].label = label.into();
+        }
+        self.seal();
     }
 
     /// Forgets the last recorded step (for edits that turned out empty).
@@ -180,6 +202,38 @@ mod tests {
         h.undo(&mut p, &mut c);
         assert_eq!(value(&p), 0);
         assert!(h.undo_label().is_none());
+    }
+
+    #[test]
+    fn several_steps_become_one() {
+        let mut p = Arc::new(Project::new("p", 10, 10, 24.0));
+        let (mut h, mut c) = (History::default(), Cursor::default());
+        let set = |h: &mut History, p: &mut Arc<Project>, v: u8| {
+            h.record(&format!("set {v}"), 0, p, Cursor { frame: v as u32, ..Default::default() });
+            paint(p, v);
+        };
+        set(&mut h, &mut p, 1);
+        let mark = h.mark();
+        (2..5).for_each(|v| set(&mut h, &mut p, v));
+        h.join(mark, "all of it");
+        assert_eq!(h.undo(&mut p, &mut c).as_deref(), Some("all of it"));
+        assert_eq!((value(&p), c.frame), (1, 2));
+        h.redo(&mut p, &mut c);
+        assert_eq!((value(&p), h.undo_label()), (4, Some("all of it")));
+        // One alone keeps its name, none at all changes nothing.
+        let mark = h.mark();
+        h.join(mark, "nothing");
+        assert_eq!(h.undo_label(), Some("all of it"));
+        set(&mut h, &mut p, 9);
+        h.join(mark, "one");
+        assert_eq!(h.undo_label(), Some("set 9"));
+        // Even if older steps were undone on the way.
+        let mark = h.mark();
+        h.undo(&mut p, &mut c);
+        (5..7).for_each(|v| set(&mut h, &mut p, v));
+        h.join(mark, "again");
+        h.undo(&mut p, &mut c);
+        assert_eq!((value(&p), h.undo_label()), (4, Some("all of it")));
     }
 
     #[test]

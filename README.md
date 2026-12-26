@@ -85,6 +85,18 @@ Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linu
 - **Dragging drawings** moves later ones along. Hold `Shift` while you drag to drop them over what is there instead. *Timing › Paste and drop over what is there* makes that the usual way.
 - **Join identical neighbours** makes one long drawing of several that look the same.
 
+## Layer presets
+
+New layers can arrive with their name, colour label, group, blend mode and the rest already set. `Layer > New layer from a preset` or a right-click on the **+** above the layers lists them; `Edit layer presets…` opens the window to change them, and `Save this layer as a preset…` starts from a layer you have.
+
+* In a name, `#` counts up: `Rough #` gives Rough 1, Rough 2; `CU_##_line` gives CU_01_line, CU_02_line.
+* A preset can be a layer for drawings, a colour layer for the lines of the current layer, or a folder.
+* Each one can have a key. One of them can be what every new layer is made with.
+
+## Several commands on one key
+
+Under `View > Keyboard shortcuts`, **New set of commands** puts several commands on one key. They run in order and are undone in one step. For example *New layer: Rough*, *New layer: Clean*, *New layer: Colour*, *Layer below* sets up a character with a single key. TVPaint keyboard files with several functions on a key are read the same way.
+
 ## Rough lines
 
 Sketch in blue or red, ink in black, all on one layer if you like. The eraser has a **Rough lines** button that says which lines are rough: everything but black, or one colour.

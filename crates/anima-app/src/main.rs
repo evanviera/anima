@@ -22,6 +22,7 @@ mod panels;
 mod pegs;
 mod player;
 mod prefs;
+mod presets;
 mod preview;
 mod repeat;
 mod rough;

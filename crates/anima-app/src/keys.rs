@@ -27,6 +27,24 @@ pub struct KeyPrefs {
     pub layout: Layout,
     /// Keys of single commands that differ from the layout.
     pub changed: BTreeMap<String, Vec<String>>,
+    pub chains: Vec<Chain>,
+}
+
+/// Several commands that one key runs in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chain {
+    /// The number in [`Cmd::Chain`].
+    pub id: u32,
+    /// Empty to go by what it does.
+    pub name: String,
+    pub steps: Vec<String>,
+}
+
+impl Chain {
+    pub fn cmds(&self) -> impl Iterator<Item = Cmd> + '_ {
+        self.steps.iter().filter_map(|s| Cmd::from_id(s)).filter(|c| c.can_chain())
+    }
 }
 
 /// Where the TVPaint style differs from Anima's own keys.
@@ -196,6 +214,12 @@ fn symbol(k: Key) -> bool {
     )
 }
 
+/// Ctrl and the like, which only count together with another key.
+pub fn is_modifier(k: Key) -> bool {
+    use Key::*;
+    matches!(k, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight | Fn)
+}
+
 /// The same key, whether or not Shift was needed to type it.
 pub fn tidy(key: Key, mut m: Modifiers) -> KeyboardShortcut {
     if symbol(key) {
@@ -269,7 +293,8 @@ impl Keymap {
         }
         let known: HashMap<String, Cmd> = all.map(|e| (e.0.id(), e.0)).collect();
         let changed = p.changed.iter().filter_map(|(id, list)| {
-            Some((*known.get(id)?, list.iter().filter_map(|t| from_text(t)).collect::<Vec<_>>()))
+            let cmd = known.get(id).copied().or_else(|| Cmd::from_id(id))?;
+            Some((cmd, list.iter().filter_map(|t| from_text(t)).collect::<Vec<_>>()))
         });
         map.change(&changed.collect::<Vec<_>>());
         map
@@ -342,6 +367,27 @@ impl Keymap {
 }
 
 impl KeyPrefs {
+    pub fn chain(&self, id: u32) -> Option<&Chain> {
+        self.chains.iter().find(|c| c.id == id)
+    }
+
+    /// Adds a set of commands and returns its number.
+    pub fn add_chain(&mut self, steps: Vec<String>) -> u32 {
+        let id = self.chains.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        self.chains.push(Chain { id, name: String::new(), steps });
+        id
+    }
+
+    pub fn remove_chain(&mut self, id: u32) {
+        self.chains.retain(|c| c.id != id);
+        self.changed.remove(&Cmd::Chain(id).id());
+    }
+
+    /// The layout as it comes. Sets of commands stay, without their keys.
+    pub fn reset(&mut self) {
+        self.changed.clear();
+    }
+
     /// Sets the keys of one command. Returns the one they were taken from.
     pub fn assign(&mut self, cmd: Cmd, keys: Vec<KeyboardShortcut>) -> Option<Cmd> {
         let now = Keymap::new(self);
@@ -403,14 +449,19 @@ fn tvpaint_key(name: &str) -> Option<KeyboardShortcut> {
     Some(tidy(key, m))
 }
 
-pub fn read_tvpaint(data: &[u8]) -> Result<TvpaintKeys, String> {
+/// What Anima does without being told to: every layer can be animated.
+const GIVEN: &[&str] = &["LayerMakeAnim"];
+
+/// `old` is what is in use so far. Of that, the sets of commands and the keys
+/// for things that only Anima has are kept.
+pub fn read_tvpaint(data: &[u8], old: &KeyPrefs) -> Result<TvpaintKeys, String> {
     // Plain Latin text; every byte is a character.
     let text: String = data.iter().map(|b| *b as char).collect();
     if !text.lines().any(|l| l.trim().eq_ignore_ascii_case("[Keyboard]")) {
         return Err("this is not a TVPaint keyboard file".into());
     }
     let mut out = TvpaintKeys {
-        keys: KeyPrefs { layout: Layout::TVPaint, ..Default::default() },
+        keys: KeyPrefs { layout: Layout::TVPaint, chains: old.chains.clone(), ..Default::default() },
         wheel_resizes: false,
         known: 0,
         unknown: Vec::new(),
@@ -434,15 +485,33 @@ pub fn read_tvpaint(data: &[u8]) -> Result<TvpaintKeys, String> {
         if key.contains("Wheel") || key.contains("Button") {
             continue;
         }
-        // Several functions for one key: the first is what it is about.
-        let first = function.split(',').next().unwrap_or(function).trim();
-        match (from_tvpaint(first), tvpaint_key(key)) {
-            (Some(cmd), Some(k)) => match found.iter_mut().find(|f| f.0 == cmd) {
-                Some(f) if !f.1.contains(&k) => f.1.push(k),
-                Some(_) => {}
-                None => found.push((cmd, vec![k])),
-            },
-            _ => out.unknown.push((first.to_owned(), key.to_owned())),
+        // Several functions for one key run one after the other.
+        let names = function.split(',').map(str::trim).filter(|n| !n.is_empty() && !GIVEN.contains(n));
+        let Some(k) = tvpaint_key(key) else {
+            out.unknown.extend(names.map(|n| (n.to_owned(), key.to_owned())));
+            continue;
+        };
+        let mut cmds = Vec::new();
+        for n in names {
+            match from_tvpaint(n) {
+                Some(cmd) => cmds.push(cmd),
+                None => out.unknown.push((n.to_owned(), key.to_owned())),
+            }
+        }
+        let chained: Vec<Cmd> = cmds.iter().copied().filter(|c| c.can_chain()).collect();
+        let cmd = match (cmds[..].first(), chained.len()) {
+            (None, _) => continue,
+            (Some(only), 0 | 1) => *chained.first().unwrap_or(only),
+            _ => {
+                let steps: Vec<String> = chained.into_iter().map(Cmd::id).collect();
+                let same = out.keys.chains.iter().find(|c| c.steps == steps).map(|c| c.id);
+                Cmd::Chain(same.unwrap_or_else(|| out.keys.add_chain(steps)))
+            }
+        };
+        match found.iter_mut().find(|f| f.0 == cmd) {
+            Some(f) if !f.1.contains(&k) => f.1.push(k),
+            Some(_) => {}
+            None => found.push((cmd, vec![k])),
         }
     }
     if found.is_empty() {
@@ -454,6 +523,13 @@ pub fn read_tvpaint(data: &[u8]) -> Result<TvpaintKeys, String> {
         f.1.push(KeyboardShortcut::new(Modifiers::NONE, Key::Space));
     }
     out.keys.changed = found.into_iter().map(|(c, k)| (c.id(), k.iter().map(to_text).collect())).collect();
+    let taken: HashSet<String> = out.keys.changed.values().flatten().cloned().collect();
+    for (id, keys) in &old.changed {
+        if matches!(Cmd::from_id(id), Some(Cmd::Chain(_) | Cmd::Preset(_))) {
+            let own = out.keys.changed.entry(id.clone()).or_default();
+            own.extend(keys.iter().filter(|k| !taken.contains(*k)).cloned());
+        }
+    }
     Ok(out)
 }
 
@@ -543,7 +619,7 @@ mod tests {
             Page Up=LayerPrevKey\r\nbraquet=ZoomFlipX\r\n]=ZoomFlipX\r\nCtrl Pad 0=ZoomOneOne\r\nE=none\r\n\
             Ctrl N=NewLayer, LayerMakeAnim\r\nA=ZoomShake\r\nY=FlipBrushY\r\n>=ZoomIn\r\n+=AddInstance\r\n\
             Wheel Up=IncreaseToolsSize\r\nMiddle Button=ShowPanel\r\n[Other]\r\nQ=Undo\r\n";
-        let r = read_tvpaint(file).unwrap();
+        let r = read_tvpaint(file, &KeyPrefs::default()).unwrap();
         let map = check(&r.keys);
         let find = |t: &str| from_text(t).and_then(|k| map.find(k.logical_key, k.modifiers));
         assert_eq!((find("V"), find("B")), (Some(Cmd::PrevDrawing), Some(Cmd::NextDrawing)));
@@ -560,6 +636,44 @@ mod tests {
         assert!(find("Q") != Some(Cmd::Undo), "another section");
         assert_eq!((r.wheel_resizes, r.known), (true, 12));
         assert_eq!(r.unknown, [("FlipBrushY".to_owned(), "Y".to_owned())]);
-        assert!(read_tvpaint(b"hello").is_err());
+        assert!(read_tvpaint(b"hello", &KeyPrefs::default()).is_err());
+    }
+
+    #[test]
+    fn several_commands_on_a_key() {
+        let file = b"[Keyboard]\r\nCtrl N=NewLayer, LayerMakeAnim\r\nY=NewLayer, AppendImage,NoIdea,LayerRight\r\n\
+            Ctrl Y=NewLayer,AppendImage,LayerRight\r\nQ=Clear,Undo\r\nCtrl B=LayerMakeAnim\r\n";
+        let mut old = KeyPrefs::default();
+        let own = old.add_chain(vec![Cmd::Clear.id(), Cmd::NextDrawing.id()]);
+        old.assign(Cmd::Chain(own), vec![from_text("Q").unwrap(), from_text("Alt+Q").unwrap()]);
+        old.assign(Cmd::Preset(2), vec![from_text("Alt+2").unwrap()]);
+        let r = read_tvpaint(file, &old).unwrap();
+        let map = check(&r.keys);
+        let find = |t: &str| from_text(t).and_then(|k| map.find(k.logical_key, k.modifiers));
+        assert_eq!(find("Ctrl+N"), Some(Cmd::NewLayer), "nothing else is left of it");
+        let steps = |t: &str| match find(t) {
+            Some(Cmd::Chain(id)) => r.keys.chain(id).unwrap().cmds().collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(steps("Y"), [Cmd::NewLayer, Cmd::NewDrawing, Cmd::NextFrame]);
+        assert_eq!(find("Y"), find("Ctrl+Y"), "the same ones are one set");
+        assert_eq!((steps("Q"), steps("Alt+Q")), (vec![Cmd::Clear, Cmd::Undo], vec![Cmd::Clear, Cmd::NextDrawing]));
+        assert_eq!((r.keys.chains.len(), find("Alt+2")), (3, Some(Cmd::Preset(2))));
+        assert_eq!(r.unknown, [("NoIdea".to_owned(), "Y".to_owned())]);
+
+        // It survives being stored, and can go again.
+        let mut p: KeyPrefs = serde_json::from_str(&serde_json::to_string(&r.keys).unwrap()).unwrap();
+        assert_eq!(p.chains, r.keys.chains);
+        let id = p.chains[1].id;
+        p.remove_chain(id);
+        assert!(!check(&p).keys.contains_key(&Cmd::Chain(id)));
+        p.reset();
+        assert_eq!((p.chains.len(), p.changed.len()), (2, 0));
+        // A set cannot run itself, nor anything that needs its key held.
+        let c = Chain { steps: ["Chain(1)", "Flip", "Undo", "What"].map(String::from).into(), ..Default::default() };
+        assert_eq!(c.cmds().collect::<Vec<_>>(), [Cmd::Undo]);
+        for (_, list) in TABLE {
+            list.iter().for_each(|e| assert_eq!(Cmd::from_id(&e.0.id()), Some(e.0)));
+        }
     }
 }

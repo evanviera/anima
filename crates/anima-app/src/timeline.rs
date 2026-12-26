@@ -6,7 +6,7 @@ use crate::layers::Picked;
 use crate::light_table;
 use crate::sounds::{self, Place};
 use crate::theme::{self, Icon};
-use crate::{groups, keyrows, layers, nodes, timing};
+use crate::{groups, keyrows, layers, nodes, presets, timing};
 use anima_core::{Behavior, BlendMode, Instance, Layer, Mark, Shot, Timing};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::ops::RangeInclusive;
@@ -1173,7 +1173,9 @@ fn layer_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
         });
     }
     ui.add_space(3.0);
-    commands::icon(app, ui, Cmd::NewLayer, Icon::Plus, 21.0);
+    let new = commands::icon(app, ui, Cmd::NewLayer, Icon::Plus, 21.0).on_hover_text("Right-click for presets");
+    presets::hint(ui, new.rect);
+    new.context_menu(|ui| presets::menu(app, ui));
     commands::icon(app, ui, Cmd::NewFolder, Icon::Folder, 21.0);
     commands::icon(app, ui, Cmd::DeleteLayer, Icon::Trash, 21.0);
 }
@@ -1419,6 +1421,7 @@ fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
     commands::item(app, ui, Cmd::DeleteLayer);
     ui.separator();
     commands::item(app, ui, Cmd::NewLayer);
+    ui.menu_button("New layer from a preset", |ui| presets::menu(app, ui));
     commands::item(app, ui, Cmd::GroupLayer);
     if folder && ui.button("Remove folder, keep layers").clicked() {
         app.edit_shot("Ungroup", |s, _| s.ungroup(idx));

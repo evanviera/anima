@@ -85,6 +85,10 @@ pub enum Cmd {
     ClearMarks,
 
     NewLayer,
+    /// A new layer made with the preset of this number.
+    Preset(u32),
+    LayerPresets,
+    SavePreset,
     NewColorLayer,
     CarryColors,
     NewFolder,
@@ -136,6 +140,8 @@ pub enum Cmd {
     ResetRotation,
     HidePanels,
     FullScreen,
+    /// Several commands in one, by the number of the set.
+    Chain(u32),
     Shortcuts,
 
     // These work while the key is held down.
@@ -272,6 +278,8 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
         "Layer",
         &[
             (NewLayer, "New layer", &[k(CS, Key::N)]),
+            (LayerPresets, "Edit layer presets…", &[]),
+            (SavePreset, "Save this layer as a preset…", &[]),
             (NewColorLayer, "New colour layer for these lines", &[]),
             (CarryColors, "Carry colour marks to the next drawings", &[]),
             (NewFolder, "New folder", &[]),
@@ -381,6 +389,24 @@ impl Cmd {
         format!("{self:?}")
     }
 
+    /// The other way round.
+    pub fn from_id(id: &str) -> Option<Cmd> {
+        all().map(|e| e.0).find(|c| c.id() == id).or_else(|| {
+            let (name, number) = id.strip_suffix(')')?.split_once('(')?;
+            match name {
+                "Preset" => Some(Preset(number.parse().ok()?)),
+                "Chain" => Some(Chain(number.parse().ok()?)),
+                _ => None,
+            }
+        })
+    }
+
+    /// Whether it can be one of several that run after each other.
+    pub fn can_chain(self) -> bool {
+        !self.is_held() && !matches!(self, Chain(_) | Confirm | Quit)
+    }
+
+    /// Empty for those that people made themselves: see [`App::label`].
     pub fn label(self) -> &'static str {
         all().find(|e| e.0 == self).map_or("", |e| e.1)
     }
@@ -471,7 +497,7 @@ pub fn item(app: &mut App, ui: &mut egui::Ui, cmd: Cmd) {
 }
 
 /// Icon button for a command.
-pub fn icon(app: &mut App, ui: &mut egui::Ui, cmd: Cmd, icon: crate::theme::Icon, size: f32) {
+pub fn icon(app: &mut App, ui: &mut egui::Ui, cmd: Cmd, icon: crate::theme::Icon, size: f32) -> egui::Response {
     let tip = cmd.tip(ui.ctx());
     let on = app.is_on(cmd);
     let enabled = app.can(cmd);
@@ -479,4 +505,5 @@ pub fn icon(app: &mut App, ui: &mut egui::Ui, cmd: Cmd, icon: crate::theme::Icon
     if r.clicked() {
         app.run(cmd, ui.ctx());
     }
+    r
 }

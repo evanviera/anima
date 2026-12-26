@@ -8,7 +8,7 @@ use crate::dialogs::{After, Dialog};
 use crate::files::{Files, Recovery};
 use crate::flip::Flipping;
 use crate::groups;
-use crate::keys::{KeyPrefs, Keymap};
+use crate::keys::{Chain, KeyPrefs, Keymap};
 use crate::library::Library;
 use crate::nodes::{self, Nodes};
 use crate::pegs::Pegs;
@@ -21,7 +21,7 @@ use crate::swap::{self, Swap};
 use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
-use crate::{canvas, dialogs, panels, timeline};
+use crate::{canvas, dialogs, panels, presets, timeline};
 use anima_core::camera;
 use anima_core::history::Cursor;
 use anima_core::{
@@ -360,6 +360,22 @@ impl App {
         Keymap::new(&self.prefs.keys).install(&self.files.ctx);
     }
 
+    /// What people know a command by, also one they made themselves.
+    pub fn label(&self, cmd: Cmd) -> String {
+        match cmd {
+            Cmd::Preset(id) => format!("New layer: {}", self.prefs.layers.get(id).map_or("".into(), presets::title)),
+            Cmd::Chain(id) => self.prefs.keys.chain(id).map_or(String::new(), |c| self.chain_name(c)),
+            _ => cmd.label().into(),
+        }
+    }
+
+    pub fn chain_name(&self, c: &Chain) -> String {
+        match c.name.trim() {
+            "" => c.cmds().map(|c| self.label(c)).collect::<Vec<_>>().join(", "),
+            name => name.into(),
+        }
+    }
+
     pub fn first_paint_layer(&self) -> usize {
         let layers = &self.shot().layers;
         (0..layers.len()).rev().find(|i| !layers[*i].folder && self.shot().shown(*i)).unwrap_or(0)
@@ -597,6 +613,7 @@ impl App {
             Cmd::ResetCamera => !camera::untouched(&self.shot().camera),
             Cmd::NewColorLayer => l.coloring.is_none(),
             Cmd::CarryColors => l.coloring.is_some(),
+            Cmd::Preset(id) => self.prefs.layers.get(id).is_some(),
             Cmd::CopyToSpare | Cmd::SwapSpare | Cmd::BrushFromDrawing => !l.folder,
             Cmd::SplitDrawing
             | Cmd::SplitLayer
@@ -691,6 +708,12 @@ impl App {
             Cmd::ImportBrushes => self.pick_brushes(),
             Cmd::ProjectSettings => self.dialog = Some(Dialog::Settings(dialogs::Settings::new(&self.project))),
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::Chain(id) => {
+                let Some(chain) = self.prefs.keys.chain(id).cloned() else { return };
+                let mark = self.history.mark();
+                chain.cmds().for_each(|c| self.run(c, ctx));
+                self.history.join(mark, &self.chain_name(&chain));
+            }
             Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts(Default::default())),
 
             Cmd::Undo => {
@@ -888,7 +911,10 @@ impl App {
             Cmd::ClearMarks => self.edit_shot("Clear marks", |s, _| s.marks = None),
 
             Cmd::CarryColors => self.carry_colors(),
+            Cmd::LayerPresets => self.dialog = Some(Dialog::Presets(presets::Editor::new(0))),
+            Cmd::SavePreset => self.save_preset(),
             Cmd::NewLayer
+            | Cmd::Preset(_)
             | Cmd::NewColorLayer
             | Cmd::NewFolder
             | Cmd::GroupLayer

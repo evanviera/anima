@@ -2,6 +2,7 @@
 //!
 //! * [`image`]   sparse copy-on-write tiled bitmaps
 //! * [`doc`]     project / shot / layer / instance model and timeline edits
+//! * [`preset`]  set-ups for new layers
 //! * [`timing`]  repeating, stretching and following the timing of others
 //! * [`brush`]   brush presets and the stroke engine
 //! * [`abr`]     Photoshop brushes (`.abr`)
@@ -36,6 +37,7 @@ pub mod image;
 pub mod keyed;
 pub mod mask;
 pub mod pic;
+pub mod preset;
 pub mod psd;
 pub mod recolor;
 pub mod regions;
