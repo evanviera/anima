@@ -73,12 +73,7 @@ fn fill_rows(rect: IRect, row: impl Fn(i32, &mut [f32]) + Sync) -> Stamp {
 }
 
 fn bounds(cx: f32, cy: f32, hx: f32, hy: f32) -> IRect {
-    IRect::new(
-        (cx - hx).floor() as i32,
-        (cy - hy).floor() as i32,
-        (cx + hx).ceil() as i32,
-        (cy + hy).ceil() as i32,
-    )
+    IRect::new((cx - hx).floor() as i32, (cy - hy).floor() as i32, (cx + hx).ceil() as i32, (cy + hy).ceil() as i32)
 }
 
 fn round(p: &Placement, hardness: f32, antialias: bool) -> Stamp {

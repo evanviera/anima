@@ -5,7 +5,10 @@ use anima_core::{abr, brush, export, IRect};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let (src, dst) = (args.next().ok_or("usage: abr_sheet <file.abr|builtin> <out.png>")?, args.next().unwrap_or("sheet.png".into()));
+    let (src, dst) = (
+        args.next().ok_or("usage: abr_sheet <file.abr|builtin> <out.png>")?,
+        args.next().unwrap_or("sheet.png".into()),
+    );
     let brushes = if src == "builtin" {
         brush::builtin()
     } else {
@@ -23,7 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (i, b) in brushes.iter().take(80).enumerate() {
         println!(
             "{:28} {:14} size {:6.1} spacing {:.2} flow {:.2} tex {} dual {} scatter {}",
-            b.name, b.group, b.shape.size, b.shape.spacing, b.flow, b.texture.is_some(), b.dual.is_some(), b.scatter.is_some()
+            b.name,
+            b.group,
+            b.shape.size,
+            b.shape.spacing,
+            b.flow,
+            b.texture.is_some(),
+            b.dual.is_some(),
+            b.scatter.is_some()
         );
         let px = b.preview(w as u32, h as u32).read_rect(IRect::from_size(w as u32, h as u32));
         for (j, p) in px.iter().enumerate() {

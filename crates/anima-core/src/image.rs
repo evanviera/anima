@@ -59,11 +59,8 @@ pub fn tile_rect(key: TileKey) -> IRect {
 /// Keys of all tiles overlapping `r`, row by row.
 pub fn tiles_in(r: IRect) -> impl Iterator<Item = TileKey> {
     let (tx0, ty0) = (r.x0.div_euclid(TILE), r.y0.div_euclid(TILE));
-    let (tx1, ty1) = if r.is_empty() {
-        (tx0, ty0)
-    } else {
-        ((r.x1 - 1).div_euclid(TILE) + 1, (r.y1 - 1).div_euclid(TILE) + 1)
-    };
+    let (tx1, ty1) =
+        if r.is_empty() { (tx0, ty0) } else { ((r.x1 - 1).div_euclid(TILE) + 1, (r.y1 - 1).div_euclid(TILE) + 1) };
     (ty0..ty1).flat_map(move |y| (tx0..tx1).map(move |x| (x, y)))
 }
 
@@ -120,9 +117,7 @@ impl Image {
 
     /// Bounds of the stored tiles (a cheap superset of the content bounds).
     pub fn tile_bounds(&self) -> IRect {
-        self.tiles
-            .keys()
-            .fold(IRect::new(0, 0, 0, 0), |r, k| r.union(&tile_rect(*k)))
+        self.tiles.keys().fold(IRect::new(0, 0, 0, 0), |r, k| r.union(&tile_rect(*k)))
     }
 
     /// Tight bounds of all pixels with non-zero alpha.
@@ -156,7 +151,9 @@ impl Image {
             let y0 = r.y0 + (band * 64) as i32;
             let band_rect = IRect::new(r.x0, y0, r.x1, y0 + (rows.len() / w) as i32);
             for key in tiles_in(band_rect) {
-                let Some(t) = self.tiles.get(&key) else { continue };
+                let Some(t) = self.tiles.get(&key) else {
+                    continue;
+                };
                 let tr = tile_rect(key);
                 let c = tr.intersect(&band_rect);
                 for y in c.y0..c.y1 {

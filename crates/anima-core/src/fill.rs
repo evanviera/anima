@@ -150,9 +150,8 @@ fn grow_within(m: &mut [bool], w: usize, h: usize, allowed: impl Fn(usize) -> bo
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
-            let near = || {
-                (x > 0 && m[i - 1]) || (x + 1 < w && m[i + 1]) || (y > 0 && m[i - w]) || (y + 1 < h && m[i + w])
-            };
+            let near =
+                || (x > 0 && m[i - 1]) || (x + 1 < w && m[i + 1]) || (y > 0 && m[i - w]) || (y + 1 < h && m[i + w]);
             if !m[i] && near() && allowed(i) {
                 add.push(i);
             }

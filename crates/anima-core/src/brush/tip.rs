@@ -25,7 +25,13 @@ impl TipBitmap {
             let (nw, nh) = (l.w.div_ceil(2), l.h.div_ceil(2));
             // Texels past an odd edge count as empty, which keeps the shape
             // centred on the same scale at every level.
-            let at = |x: usize, y: usize| if x < l.w && y < l.h { l.data[y * l.w + x] as u32 } else { 0 };
+            let at = |x: usize, y: usize| {
+                if x < l.w && y < l.h {
+                    l.data[y * l.w + x] as u32
+                } else {
+                    0
+                }
+            };
             let mut data = Vec::with_capacity(nw * nh);
             for y in 0..nh {
                 for x in 0..nw {

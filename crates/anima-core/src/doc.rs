@@ -16,6 +16,7 @@ use crate::image::Image;
 use crate::render;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -83,10 +84,20 @@ pub struct Layer {
     pub locked: bool,
     /// Paint only where there already is paint.
     pub alpha_lock: bool,
-    /// Whether the light table (onion skin) shows this layer.
+    /// Show this layer's neighbours on the light table (onion skin) even when
+    /// another layer is being drawn on.
     pub light_table: bool,
     /// Index into the UI's label colours.
     pub tag: u8,
+    /// Shown only where the layer below it has paint.
+    pub clip: bool,
+    /// How many folders this layer is inside of.
+    pub depth: u8,
+    /// A folder holds the layers right below it that are one deeper. Its own
+    /// drawing is unused.
+    pub folder: bool,
+    /// Whether the timeline shows the folder's contents.
+    pub open: bool,
 }
 
 impl Layer {
@@ -108,9 +119,17 @@ impl Layer {
             visible: true,
             locked: false,
             alpha_lock: false,
-            light_table: true,
+            light_table: false,
             tag: 0,
+            clip: false,
+            depth: 0,
+            folder: false,
+            open: true,
         }
+    }
+
+    pub fn folder(name: impl Into<String>) -> Self {
+        Layer { folder: true, blend: BlendMode::PassThrough, ..Self::new(name) }
     }
 
     /// A copy with fresh ids that shares all pixels.
@@ -363,7 +382,8 @@ impl Layer {
 pub struct Shot {
     pub id: u64,
     pub name: String,
-    /// Bottom to top. Never empty.
+    /// Bottom to top, with at least one paint layer. A folder comes right
+    /// after (above) its contents.
     pub layers: Vec<Arc<Layer>>,
     /// Mark in / mark out, inclusive.
     pub marks: Option<(u32, u32)>,
@@ -375,11 +395,7 @@ impl Shot {
     }
 
     pub fn duplicate(&self) -> Shot {
-        Shot {
-            id: new_id(),
-            layers: self.layers.iter().map(|l| Arc::new(l.duplicate())).collect(),
-            ..self.clone()
-        }
+        Shot { id: new_id(), layers: self.layers.iter().map(|l| Arc::new(l.duplicate())).collect(), ..self.clone() }
     }
 
     /// Frames from 0 to the end of the longest layer.
@@ -406,20 +422,122 @@ impl Shot {
         (1..).map(|i| format!("Layer {i}")).find(|n| self.layers.iter().all(|l| l.name != *n)).unwrap()
     }
 
-    pub fn remove_layer(&mut self, idx: usize) {
-        self.layers.remove(idx);
-        if self.layers.is_empty() {
-            self.layers.push(Arc::new(Layer::new("Layer 1")));
+    /// The layer itself, or a folder with everything inside it.
+    pub fn span(&self, idx: usize) -> Range<usize> {
+        let l = &self.layers[idx];
+        let mut start = idx;
+        while l.folder && start > 0 && self.layers[start - 1].depth > l.depth {
+            start -= 1;
+        }
+        start..idx + 1
+    }
+
+    /// The folder a layer is in.
+    pub fn parent(&self, idx: usize) -> Option<usize> {
+        let depth = self.layers[idx].depth;
+        (idx + 1..self.layers.len()).find(|i| self.layers[*i].depth < depth)
+    }
+
+    /// Visible, taking the folders around it into account.
+    pub fn shown(&self, idx: usize) -> bool {
+        self.layers[idx].visible && self.parent(idx).is_none_or(|p| self.shown(p))
+    }
+
+    /// Not hidden inside a closed folder.
+    pub fn unfolded(&self, idx: usize) -> bool {
+        self.parent(idx).is_none_or(|p| self.layers[p].open && self.unfolded(p))
+    }
+
+    /// Replaces the whole stack, repairing it if needed.
+    pub fn set_layers(&mut self, mut layers: Vec<Arc<Layer>>) {
+        if layers.iter().all(|l| l.folder) {
+            layers.insert(0, Arc::new(Layer::new("Layer 1")));
+        }
+        self.layers = layers;
+        self.fix_depths();
+    }
+
+    /// Makes nesting consistent after layers were added, moved or removed.
+    fn fix_depths(&mut self) {
+        let mut max = 0;
+        for l in self.layers.iter_mut().rev() {
+            if l.depth > max {
+                Arc::make_mut(l).depth = max;
+            }
+            max = l.depth + l.folder as u8;
         }
     }
 
-    pub fn move_layer(&mut self, from: usize, to: usize) {
-        let l = self.layers.remove(from);
-        self.layers.insert(to.min(self.layers.len()), l);
+    /// Inserts above `idx`, in the same folder. Into the folder if `idx` is an
+    /// open one.
+    pub fn insert_above(&mut self, idx: usize, mut layer: Layer) -> usize {
+        let l = &self.layers[idx];
+        let inside = l.folder && l.open;
+        layer.depth = l.depth + inside as u8;
+        let at = if inside { idx } else { idx + 1 };
+        self.layers.insert(at, Arc::new(layer));
+        at
+    }
+
+    /// Removes a layer, or a folder with its contents.
+    pub fn remove_layer(&mut self, idx: usize) {
+        let span = self.span(idx);
+        let mut layers = std::mem::take(&mut self.layers);
+        layers.drain(span);
+        self.set_layers(layers);
+    }
+
+    /// Depths a layer dropped into gap `gap` (0 = under everything) may have.
+    pub fn gap_depths(&self, gap: usize) -> (u8, u8) {
+        let max = self.layers.get(gap).map_or(0, |l| l.depth + l.folder as u8);
+        let min = gap.checked_sub(1).map_or(0, |i| self.layers[i].depth);
+        (min.min(max), max)
+    }
+
+    /// Moves a layer or folder into the gap below layer `gap` and returns its
+    /// new index.
+    pub fn move_layer(&mut self, from: usize, gap: usize, depth: u8) -> usize {
+        let span = self.span(from);
+        let old = self.layers[from].depth;
+        let mut moved: Vec<Arc<Layer>> = self.layers.drain(span.clone()).collect();
+        let at = if gap >= span.end { gap - span.len() } else { gap.min(span.start) };
+        let (min, max) = self.gap_depths(at);
+        let depth = depth.clamp(min, max);
+        if depth != old {
+            moved.iter_mut().map(Arc::make_mut).for_each(|l| l.depth = l.depth - old + depth);
+        }
+        let n = moved.len();
+        self.layers.splice(at..at, moved);
+        self.fix_depths();
+        at + n - 1
+    }
+
+    /// Puts a layer into a folder of its own. Returns the folder's index.
+    pub fn group(&mut self, idx: usize, name: impl Into<String>) -> usize {
+        let span = self.span(idx);
+        let mut folder = Layer::folder(name);
+        folder.depth = self.layers[idx].depth;
+        self.layers[span.clone()].iter_mut().for_each(|l| Arc::make_mut(l).depth += 1);
+        self.layers.insert(span.end, Arc::new(folder));
+        span.end
+    }
+
+    /// Dissolves a folder, keeping its contents.
+    pub fn ungroup(&mut self, idx: usize) -> bool {
+        if !self.layers[idx].folder {
+            return false;
+        }
+        let span = self.span(idx);
+        self.layers[span.start..idx].iter_mut().for_each(|l| Arc::make_mut(l).depth -= 1);
+        self.layers.remove(idx);
+        true
     }
 
     /// Splits layer `idx` at `frame`; the second half goes right above it.
     pub fn split_layer(&mut self, idx: usize, frame: u32) -> bool {
+        if self.layers[idx].folder {
+            return false;
+        }
         match self.layer_mut(idx).split_at(frame) {
             Some(tail) => {
                 self.layers.insert(idx + 1, Arc::new(tail));
@@ -430,43 +548,88 @@ impl Shot {
     }
 
     /// Flattens layer `idx` onto the one below, keeping every timing cut.
+    /// False when there is no paint layer next to it to merge with.
     pub fn merge_down(&mut self, idx: usize) -> bool {
         if idx == 0 || idx >= self.layers.len() {
             return false;
         }
-        let top = self.layers.remove(idx);
-        let low = self.layers[idx - 1].clone();
-        let hold = top.post == Behavior::Hold && low.post == Behavior::Hold;
-        // Without a common hold, loops have to be written out in full.
-        let end = if hold { top.end().max(low.end()) } else { self.len().max(top.end()) };
-        let start = top.start.min(low.start);
-        let from = if top.pre == Behavior::None && low.pre == Behavior::None { start } else { 0 };
-        let mut cache: HashMap<(Option<u64>, Option<u64>), Arc<Image>> = HashMap::new();
-        let mut out: Vec<Instance> = Vec::new();
-        let mut last = None;
-        for f in from..end {
-            let pair = (low.resolve(f), top.resolve(f));
-            if last == Some(pair) {
-                out.last_mut().unwrap().len += 1;
-                continue;
-            }
-            last = Some(pair);
-            let (a, b) = (pair.0.map(|i| &low.instances[i].image), pair.1.map(|i| &top.instances[i].image));
-            let image = cache.entry((a.map(|i| i.rev()), b.map(|i| i.rev()))).or_insert_with(|| {
-                render::merge(a.map(|i| (&**i, low.opacity)), b.map(|i| (&**i, top.opacity)), top.blend)
-            });
-            out.push(Instance::new(image.clone(), 1));
+        let (low, top) = (&self.layers[idx - 1], &self.layers[idx]);
+        if low.folder || top.folder || low.depth != top.depth || (low.clip && !top.clip) {
+            return false;
         }
+        let mut pair = [(**low).clone(), (**top).clone()];
+        pair[0].blend = BlendMode::Normal;
+        pair[0].clip = false;
+        pair.iter_mut().for_each(|l| l.visible = true);
+        let flat = self.flatten(&pair.map(Arc::new));
         let merged = Layer {
-            start: from,
-            instances: out,
             opacity: 1.0,
-            pre: Behavior::None,
-            post: if hold { Behavior::Hold } else { Behavior::None },
+            start: flat.start,
+            instances: flat.instances,
+            pre: flat.pre,
+            post: flat.post,
             ..low.clone_meta()
         };
         self.layers[idx - 1] = Arc::new(merged);
+        self.layers.remove(idx);
         true
+    }
+
+    /// Replaces a folder by a single layer that looks the same.
+    pub fn flatten_folder(&mut self, idx: usize) -> bool {
+        if !self.layers[idx].folder {
+            return false;
+        }
+        let span = self.span(idx);
+        let folder = self.layers[idx].clone();
+        let flat = self.flatten(&self.layers[span.start..idx]);
+        let merged = Layer {
+            folder: false,
+            blend: if folder.blend == BlendMode::PassThrough { BlendMode::Normal } else { folder.blend },
+            start: flat.start,
+            instances: flat.instances,
+            pre: flat.pre,
+            post: flat.post,
+            ..folder.clone_meta()
+        };
+        self.layers.splice(span, [Arc::new(merged)]);
+        true
+    }
+
+    /// A layer showing what `parts` show together, with a cut wherever any of
+    /// them has one.
+    fn flatten(&self, parts: &[Arc<Layer>]) -> Layer {
+        let paint: Vec<&Arc<Layer>> = parts.iter().filter(|l| !l.folder).collect();
+        let hold = paint.iter().all(|l| l.post == Behavior::Hold);
+        // Without a common hold, loops have to be written out in full.
+        let own = paint.iter().map(|l| l.end()).max().unwrap_or(1);
+        let end = if hold || paint.iter().all(|l| l.post == Behavior::None) { own } else { own.max(self.len()) };
+        let from = if paint.iter().all(|l| l.pre == Behavior::None) {
+            paint.iter().map(|l| l.start).min().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut cache: HashMap<Vec<Option<u64>>, Arc<Image>> = HashMap::new();
+        let mut out: Vec<Instance> = Vec::new();
+        let mut last = None;
+        for f in from..end {
+            let now: Vec<Option<usize>> = paint.iter().map(|l| l.resolve(f)).collect();
+            if last.as_ref() == Some(&now) {
+                out.last_mut().unwrap().len += 1;
+                continue;
+            }
+            let revs = now.iter().zip(&paint).map(|(i, l)| i.map(|i| l.instances[i].image.rev())).collect();
+            last = Some(now);
+            let image =
+                cache.entry(revs).or_insert_with(|| Arc::new(render::flatten_image(&render::steps(parts, f, None))));
+            out.push(Instance::new(image.clone(), 1));
+        }
+        if out.is_empty() {
+            out.push(Instance::blank(1));
+        }
+        let mut l = Layer::with_instances("", from, out);
+        l.post = if hold { Behavior::Hold } else { Behavior::None };
+        l
     }
 
     /// Cuts the whole shot at `frame` and returns the second half.
@@ -477,6 +640,9 @@ impl Shot {
         }
         let halves = |from: u32, to: u32| -> Vec<Arc<Layer>> {
             let part = |l: &Arc<Layer>| {
+                if l.folder {
+                    return Some(Arc::new(l.duplicate()));
+                }
                 // A single held drawing (a background) stays a held drawing.
                 if l.instances.len() == 1 && l.post == Behavior::Hold && l.start <= from {
                     let mut l = l.duplicate();
@@ -487,7 +653,7 @@ impl Shot {
                 l.bake(from, to).map(Arc::new)
             };
             let v: Vec<_> = self.layers.iter().filter_map(part).collect();
-            if v.is_empty() {
+            if v.iter().all(|l| l.folder) {
                 vec![Arc::new(Layer::new("Layer 1"))]
             } else {
                 v
@@ -536,10 +702,7 @@ impl Project {
 
     /// Next name in the studio convention 010, 020, 030...
     pub fn free_shot_name(&self) -> String {
-        (1..)
-            .map(|i| format!("Shot {:03}", i * 10))
-            .find(|n| self.shots.iter().all(|s| s.name != *n))
-            .unwrap()
+        (1..).map(|i| format!("Shot {:03}", i * 10)).find(|n| self.shots.iter().all(|s| s.name != *n)).unwrap()
     }
 
     pub fn remove_shot(&mut self, idx: usize) {
@@ -697,5 +860,82 @@ mod tests {
         p.shot_mut(0).layer_mut(0).name = "changed".into();
         assert_eq!(snap.shots[0].layers[0].name, "Layer 1");
         assert_eq!(p.free_shot_name(), "Shot 020");
+    }
+
+    /// `(a b)c` notation: a and b are inside folder c, listed bottom to top.
+    fn tree(s: &Shot) -> String {
+        s.layers.iter().map(|l| format!("{}{}", l.name, l.depth)).collect::<Vec<_>>().join(" ")
+    }
+    fn named(names: &[(&str, u8, bool)]) -> Shot {
+        let mut s = Shot::new("s");
+        s.layers = names.iter().map(|(n, d, f)| Arc::new(Layer { depth: *d, folder: *f, ..Layer::new(*n) })).collect();
+        s
+    }
+
+    #[test]
+    fn folders_move_as_one_and_nesting_stays_valid() {
+        let s = named(&[("a", 0, false), ("b", 1, false), ("c", 1, false), ("F", 0, true), ("d", 0, false)]);
+        assert_eq!(s.span(3), 1..4);
+        assert_eq!((s.parent(1), s.parent(0)), (Some(3), None));
+
+        let mut t = s.clone();
+        assert_eq!(t.move_layer(3, 0, 0), 2);
+        assert_eq!(tree(&t), "b1 c1 F0 a0 d0");
+        let mut t = s.clone();
+        assert_eq!(t.move_layer(3, 5, 0), 4);
+        assert_eq!(tree(&t), "a0 d0 b1 c1 F0");
+        // Between the folder's contents a layer can only go inside it.
+        let mut t = s.clone();
+        assert_eq!(t.move_layer(4, 2, 0), 2);
+        assert_eq!(tree(&t), "a0 b1 d1 c1 F0");
+        // Right under the last one, both are possible.
+        assert_eq!(s.gap_depths(1), (0, 1));
+        let mut t = s.clone();
+        t.move_layer(4, 1, 1);
+        assert_eq!(tree(&t), "a0 d1 b1 c1 F0");
+        let mut t = s.clone();
+        t.move_layer(4, 1, 0);
+        assert_eq!(tree(&t), "a0 d0 b1 c1 F0");
+        // Dropping a folder into itself does nothing.
+        let mut t = s.clone();
+        t.move_layer(3, 2, 0);
+        assert_eq!(tree(&t), tree(&s));
+
+        let mut t = s.clone();
+        assert_eq!(t.group(0, "G"), 1);
+        assert_eq!(t.group(4, "H"), 5);
+        assert_eq!(tree(&t), "a1 G0 b2 c2 F1 H0 d0");
+        assert!(t.ungroup(5) && t.ungroup(1) && !t.ungroup(0));
+        assert_eq!(tree(&t), tree(&s));
+        t.remove_layer(3);
+        assert_eq!(tree(&t), "a0 d0");
+        t.remove_layer(1);
+        t.remove_layer(0);
+        assert_eq!(tree(&t), "Layer 10");
+    }
+
+    #[test]
+    fn new_layers_go_into_open_folders() {
+        let mut s = named(&[("a", 1, false), ("F", 0, true)]);
+        assert_eq!(s.insert_above(1, Layer::new("n")), 1);
+        assert_eq!(tree(&s), "a1 n1 F0");
+        s.layer_mut(2).open = false;
+        assert!(!s.unfolded(0) && s.unfolded(2));
+        assert_eq!(s.insert_above(2, Layer::new("m")), 3);
+        assert_eq!(tree(&s), "a1 n1 F0 m0");
+        s.layer_mut(2).visible = false;
+        assert!(!s.shown(0) && s.shown(3));
+    }
+
+    #[test]
+    fn flattened_folder_keeps_timing_and_look() {
+        let mut s = Shot::new("s");
+        let a = Layer { depth: 1, ..layer(1, &[2, 2]) };
+        let b = Layer { depth: 1, ..layer(4, &[2]) };
+        s.layers = vec![Arc::new(a), Arc::new(b), Arc::new(Layer { opacity: 0.5, ..Layer::folder("F") })];
+        assert!(s.flatten_folder(2));
+        assert_eq!(s.layers.len(), 1);
+        assert_eq!(sheet(&s.layers[0], 7), [0, 1, 1, 2, 1, 1, 0]);
+        assert_eq!((s.layers[0].opacity, s.layers[0].blend), (0.5, BlendMode::Normal));
     }
 }

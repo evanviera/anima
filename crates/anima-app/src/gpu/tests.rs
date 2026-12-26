@@ -69,14 +69,18 @@ fn picture(seed: u32, r: IRect) -> Arc<Image> {
 }
 
 fn job(p: &Project) -> Job {
-    let items = p.shots[0].layers.iter().map(|l| DrawItem {
-        image: l.instances[0].image.clone(),
-        opacity: l.opacity,
-        mode: l.blend.index(),
-        tint: [0.0; 4],
-    });
+    let steps = render::steps(&p.shots[0].layers, 0, None);
     let paper = p.background.map_or([0.0; 4], |b| [b[0], b[1], b[2], 255].map(|c| c as f32 / 255.0));
-    Job { width: p.width, height: p.height, paper, items: items.collect(), ..Default::default() }
+    Job { width: p.width, height: p.height, paper, ops: steps.iter().map(Op::from).collect(), ..Default::default() }
+}
+
+/// Modes that divide or threshold blow up the rounding of the 8-bit canvas
+/// below them for a few pixels, so those are judged as a whole.
+fn assert_similar(gpu: &[[u8; 4]], cpu: &[[u8; 4]], what: &str) {
+    assert_eq!(gpu.len(), cpu.len());
+    let diff = |(g, c): (&[u8; 4], &[u8; 4])| (0..4).map(|k| g[k].abs_diff(c[k])).max().unwrap();
+    let bad = gpu.iter().zip(cpu).filter(|p| diff(*p) > 4).count();
+    assert!(bad * 100 < gpu.len(), "{what}: {bad} of {} pixels differ", gpu.len());
 }
 
 fn assert_close(gpu: &[[u8; 4]], cpu: &[[u8; 4]], tolerance: i32, what: &str) {
@@ -103,16 +107,56 @@ fn project(blend: BlendMode, background: Option<[u8; 3]>) -> Project {
 #[test]
 fn gpu_matches_cpu_for_every_blend_mode() {
     let mut rig = rig!(64 << 20);
+    use BlendMode::*;
     for mode in BlendMode::ALL {
         for bg in [Some([255, 255, 255]), Some([90, 140, 30])] {
             let p = project(mode, bg);
-            // 8-bit accumulation between layers rounds; dodge and burn amplify it.
-            let slack = if matches!(mode, BlendMode::ColorDodge | BlendMode::ColorBurn) { 6 } else { 3 };
-            assert_close(&rig.draw(&job(&p)), &render::compose(&p, &p.shots[0], 0, true), slack, &format!("{mode:?} {bg:?}"));
+            let (gpu, cpu) = (rig.draw(&job(&p)), render::compose(&p, &p.shots[0], 0, true));
+            let what = format!("{mode:?} {bg:?}");
+            if matches!(
+                mode,
+                ColorDodge | ColorBurn | VividLight | HardMix | Divide | DarkerColor | LighterColor | Hue | Saturation
+            ) {
+                assert_similar(&gpu, &cpu, &what);
+            } else {
+                assert_close(&gpu, &cpu, 3, &what);
+            }
         }
     }
     let p = project(BlendMode::Normal, None);
     assert_close(&rig.draw(&job(&p)), &render::compose(&p, &p.shots[0], 0, false), 3, "transparent");
+}
+
+#[test]
+fn gpu_matches_cpu_for_folders_and_clipping() {
+    let mut rig = rig!(64 << 20);
+    use BlendMode::*;
+    let mut checked = 0;
+    for folder in [PassThrough, Normal, Multiply, Erase, Luminosity] {
+        for (opacity, clip) in [(1.0, false), (0.6, false), (1.0, true), (0.5, true)] {
+            for top in [Normal, Screen, Erase] {
+                // bg, folder { inner folder { a, b clipped to a }, c }, d
+                let mut p = project(top, Some([250, 240, 200]));
+                let shot = p.shot_mut(0);
+                let r = IRect::new(100, 40, 260, 180);
+                let bg = Layer::with_instances("bg", 0, vec![Instance::new(picture(11, r), 1)]);
+                shot.layers.insert(0, Arc::new(bg));
+                shot.layer_mut(2).clip = true;
+                let f = shot.group(1, "inner");
+                shot.layer_mut(f).blend = Normal;
+                shot.move_layer(2, f, 1);
+                let f = shot.group(f, "outer");
+                shot.layer_mut(f).blend = folder;
+                shot.layer_mut(f).opacity = opacity;
+                let last = shot.layers.len() - 1;
+                shot.layer_mut(last).clip = clip;
+                let (gpu, cpu) = (rig.draw(&job(&p)), render::compose(&p, &p.shots[0], 0, true));
+                assert_similar(&gpu, &cpu, &format!("{folder:?} {opacity} {clip} {top:?}"));
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 60);
 }
 
 #[test]
@@ -121,7 +165,7 @@ fn partial_updates_equal_full_redraws() {
     let mut p = project(BlendMode::Multiply, Some([255; 3]));
     rig.draw(&job(&p));
     let full = rig.gpu.stats.dirty;
-    let steps: [&dyn Fn(&mut Project); 5] = [
+    let steps: [&dyn Fn(&mut Project); 8] = [
         &|p| {
             let img = Arc::make_mut(&mut p.shot_mut(0).layer_mut(0).instances[0].image);
             img.update_tiles(IRect::new(10, 20, 30, 40), |_, px| px.fill([9, 90, 9, 255]));
@@ -130,7 +174,16 @@ fn partial_updates_equal_full_redraws() {
         &|p| {
             p.shot_mut(0).layers.pop();
         },
-        &|p| p.shot_mut(0).move_layer(0, 1),
+        &|p| {
+            p.shot_mut(0).move_layer(0, 2, 0);
+        },
+        &|p| p.shot_mut(0).layer_mut(1).clip = true,
+        &|p| {
+            let shot = p.shot_mut(0);
+            shot.group(1, "folder");
+            shot.layer_mut(2).opacity = 0.4;
+        },
+        &|p| p.shot_mut(0).layer_mut(2).opacity = 0.6,
         &|p| p.shot_mut(0).layer_mut(0).instances[0].image = Arc::new(Image::new()),
     ];
     for (i, step) in steps.iter().enumerate() {
@@ -154,8 +207,9 @@ fn cache_evicts_and_recovers() {
     let shots: Vec<_> = (0..40).map(|i| picture(i + 2, IRect::new(0, 0, 500, 380))).collect();
     for round in 0..2 {
         for (i, image) in shots.iter().enumerate() {
-            let item = DrawItem { image: image.clone(), opacity: 1.0, mode: 0, tint: [0.0; 4] };
-            let job = Job { width: 500, height: 380, items: vec![item], ..Default::default() };
+            let item =
+                DrawItem { image: image.clone(), opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] };
+            let job = Job { width: 500, height: 380, ops: vec![Op::Draw(item)], ..Default::default() };
             let got = rig.draw(&job);
             assert_close(&got, &image.read_rect(IRect::from_size(500, 380)), 0, &format!("round {round} drawing {i}"));
         }
@@ -167,7 +221,7 @@ fn cache_evicts_and_recovers() {
 fn tint_replaces_colour_but_keeps_alpha() {
     let mut rig = rig!(64 << 20);
     let image = Arc::new(Image::from_pixels(IRect::new(0, 0, 10, 10), &[[0, 0, 0, 200]; 100]));
-    let item = DrawItem { image, opacity: 0.5, mode: 0, tint: [1.0, 0.0, 0.0, 1.0] };
-    let px = rig.draw(&Job { width: 16, height: 16, items: vec![item], ..Default::default() });
+    let item = DrawItem { image, opacity: 0.5, blend: BlendMode::Normal, atop: false, tint: [1.0, 0.0, 0.0, 1.0] };
+    let px = rig.draw(&Job { width: 16, height: 16, ops: vec![Op::Draw(item)], ..Default::default() });
     assert_eq!((px[0], px[15]), ([100, 0, 0, 100], [0; 4]));
 }

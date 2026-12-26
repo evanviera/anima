@@ -116,8 +116,12 @@ impl Atlas {
 
     fn make_room(&mut self, device: &wgpu::Device) {
         if self.pages.len() >= self.max_pages {
-            let mut old: Vec<(u64, u64)> =
-                self.map.iter().filter(|(_, (_, used))| *used < self.clock).map(|(id, (_, used))| (*used, *id)).collect();
+            let mut old: Vec<(u64, u64)> = self
+                .map
+                .iter()
+                .filter(|(_, (_, used))| *used < self.clock)
+                .map(|(id, (_, used))| (*used, *id))
+                .collect();
             old.sort_unstable();
             let n = (self.map.len() / 8).max(1).min(old.len());
             old[..n].iter().for_each(|(_, id)| self.release(*id));

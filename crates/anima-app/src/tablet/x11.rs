@@ -71,7 +71,9 @@ fn listen(conn: &RustConnection, screen: usize) -> Result<(), Error> {
 }
 
 fn report(devices: &mut HashMap<u16, Device>, source: u16, mask: &[u32], values: &[Fp3232]) {
-    let Some(d) = devices.get_mut(&source) else { return mouse_moved() };
+    let Some(d) = devices.get_mut(&source) else {
+        return mouse_moved();
+    };
     // Only axes that changed are sent, packed in order of their number.
     let numbers = (0..mask.len() * 32).filter(|i| mask[i / 32] >> (i % 32) & 1 == 1);
     for (n, v) in numbers.zip(values) {

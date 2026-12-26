@@ -85,6 +85,13 @@ struct LayerDto {
     light_table: bool,
     #[serde(default)]
     tag: u8,
+    #[serde(default)]
+    clip: bool,
+    #[serde(default)]
+    depth: u8,
+    /// Absent for paint layers, otherwise whether the folder is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<bool>,
 }
 
 pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
@@ -138,6 +145,9 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
                     alpha_lock: l.alpha_lock,
                     light_table: l.light_table,
                     tag: l.tag,
+                    clip: l.clip,
+                    depth: l.depth,
+                    folder: l.folder.then_some(l.open),
                 })
                 .collect(),
         })
@@ -148,8 +158,7 @@ fn write(project: &Project, path: &Path) -> Result<(), FileError> {
     let mut at = HEADER;
     let mut blobs = Vec::with_capacity(tiles.len());
     for chunk in tiles.chunks(512) {
-        let packed: Vec<Vec<u8>> =
-            chunk.par_iter().map(|t| lz4_flex::block::compress(t.px().as_flattened())).collect();
+        let packed: Vec<Vec<u8>> = chunk.par_iter().map(|t| lz4_flex::block::compress(t.px().as_flattened())).collect();
         for p in packed {
             f.write_all(&p)?;
             blobs.push((at, p.len() as u32));
@@ -257,12 +266,14 @@ fn parse(data: &[u8]) -> Result<Project, FileError> {
                 alpha_lock: l.alpha_lock,
                 light_table: l.light_table,
                 tag: l.tag,
+                clip: l.clip,
+                depth: l.depth,
+                folder: l.folder.is_some(),
+                open: l.folder.unwrap_or(true),
                 ..Layer::with_instances(l.name, l.start.min(MAX_FRAME), instances)
             }));
         }
-        if !layers.is_empty() {
-            shot.layers = layers;
-        }
+        shot.set_layers(layers);
         shots.push(Arc::new(shot));
     }
     if !shots.is_empty() {
@@ -291,6 +302,9 @@ mod tests {
         l.post = Behavior::PingPong;
         l.opacity = 0.5;
         l.tag = 3;
+        l.clip = true;
+        shot.group(0, "Group");
+        shot.layer_mut(1).open = false;
         p.shots.push(Arc::new(Shot::new("Two")));
         p
     }
@@ -309,6 +323,9 @@ mod tests {
         assert_eq!((q.shots.len(), q.shots[0].marks, q.shots[1].name.as_str()), (2, Some((1, 4)), "Two"));
         let (a, b) = (&p.shots[0].layers[0], &q.shots[0].layers[0]);
         assert_eq!((b.start, b.blend, b.post, b.opacity, b.tag), (2, a.blend, a.post, 0.5, 3));
+        let g = &q.shots[0].layers[1];
+        assert_eq!((b.clip, b.depth, b.folder), (true, 1, false));
+        assert_eq!((g.folder, g.open, g.depth, g.name.as_str()), (true, false, 0, "Group"));
         let r = IRect::new(-50, -50, 400, 300);
         for (x, y) in a.instances.iter().zip(&b.instances) {
             assert_eq!(x.len, y.len);

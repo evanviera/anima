@@ -114,15 +114,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn round(size: f32, hardness: f32, spacing: f32) -> Self {
-        Shape {
-            tip: Tip::Round { hardness },
-            size,
-            angle: 0.0,
-            roundness: 1.0,
-            spacing,
-            flip_x: false,
-            flip_y: false,
-        }
+        Shape { tip: Tip::Round { hardness }, size, angle: 0.0, roundness: 1.0, spacing, flip_x: false, flip_y: false }
     }
     pub fn sampled(tip: Arc<TipBitmap>, size: f32, spacing: f32) -> Self {
         Shape { tip: Tip::Sampled(tip), ..Self::round(size, 1.0, spacing) }

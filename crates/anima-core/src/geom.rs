@@ -32,12 +32,7 @@ impl IRect {
         x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
     }
     pub fn intersect(&self, o: &IRect) -> IRect {
-        IRect::new(
-            self.x0.max(o.x0),
-            self.y0.max(o.y0),
-            self.x1.min(o.x1),
-            self.y1.min(o.y1),
-        )
+        IRect::new(self.x0.max(o.x0), self.y0.max(o.y0), self.x1.min(o.x1), self.y1.min(o.y1))
     }
     /// Smallest rectangle containing both. Empty rectangles are ignored.
     pub fn union(&self, o: &IRect) -> IRect {
@@ -47,12 +42,7 @@ impl IRect {
         if o.is_empty() {
             return *self;
         }
-        IRect::new(
-            self.x0.min(o.x0),
-            self.y0.min(o.y0),
-            self.x1.max(o.x1),
-            self.y1.max(o.y1),
-        )
+        IRect::new(self.x0.min(o.x0), self.y0.min(o.y0), self.x1.max(o.x1), self.y1.max(o.y1))
     }
     pub fn inflate(&self, by: i32) -> IRect {
         IRect::new(self.x0 - by, self.y0 - by, self.x1 + by, self.y1 + by)
@@ -111,22 +101,14 @@ impl Affine {
         }
         let i = 1.0 / det;
         let (a, b, c, d) = (self.d * i, -self.b * i, -self.c * i, self.a * i);
-        Some(Affine {
-            a,
-            b,
-            c,
-            d,
-            e: -(a * self.e + c * self.f),
-            f: -(b * self.e + d * self.f),
-        })
+        Some(Affine { a, b, c, d, e: -(a * self.e + c * self.f), f: -(b * self.e + d * self.f) })
     }
     /// Bounding box of a transformed rectangle, rounded outwards.
     pub fn map_rect(&self, r: &IRect) -> IRect {
         if r.is_empty() {
             return *r;
         }
-        let pts = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)]
-            .map(|(x, y)| self.apply(x as f32, y as f32));
+        let pts = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)].map(|(x, y)| self.apply(x as f32, y as f32));
         let fold = |f: fn(f32, f32) -> f32, g: fn(&(f32, f32)) -> f32| pts.iter().map(g).reduce(f).unwrap();
         IRect::new(
             fold(f32::min, |p| p.0).floor() as i32,

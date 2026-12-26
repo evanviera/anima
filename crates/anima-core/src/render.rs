@@ -1,63 +1,223 @@
 //! CPU compositor: exports, fills, thumbnails and layer merges. The viewport
 //! uses the GPU version in the app crate; both implement the same maths.
 
-use crate::blend::{over_row, BlendMode};
+use crate::blend::{over, over_row, BlendMode};
 use crate::color::to_u8;
-use crate::doc::{Project, Shot};
+use crate::doc::{Layer, Project, Shot};
 use crate::geom::IRect;
-use crate::image::{tile_rect, tiles_in, Image, Px, TILE, TILE_LEN, TILE_US};
+use crate::image::{tile_rect, tiles_in, Image, Px, TileKey, TILE, TILE_LEN, TILE_US};
 use rayon::prelude::*;
+use std::ops::Range;
 use std::sync::Arc;
 
-struct Item<'a> {
-    image: &'a Image,
-    opacity: f32,
-    blend: BlendMode,
+/// One instruction of the compositing program for a frame. Folders and
+/// clipping are expressed with `Push` / `Pop`, so that the compositors (this
+/// one and the GPU one) only need a stack of canvases.
+#[derive(Clone, Copy, Debug)]
+pub enum Step<'a> {
+    Draw {
+        layer: usize,
+        image: &'a Arc<Image>,
+        opacity: f32,
+        blend: BlendMode,
+        atop: bool,
+    },
+    /// Start a new canvas: empty, or a copy of the current one.
+    Push {
+        copy: bool,
+    },
+    /// Composite the top canvas onto the one below it. `PassThrough` fades
+    /// between the two, which is only used after a copying push.
+    Pop {
+        opacity: f32,
+        blend: BlendMode,
+        atop: bool,
+    },
 }
 
-/// Visible drawings of a frame, bottom to top.
-fn stack(shot: &Shot, frame: u32) -> Vec<Item<'_>> {
-    shot.layers
-        .iter()
-        .filter(|l| l.visible && l.opacity > 0.0)
-        .filter_map(|l| {
-            let image = &*l.instances[l.resolve(frame)?].image;
-            (!image.is_blank()).then_some(Item { image, opacity: l.opacity, blend: l.blend })
-        })
-        .collect()
+/// The compositing program for `frame`. `live` replaces the drawing of one
+/// layer, for a stroke in progress.
+pub fn steps<'a>(layers: &'a [Arc<Layer>], frame: u32, live: Option<(usize, &'a Arc<Image>)>) -> Vec<Step<'a>> {
+    let depth = layers.iter().map(|l| l.depth).min().unwrap_or(0);
+    let mut p = Program { layers, frame, live, out: Vec::new() };
+    p.run(0..layers.len(), depth);
+    p.out
+}
+
+struct Program<'a> {
+    layers: &'a [Arc<Layer>],
+    frame: u32,
+    live: Option<(usize, &'a Arc<Image>)>,
+    out: Vec<Step<'a>>,
+}
+
+impl Program<'_> {
+    fn run(&mut self, range: Range<usize>, depth: u8) {
+        // Each sibling together with the start of its contents.
+        let mut start = range.start;
+        let mut siblings: Vec<(usize, usize)> = Vec::new();
+        for i in range {
+            if self.layers[i].depth <= depth {
+                siblings.push((start, i));
+                start = i + 1;
+            }
+        }
+        let shown = |l: &Layer| l.visible && l.opacity > 0.0;
+        let mut at = 0;
+        while at < siblings.len() {
+            let base = siblings[at];
+            let mut end = at + 1;
+            while end < siblings.len() && self.layers[siblings[end].1].clip {
+                end += 1;
+            }
+            let clipped = &siblings[at + 1..end];
+            at = end;
+            let l = &self.layers[base.1];
+            if !shown(l) {
+                continue;
+            }
+            let top = self.out.len();
+            self.out.push(Step::Push { copy: false });
+            if self.emit(base, 1.0, BlendMode::Normal, false) {
+                let bare = self.out.len();
+                for c in clipped.iter().filter(|c| shown(&self.layers[c.1])) {
+                    let c_layer = &self.layers[c.1];
+                    self.emit(*c, c_layer.opacity, c_layer.blend, true);
+                }
+                if self.out.len() > bare {
+                    let blend = if l.blend == BlendMode::PassThrough { BlendMode::Normal } else { l.blend };
+                    self.out.push(Step::Pop { opacity: l.opacity, blend, atop: false });
+                    continue;
+                }
+            }
+            // Nothing clipped to it: no canvas of its own needed.
+            self.out.truncate(top);
+            self.emit(base, l.opacity, l.blend, false);
+        }
+    }
+
+    /// Adds a layer or folder. False if it shows nothing.
+    fn emit(&mut self, (start, idx): (usize, usize), opacity: f32, blend: BlendMode, atop: bool) -> bool {
+        let l = &self.layers[idx];
+        let top = self.out.len();
+        if !l.folder {
+            let image = match self.live {
+                Some((i, image)) if i == idx => image,
+                _ => match l.resolve(self.frame) {
+                    Some(i) => &l.instances[i].image,
+                    None => return false,
+                },
+            };
+            if image.is_blank() {
+                return false;
+            }
+            self.out.push(Step::Draw { layer: idx, image, opacity, blend, atop });
+            return true;
+        }
+        let through = blend == BlendMode::PassThrough && !atop;
+        if through && opacity >= 1.0 {
+            self.run(start..idx, l.depth + 1);
+            return self.out.len() > top;
+        }
+        self.out.push(Step::Push { copy: through });
+        self.run(start..idx, l.depth + 1);
+        if self.out.len() == top + 1 {
+            self.out.truncate(top);
+            return false;
+        }
+        let blend = if blend == BlendMode::PassThrough && !through { BlendMode::Normal } else { blend };
+        self.out.push(Step::Pop { opacity, blend, atop });
+        true
+    }
+}
+
+type Canvas = Vec<[f32; 4]>;
+
+/// Runs the program for one tile into `stack[0]`. False if nothing was drawn.
+fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canvas>) -> bool {
+    if !steps.iter().any(|s| matches!(s, Step::Draw { image, .. } if image.tile(key).is_some())) {
+        return false;
+    }
+    // What erasing reveals: the paper, or nothing inside an isolated folder.
+    let mut floor = vec![paper];
+    let mut sp = 0;
+    if stack.is_empty() {
+        stack.push(vec![paper; TILE_LEN]);
+    }
+    stack[0].fill(paper);
+    for step in steps {
+        match *step {
+            Step::Draw { image, opacity, blend, atop, .. } => {
+                let Some(t) = image.tile(key) else { continue };
+                over_row(&mut stack[sp], t.px(), opacity, blend, atop);
+                if blend == BlendMode::Erase && floor[sp][3] > 0.0 {
+                    for (d, s) in stack[sp].iter_mut().zip(t.px()) {
+                        let k = s[3] as f32 / 255.0 * opacity;
+                        (0..4).for_each(|i| d[i] += floor[sp][i] * k);
+                    }
+                }
+            }
+            Step::Push { copy } => {
+                sp += 1;
+                if stack.len() == sp {
+                    stack.push(vec![[0.0; 4]; TILE_LEN]);
+                }
+                let (low, top) = stack.split_at_mut(sp);
+                if copy {
+                    top[0].copy_from_slice(&low[sp - 1]);
+                } else {
+                    top[0].fill([0.0; 4]);
+                }
+                floor.push(if copy { floor[sp - 1] } else { [0.0; 4] });
+            }
+            Step::Pop { opacity, blend, atop } => {
+                let (low, top) = stack.split_at_mut(sp);
+                let base = floor[sp - 1];
+                for (d, s) in low[sp - 1].iter_mut().zip(&top[0]) {
+                    if blend == BlendMode::PassThrough {
+                        *d = std::array::from_fn(|i| d[i] + (s[i] - d[i]) * opacity);
+                        continue;
+                    }
+                    let s = s.map(|c| c * opacity);
+                    *d = over(*d, s, blend, atop);
+                    if blend == BlendMode::Erase {
+                        (0..4).for_each(|i| d[i] += base[i] * s[3]);
+                    }
+                }
+                floor.pop();
+                sp -= 1;
+            }
+        }
+    }
+    true
 }
 
 /// Flattens one frame to premultiplied pixels of canvas size.
 pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> Vec<Px> {
-    let bg = match project.background.filter(|_| background) {
+    let steps = steps(&shot.layers, frame, None);
+    flatten(&steps, project.canvas(), project.background.filter(|_| background))
+}
+
+/// Runs a compositing program over the canvas.
+pub fn flatten(steps: &[Step], canvas: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
+    let paper = match paper {
         Some(c) => [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0],
         None => [0.0; 4],
     };
-    let items = stack(shot, frame);
-    let canvas = project.canvas();
     let w = canvas.width() as usize;
-    let mut out = vec![bg.map(to_u8); canvas.area()];
+    let mut out = vec![paper.map(to_u8); canvas.area()];
     out.par_chunks_mut(w * TILE_US).enumerate().for_each(|(band, rows)| {
-        let mut acc = vec![bg; TILE_LEN];
+        let mut stack = Vec::new();
         let h = rows.len() / w;
         for tx in 0..w.div_ceil(TILE_US) {
-            let key = (tx as i32, band as i32);
-            let mut touched = false;
-            for item in &items {
-                let Some(t) = item.image.tile(key) else { continue };
-                if !touched {
-                    acc.fill(bg);
-                    touched = true;
-                }
-                over_row(&mut acc, t.px(), item.opacity, item.blend);
+            if !run_tile(steps, (tx as i32, band as i32), paper, &mut stack) {
+                continue;
             }
-            if touched {
-                let n = TILE_US.min(w - tx * TILE_US);
-                for y in 0..h {
-                    let d = y * w + tx * TILE_US;
-                    for (o, a) in rows[d..d + n].iter_mut().zip(&acc[y * TILE_US..]) {
-                        *o = a.map(to_u8);
-                    }
+            let n = TILE_US.min(w - tx * TILE_US);
+            for y in 0..h {
+                let d = y * w + tx * TILE_US;
+                for (o, a) in rows[d..d + n].iter_mut().zip(&stack[0][y * TILE_US..]) {
+                    *o = a.map(to_u8);
                 }
             }
         }
@@ -65,20 +225,21 @@ pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> 
     out
 }
 
-/// Flattens two drawings into one.
-pub fn merge(low: Option<(&Image, f32)>, top: Option<(&Image, f32)>, blend: BlendMode) -> Arc<Image> {
-    let mut out = Image::new();
-    let area = |i: &Option<(&Image, f32)>| i.map_or(IRect::new(0, 0, 0, 0), |i| i.0.tile_bounds());
-    out.update_tiles(area(&low).union(&area(&top)), |key, px| {
-        let mut acc = vec![[0f32; 4]; TILE_LEN];
-        for (item, mode) in [(low, BlendMode::Normal), (top, blend)] {
-            if let Some((t, o)) = item.and_then(|(i, o)| Some((i.tile(key)?, o))) {
-                over_row(&mut acc, t.px(), o, mode);
-            }
-        }
-        px.iter_mut().zip(&acc).for_each(|(p, a)| *p = a.map(to_u8));
+/// Flattens a compositing program into a new drawing, including anything
+/// outside the canvas.
+pub fn flatten_image(steps: &[Step]) -> Image {
+    let area = steps.iter().fold(IRect::new(0, 0, 0, 0), |r, s| match s {
+        Step::Draw { image, .. } => r.union(&image.tile_bounds()),
+        _ => r,
     });
-    Arc::new(out)
+    let mut out = Image::new();
+    out.update_tiles(area, |key, px| {
+        let mut stack = Vec::new();
+        if run_tile(steps, key, [0.0; 4], &mut stack) {
+            px.iter_mut().zip(&stack[0]).for_each(|(p, a)| *p = a.map(to_u8));
+        }
+    });
+    out
 }
 
 /// Box-filtered reduction of a drawing's `canvas` area to `tw` x `th`.
@@ -134,8 +295,13 @@ mod tests {
     #[test]
     fn compose_stacks_layers_over_paper() {
         let mut p = Project::new("p", 300, 200, 24.0);
-        let low = Layer::with_instances("a", 0, vec![Instance::new(solid([255, 0, 0, 255], IRect::new(0, 0, 200, 200)), 1)]);
-        let mut top = Layer::with_instances("b", 0, vec![Instance::new(solid([0, 0, 255, 255], IRect::new(100, 0, 300, 200)), 1)]);
+        let low =
+            Layer::with_instances("a", 0, vec![Instance::new(solid([255, 0, 0, 255], IRect::new(0, 0, 200, 200)), 1)]);
+        let mut top = Layer::with_instances(
+            "b",
+            0,
+            vec![Instance::new(solid([0, 0, 255, 255], IRect::new(100, 0, 300, 200)), 1)],
+        );
         top.opacity = 0.5;
         p.shot_mut(0).layers = vec![Arc::new(low), Arc::new(top)];
         let px = compose(&p, &p.shots[0], 0, true);
@@ -155,11 +321,86 @@ mod tests {
         assert_eq!(t[3], [0; 4]);
     }
 
+    fn paint(name: &str, c: Px, r: IRect) -> Layer {
+        Layer::with_instances(name, 0, vec![Instance::new(solid(c, r), 1)])
+    }
+
+    /// Colours of a one-pixel-high picture, one per listed x.
+    fn row(layers: Vec<Layer>, xs: &[usize]) -> Vec<Px> {
+        let mut p = Project::new("p", 400, 1, 24.0);
+        p.shot_mut(0).layers = layers.into_iter().map(Arc::new).collect();
+        let px = compose(&p, &p.shots[0], 0, true);
+        xs.iter().map(|x| px[*x]).collect()
+    }
+    const RED: Px = [255, 0, 0, 255];
+    const BLUE: Px = [0, 0, 255, 255];
+    const WHITE: Px = [255; 4];
+
+    fn span(a: i32, b: i32) -> IRect {
+        IRect::new(a, 0, b, 1)
+    }
+
     #[test]
-    fn merge_handles_missing_sides() {
-        let a = solid([10, 20, 30, 255], IRect::new(0, 0, 5, 5));
-        assert_eq!(merge(Some((&a, 1.0)), None, BlendMode::Multiply).get(1, 1), [10, 20, 30, 255]);
-        assert_eq!(merge(None, Some((&a, 1.0)), BlendMode::Multiply).get(1, 1), [10, 20, 30, 255]);
-        assert!(merge(None, None, BlendMode::Normal).is_blank());
+    fn clipping_stays_inside_the_base() {
+        let base = paint("base", RED, span(0, 200));
+        let mut shade = paint("shade", BLUE, span(100, 300));
+        assert_eq!(row(vec![base.clone(), shade.clone()], &[50, 150, 250]), [RED, BLUE, BLUE]);
+        shade.clip = true;
+        assert_eq!(row(vec![base.clone(), shade.clone()], &[50, 150, 250]), [RED, BLUE, WHITE]);
+        let mut half = base.clone();
+        half.opacity = 0.5;
+        assert_eq!(row(vec![half, shade.clone()], &[150]), [[128, 128, 255, 255]]);
+        let mut off = base;
+        off.visible = false;
+        assert_eq!(row(vec![off, shade.clone()], &[150]), [WHITE], "hiding the base hides what is clipped to it");
+        assert_eq!(row(vec![shade], &[150]), [BLUE], "nothing to clip to");
+    }
+
+    #[test]
+    fn folders_isolate_or_pass_through() {
+        let bg = paint("bg", RED, span(0, 400));
+        let mut child = paint("child", BLUE, span(0, 200));
+        child.depth = 1;
+        let mut over_child = paint("over", RED, span(100, 200));
+        over_child.depth = 1;
+        let mut folder = Layer::folder("f");
+        let go = |child: &Layer, folder: &Layer| {
+            row(vec![bg.clone(), child.clone(), over_child.clone(), folder.clone()], &[50, 150, 250])
+        };
+        assert_eq!(go(&child, &folder), [BLUE, RED, RED]);
+        folder.opacity = 0.5;
+        // Fading a folder never lets its lower layers shine through its upper ones.
+        assert_eq!(go(&child, &folder), [[128, 0, 128, 255], RED, RED]);
+        folder.blend = BlendMode::Normal;
+        assert_eq!(go(&child, &folder), [[128, 0, 128, 255], RED, RED]);
+        folder.opacity = 1.0;
+        child.blend = BlendMode::Multiply;
+        assert_eq!(go(&child, &folder)[0], BLUE, "isolated: nothing to multiply with");
+        folder.blend = BlendMode::PassThrough;
+        assert_eq!(go(&child, &folder)[0], [0, 0, 0, 255], "pass-through: multiplies the red");
+        folder.visible = false;
+        assert_eq!(go(&child, &folder), [RED; 3]);
+    }
+
+    #[test]
+    fn erase_reveals_paper_or_what_is_under_the_folder() {
+        let mut eraser = paint("e", BLUE, span(0, 200));
+        eraser.blend = BlendMode::Erase;
+        assert_eq!(row(vec![paint("a", RED, span(0, 400)), eraser.clone()], &[50, 250]), [WHITE, RED]);
+        let mut inner = paint("i", BLUE, span(0, 400));
+        inner.depth = 1;
+        eraser.depth = 1;
+        let mut folder = Layer::folder("f");
+        folder.blend = BlendMode::Normal;
+        let l = vec![paint("a", RED, span(0, 400)), inner, eraser, folder];
+        assert_eq!(row(l, &[50, 250]), [RED, BLUE]);
+    }
+
+    #[test]
+    fn live_drawing_replaces_the_stored_one() {
+        let l = vec![Arc::new(Layer::new("a"))];
+        assert!(steps(&l, 0, None).is_empty());
+        let img = solid(RED, span(0, 5));
+        assert_eq!(steps(&l, 0, Some((0, &img))).len(), 1);
     }
 }

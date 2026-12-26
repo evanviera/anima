@@ -50,9 +50,14 @@ fn main() {
         let mut p = Project::new("bench", w, h, 24.0);
         println!("{name}: engine time per display frame (median / worst)");
         let mut last = Image::new();
-        for (preset, size) in
-            [("Ink Pen", 9.0), ("Animation Pencil", 12.0), ("Charcoal", 80.0), ("Bristle", 120.0), ("Soft Airbrush", 300.0), ("Flat Fill", 600.0)]
-        {
+        for (preset, size) in [
+            ("Ink Pen", 9.0),
+            ("Animation Pencil", 12.0),
+            ("Charcoal", 80.0),
+            ("Bristle", 120.0),
+            ("Soft Airbrush", 300.0),
+            ("Flat Fill", 600.0),
+        ] {
             let mut b = brush::builtin().into_iter().find(|b| b.name == preset).unwrap();
             b.set_size(size);
             let (mid, worst, img) = scribble(&b, &p);
@@ -60,7 +65,8 @@ fn main() {
             last = img;
         }
         let image = Arc::new(last);
-        let layers = (0..10).map(|i| Arc::new(Layer::with_instances(format!("{i}"), 0, vec![Instance::new(image.clone(), 1)])));
+        let layers =
+            (0..10).map(|i| Arc::new(Layer::with_instances(format!("{i}"), 0, vec![Instance::new(image.clone(), 1)])));
         p.shot_mut(0).layers = layers.collect();
         time("flatten 10 full layers (CPU)", || render::compose(&p, &p.shots[0], 0, true));
         time("thumbnail", || render::thumbnail(&image, p.canvas(), 96, 54));

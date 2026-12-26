@@ -191,7 +191,9 @@ fn bitmap(r: &mut Reader) -> Res<TipBitmap> {
 fn legacy(r: &mut Reader, version: u16, group: &str, out: &mut Import) -> Res<()> {
     let count = r.u16()?;
     for i in 1..=count {
-        let (Ok(kind), Ok(len)) = (r.u16(), r.u32()) else { break };
+        let (Ok(kind), Ok(len)) = (r.u16(), r.u32()) else {
+            break;
+        };
         let mut b = r.sub(len as usize);
         match legacy_brush(&mut b, kind, version) {
             Ok((name, shape)) => {
@@ -669,7 +671,11 @@ fn preset(
         for (key, slot) in [("szVr", 0), ("opVr", 1)] {
             // The "always use pressure" buttons of the options bar.
             let on = t.flag(["usePressureOverridesSize", "usePressureOverridesOpacity"][slot]);
-            let dynm = if on { Dynamic::pressure(dynamic(t.obj(key)).min) } else { continue };
+            let dynm = if on {
+                Dynamic::pressure(dynamic(t.obj(key)).min)
+            } else {
+                continue;
+            };
             *[&mut b.dynamics.size, &mut b.opacity_dynamics][slot] = dynm;
         }
     }
@@ -712,12 +718,7 @@ mod tests {
             self
         }
         fn key(&mut self, k: &str) -> &mut Self {
-            if k.len() == 4 {
-                self.u32(0)
-            } else {
-                self.u32(k.len() as u32)
-            }
-            .b(k.as_bytes())
+            if k.len() == 4 { self.u32(0) } else { self.u32(k.len() as u32) }.b(k.as_bytes())
         }
         fn head(&mut self, class: &str, n: u32) -> &mut Self {
             self.uni("").key(class).u32(n)

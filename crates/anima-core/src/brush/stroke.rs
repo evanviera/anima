@@ -110,14 +110,8 @@ impl StrokeMode {
             }
             StrokeMode::Shade | StrokeMode::Light => {
                 let mode = if self == StrokeMode::Shade { BlendMode::Multiply } else { BlendMode::Screen };
-                let k = a * d[3];
-                if k <= 0.0 {
-                    return dst;
-                }
-                let o = over(d, [rgb[0] * k, rgb[1] * k, rgb[2] * k, k], mode);
-                // Keep the silhouette: only colour may change.
-                let s = d[3] / o[3].max(1e-6);
-                [o[0] * s, o[1] * s, o[2] * s, d[3]]
+                // Atop keeps the silhouette: only colour may change.
+                over(d, [rgb[0] * a, rgb[1] * a, rgb[2] * a, a], mode, true)
             }
         };
         out.map(to_u8)
@@ -211,9 +205,8 @@ impl Stroke {
             Some(c) if !c.per_tip => jitter_color(c, &params, 1.0, &mut rng),
             _ => params.color,
         };
-        let needs_direction = |d: &ShapeDynamics| {
-            matches!(d.angle.control, Control::Direction | Control::InitialDirection)
-        };
+        let needs_direction =
+            |d: &ShapeDynamics| matches!(d.angle.control, Control::Direction | Control::InitialDirection);
         let main = Emitter::new(
             brush.shape.clone(),
             brush.dynamics,
@@ -372,10 +365,8 @@ impl Stroke {
             return None;
         }
 
-        let done: Vec<_> = dirty
-            .into_par_iter()
-            .filter_map(|key| self.composite(key, clip).map(|t| (key, t)))
-            .collect();
+        let done: Vec<_> =
+            dirty.into_par_iter().filter_map(|key| self.composite(key, clip).map(|t| (key, t))).collect();
         let mut area = IRect::new(0, 0, 0, 0);
         for (key, tile) in done {
             let id = tile.id();
@@ -431,9 +422,7 @@ impl Stroke {
             }
             if let Some(sel) = &self.params.selection {
                 match sel.row(r.x0, y, n) {
-                    Some((_, row)) => {
-                        cov.iter_mut().zip(row).for_each(|(c, s)| *c *= *s as f32 * (1.0 / 255.0))
-                    }
+                    Some((_, row)) => cov.iter_mut().zip(row).for_each(|(c, s)| *c *= *s as f32 * (1.0 / 255.0)),
                     None => continue,
                 }
             }
@@ -868,7 +857,8 @@ mod tests {
 
     #[test]
     fn solid_line_has_the_right_extent_and_colour() {
-        let img = line(&ink(20.0), StrokeParams::new([1.0, 0.0, 0.0], CLIP), Image::new(), (50.0, 100.0), (300.0, 100.0));
+        let img =
+            line(&ink(20.0), StrokeParams::new([1.0, 0.0, 0.0], CLIP), Image::new(), (50.0, 100.0), (300.0, 100.0));
         assert_eq!(img.get(150, 100), [255, 0, 0, 255]);
         let b = img.content_bounds();
         assert!((39..=40).contains(&b.x0) && (310..=311).contains(&b.x1), "{b:?}");

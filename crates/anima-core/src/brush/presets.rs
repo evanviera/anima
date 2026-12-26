@@ -202,7 +202,8 @@ pub fn builtin() -> Vec<Brush> {
             count: 2,
             count_dynamics: Dynamic::OFF,
         });
-        b.color = Some(ColorDynamics { hue: 0.06, saturation: 0.15, brightness: 0.2, per_tip: true, ..Default::default() });
+        b.color =
+            Some(ColorDynamics { hue: 0.06, saturation: 0.15, brightness: 0.2, per_tip: true, ..Default::default() });
     });
     out
 }
@@ -219,7 +220,11 @@ mod tests {
             assert!(cov > 20_000, "{} is nearly invisible: {cov}", b.name);
             let json = serde_json::to_string(&b).unwrap();
             let back: Brush = serde_json::from_str(&json).unwrap();
-            assert!(back.preview(220, 48).read_rect(IRect::from_size(220, 48)) == img.read_rect(IRect::from_size(220, 48)), "{}", b.name);
+            assert!(
+                back.preview(220, 48).read_rect(IRect::from_size(220, 48)) == img.read_rect(IRect::from_size(220, 48)),
+                "{}",
+                b.name
+            );
         }
     }
 

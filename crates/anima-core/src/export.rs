@@ -118,8 +118,14 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     progress.total.store(list.len() as u32, Ordering::Relaxed);
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
-        .args(["-s", &format!("{}x{}", p.width, p.height), "-r", &p.fps.to_string(), "-i", "-"]);
+    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"]).args([
+        "-s",
+        &format!("{}x{}", p.width, p.height),
+        "-r",
+        &p.fps.to_string(),
+        "-i",
+        "-",
+    ]);
     if mov {
         cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
     } else {
