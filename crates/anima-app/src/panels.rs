@@ -312,7 +312,8 @@ fn transform_options(app: &mut App, ui: &mut Ui) {
     }
     let reach = app.transform_reach();
     ui.label(reach);
-    ui.checkbox(&mut app.transform_all, "Every drawing of the layer");
+    let all = if app.several() { "Every drawing of these layers" } else { "Every drawing of the layer" };
+    ui.checkbox(&mut app.transform_all, all);
     ui.add_space(6.0);
     let on = app.canvas.touched();
     let apply = egui::Button::new("Apply").fill(if on { theme::ACCENT_DIM } else { theme::RAISED });

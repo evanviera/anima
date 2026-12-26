@@ -144,6 +144,8 @@ fn from_tvpaint(name: &str) -> Option<Cmd> {
         "NewLayer" => NewLayer,
         "LayerUp" => LayerUp,
         "LayerDown" => LayerDown,
+        "LayerUpSelection" => AddLayerUp,
+        "LayerDownSelection" => AddLayerDown,
         "LayerMoveUp" => MoveLayerUp,
         "LayerMoveDown" => MoveLayerDown,
         "LayerMergeSelected" | "LayerMerge" => MergeDown,

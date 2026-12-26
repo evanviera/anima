@@ -5,7 +5,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 ![Anima](docs/screenshot.png)
 
 - **Pixel brushes** with pressure, tilt, texture, dual brushes and scattering. **Photoshop `.abr` brushes** import directly.
-- **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy.
+- **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
 - **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
@@ -84,6 +84,17 @@ Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linu
 - While a layer is locked or follows, painting on it never splits or adds drawings. Pasted drawings go into the ones that are there.
 - **Dragging drawings** moves later ones along. Hold `Shift` while you drag to drop them over what is there instead. *Timing › Paste and drop over what is there* makes that the usual way.
 - **Join identical neighbours** makes one long drawing of several that look the same.
+
+## Several layers at once
+
+`Ctrl` + click on a layer adds it to the selection, `Shift` + click selects all up to it, and so do `Shift+Up` and `Shift+Down`. `Ctrl+Alt+A` selects all layers. The brighter outline marks the current one, which you paint on.
+
+From then on commands go for all of them: new, duplicated, split and deleted drawings, exposures and everything else about timing, marks, clearing, moving and transforming, copy and paste, opacity, blend mode, visibility, locks, labels, groups, folders and merging. Locked layers are left alone.
+
+- `Shift` + click on a drawing of another layer selects the block in between, over all layers from here to there. Drag the block to move it in time, with `Alt` for a copy.
+- Edges of drawings that lie at the same frame are dragged together.
+- With a folder selected, the transform tool moves everything in it.
+- What was copied from several layers goes back onto as many selected layers, or onto new ones if only one is selected.
 
 ## Camera
 

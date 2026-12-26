@@ -1,6 +1,6 @@
 //! Commands about the timing of whole layers and runs of drawings.
 
-use crate::app::{App, Clip};
+use crate::app::App;
 use crate::commands::{self, Cmd};
 use crate::dialogs::{buttons, Dialog, Outcome};
 use crate::prefs::Structure;
@@ -8,6 +8,7 @@ use crate::theme;
 use anima_core::timing::{Amount, Cycle};
 use anima_core::{Instance, Layer, Timing};
 use egui::Ui;
+use std::cell::Cell;
 use std::ops::RangeInclusive;
 
 /// The last frame that can be reached in the timeline.
@@ -63,9 +64,16 @@ impl App {
         free
     }
 
-    /// The selected drawings, or all of the layer.
+    /// The selected drawings of the current layer, or all of them.
     pub fn chosen_or_all(&self) -> RangeInclusive<usize> {
-        self.timeline.range.clone().unwrap_or(0..=self.layer().instances.len() - 1)
+        self.chosen_or_all_on(self.cursor.layer).unwrap_or(0..=0)
+    }
+
+    /// The selected layers whose timing these commands can change.
+    fn timed(&mut self) -> Vec<usize> {
+        let mut list = self.timeable();
+        list.retain(|i| self.shot().layers[*i].coloring.is_none());
+        list
     }
 
     /// Runs one of the commands of this module.
@@ -75,11 +83,10 @@ impl App {
             Cmd::PasteOver => self.paste(true),
             Cmd::CutToLayer | Cmd::CopyToLayer => self.to_new_layer(cmd == Cmd::CutToLayer),
             Cmd::SelectDrawings => {
-                let last = self.layer().instances.len() - 1;
-                self.timeline.range = Some(0..=last);
+                self.select_time(0..u32::MAX);
             }
             Cmd::SetExposure => {
-                if self.timing_free() {
+                if !self.timed().is_empty() {
                     match self.chosen() {
                         Some(_) => (self.timeline.type_exposure, self.hide_panels) = (true, false),
                         None => self.toast("There is no drawing here"),
@@ -87,37 +94,37 @@ impl App {
                 }
             }
             Cmd::RepeatDrawings => {
-                if self.timing_free() {
+                if !self.timed().is_empty() {
                     let mut r = self.timeline.repeat.clone();
                     r.until = self.shot().range().end;
                     self.dialog = Some(Dialog::Repeat(r));
                 }
             }
             Cmd::Stretch => {
-                if self.timing_free() {
+                if !self.timed().is_empty() {
                     let frames = self.layer().instances[self.chosen_or_all()].iter().map(|i| i.len).sum();
                     self.dialog = Some(Dialog::Stretch(Stretch { frames }));
                 }
             }
             Cmd::JoinSame => {
-                if self.timing_free() {
-                    let r = self.chosen_or_all();
-                    let gone = self.edit_shot("Join identical neighbours", |s, c| s.layer_mut(c.layer).join_same(r));
-                    if gone == 0 {
+                let gone = Cell::new(0);
+                let list = self.timed();
+                let done = self.edit_chosen("Join identical neighbours", &list, App::chosen_or_all_on, |l, r| {
+                    gone.set(gone.get() + l.join_same(r));
+                });
+                self.timeline.range = None;
+                match gone.get() {
+                    _ if !done => {}
+                    0 => {
                         self.history.discard_last();
                         self.toast("No neighbours look the same");
-                    } else {
-                        self.toast(format!("Joined, {} fewer", plural(gone, "drawing")));
                     }
+                    n => self.toast(format!("Joined, {} fewer", plural(n, "drawing"))),
                 }
             }
             Cmd::ReverseDrawings => {
-                if self.timing_free() {
-                    let keep = self.timeline.range.clone();
-                    let r = self.chosen_or_all();
-                    self.edit_layer("Reverse", layer, |l| l.instances[r].reverse());
-                    self.timeline.range = keep;
-                }
+                let list = self.timed();
+                self.edit_chosen("Reverse", &list, App::chosen_or_all_on, |l, r| l.instances[r].reverse());
             }
             Cmd::DuplicateStructure | Cmd::DuplicateStructureBelow => {
                 self.duplicate_structure(cmd == Cmd::DuplicateStructure)
@@ -128,7 +135,9 @@ impl App {
             },
             Cmd::LockTiming => {
                 let timing = if self.layer().timing == Timing::Free { Timing::Locked } else { Timing::Free };
-                self.set_timing(layer, timing);
+                let mut list = self.drawn();
+                list.retain(|i| self.shot().layers[*i].coloring.is_none());
+                self.set_timing(&list, timing);
             }
             _ => {}
         }
@@ -139,36 +148,52 @@ impl App {
         (0..idx).rev().find(|i| !l[*i].folder && l[*i].coloring.is_none())
     }
 
-    pub fn set_timing(&mut self, idx: usize, timing: Timing) {
+    pub fn set_timing(&mut self, list: &[usize], timing: Timing) {
         let label = if timing == Timing::Free { "Unlock timing" } else { "Lock timing" };
-        self.edit_layer(label, idx, |l| l.timing = timing);
+        self.edit_shot(label, |s, _| list.iter().for_each(|i| s.layer_mut(*i).timing = timing));
     }
 
     fn duplicate_structure(&mut self, above: bool) {
-        let (shot, idx) = (self.shot(), self.cursor.layer);
+        let mut list = self.drawn();
+        list.retain(|i| self.shot().layers[*i].coloring.is_none() || !self.several());
+        let shot = self.shot();
         // All go by the first one, so that none depends on one in between.
-        let first = shot.timing_source(idx).unwrap_or(idx);
-        let source = &shot.layers[first];
-        let timing = match self.prefs.structure {
+        let sources: Vec<(u64, usize)> =
+            list.iter().map(|i| (shot.layers[*i].id, shot.timing_source(*i).unwrap_or(*i))).collect();
+        let timing = |source: &Layer| match self.prefs.structure {
             Structure::Follow if source.coloring.is_none() => Timing::Follows(source.id),
             Structure::Free => Timing::Free,
             _ => Timing::Locked,
         };
-        let (name, follows) = (source.name.clone(), matches!(timing, Timing::Follows(_)));
-        self.edit_shot("Duplicate structure", |s, c| c.layer = s.duplicate_structure(c.layer, timing, above));
-        self.timeline.reveal_layer = true;
+        let plan: Vec<(u64, Timing)> = sources.iter().map(|(id, of)| (*id, timing(&shot.layers[*of]))).collect();
+        let Some((name, kind)) = sources.first().map(|s| shot.layers[s.1].name.clone()).zip(plan.first().map(|p| p.1))
+        else {
+            return;
+        };
+        let new = self.edit_shot("Duplicate structure", |s, _| {
+            let mut new = Vec::new();
+            for (id, timing) in plan {
+                let made = s.find(id).map(|i| s.duplicate_structure(i, timing, above));
+                new.extend(made.map(|i| s.layers[i].id));
+            }
+            new
+        });
+        self.select_new(&new);
+        if new.len() > 1 {
+            return self.toast(format!("Duplicated the structure of {} layers", new.len()));
+        }
         let new = &self.layer().name;
-        self.toast(match timing {
-            _ if follows => format!("“{new}” follows the timing of “{name}”"),
+        self.toast(match kind {
+            Timing::Follows(_) => format!("“{new}” follows the timing of “{name}”"),
             Timing::Locked => format!("“{new}” has the timing of “{name}”, locked"),
-            _ => format!("“{new}” has the timing of “{name}”"),
+            Timing::Free => format!("“{new}” has the timing of “{name}”"),
         });
     }
 
     /// Gives a layer the timing of another one, and has it `follow` from then
     /// on.
     pub fn match_timing(&mut self, idx: usize, of: usize, follow: bool) {
-        self.go_to_layer(idx);
+        self.make_current(idx);
         if !self.unlocked() || (!follow && !self.timing_free()) {
             return;
         }
@@ -194,81 +219,58 @@ impl App {
         self.toast(text);
     }
 
-    /// Selected drawings, or what is selected of them, on a layer of their own.
+    /// Selected drawings, or what is selected of them, on layers of their own.
     fn to_new_layer(&mut self, cut: bool) {
         self.commit_float();
-        if cut && !self.unlocked() {
+        let list = if cut { self.paintable() } else { self.drawn() };
+        let chosen = list.iter().filter(|i| self.shot().layers[**i].coloring.is_none());
+        let chosen: Vec<_> = chosen.filter_map(|i| Some((self.shot().layers[*i].id, self.seen_on(*i)?))).collect();
+        if list.is_empty() {
             return;
         }
-        let Some(range) = self.chosen_or_seen() else { return self.toast("There is no drawing here") };
         let mask = self.selection.as_ref().map(|s| s.mask.clone());
         let label = if cut { "Cut to a new layer" } else { "Copy to a new layer" };
-        let new = self.edit_shot(label, |s, c| {
-            let new = s.lift(c.layer, range, mask.as_deref(), cut)?;
-            c.layer = new;
-            Some(new)
+        let new = self.edit_shot(label, |s, _| {
+            let mut new = Vec::new();
+            for (id, r) in chosen {
+                let made = s.find(id).and_then(|i| s.lift(i, r, mask.as_deref(), cut));
+                new.extend(made.map(|i| s.layers[i].id));
+            }
+            new
         });
-        if new.is_none() {
+        if new.is_empty() {
             self.history.discard_last();
             return self.toast("There is nothing here to put on a new layer");
         }
-        self.timeline.reveal_layer = true;
-    }
-
-    pub fn paste(&mut self, over: bool) {
-        let list = match self.clip.clone() {
-            Some(Clip::Pixels(image)) => {
-                return match self.target() {
-                    Ok(t) => self.start_float(t, image, true),
-                    Err(e) => self.toast(e),
-                }
-            }
-            Some(Clip::Drawings(list)) if self.unlocked() => list,
-            _ => return,
-        };
-        if let Some(note) = self.timing_note(self.cursor.layer) {
-            // The pictures go into the drawings there are.
-            let Some((i, _)) = self.layer().locate(self.cursor.frame) else { return self.toast(note) };
-            let n = self.edit_shot("Paste drawings", |s, c| s.layer_mut(c.layer).fill_in(i, &list));
-            if n < list.len() {
-                self.toast(format!(
-                    "There was room for {} only: the timing of this layer is locked",
-                    plural(n, "drawing")
-                ));
-            }
-            return;
-        }
-        self.edit_shot("Paste drawings", |s, c| {
-            let l = s.layer_mut(c.layer);
-            let copies: Vec<Instance> = list.iter().map(Instance::copy).collect();
-            match l.locate(c.frame) {
-                Some((i, _)) if !over => {
-                    l.instances.splice(i + 1..i + 1, copies);
-                    c.frame = l.head(i + 1);
-                }
-                None if c.frame < l.start && !over => {
-                    // Up to the first drawing, in place of a new one.
-                    l.new_drawing(c.frame);
-                    l.instances.splice(0..1, copies);
-                }
-                // At the end there is nothing to move along.
-                _ => _ = l.overwrite(c.frame, copies),
-            }
-        });
-        self.timeline.reveal_frame = true;
+        self.select_new(&new);
     }
 
     fn repeat_drawings(&mut self, r: &Repeat) {
-        let range = self.chosen_or_all();
-        let r = r.clone();
-        let new = self.edit_shot("Repeat drawings", |s, c| r.apply(s.layer_mut(c.layer), range));
-        if new == 0 {
+        let new = Cell::new(0);
+        let list = self.timed();
+        self.edit_chosen("Repeat drawings", &list, App::chosen_or_all_on, |l, range| {
+            new.set(new.get() + r.apply(l, range));
+        });
+        self.timeline.range = None;
+        if new.get() == 0 {
             self.history.discard_last();
             self.toast("That is already as far as these drawings go");
         } else {
-            self.toast(format!("Added {}", plural(new, "drawing")));
+            self.toast(format!("Added {}", plural(new.get(), "drawing")));
         }
-        self.timeline.repeat = r;
+        self.timeline.repeat = r.clone();
+    }
+
+    /// Stretches the drawings of the current layer to a length, and those of
+    /// the other selected layers by as much.
+    fn stretch_drawings(&mut self, to: u32) {
+        let sum = |l: &[Instance]| l.iter().map(|i| i.len).sum::<u32>();
+        let from = sum(&self.layer().instances[self.chosen_or_all()]).max(1);
+        let list = self.timed();
+        self.edit_chosen("Stretch drawings", &list, App::chosen_or_all_on, |l, r| {
+            let own = sum(&l.instances[r.clone()]) as f64;
+            l.fit(r, (own * to as f64 / from as f64).round() as u32);
+        });
     }
 }
 
@@ -287,6 +289,21 @@ impl Repeat {
     }
 }
 
+/// Says so if more than one layer is about to change.
+fn others_note(ui: &mut Ui, app: &App) {
+    let n = app.drawn().len().saturating_sub(1);
+    if n > 0 {
+        ui.weak(format!(
+            "That is “{}”. {} selected as well and changed alike.",
+            app.layer().name,
+            match n {
+                1 => "Another layer is".to_owned(),
+                n => format!("{n} other layers are"),
+            }
+        ));
+    }
+}
+
 pub fn repeat_dialog(ui: &mut Ui, r: &mut Repeat, app: &App) -> Outcome {
     ui.heading("Repeat drawings");
     let (l, range) = (app.layer(), app.chosen_or_all());
@@ -294,6 +311,7 @@ pub fn repeat_dialog(ui: &mut Ui, r: &mut Repeat, app: &App) -> Outcome {
     let which = if app.timeline.range.is_some() { "selected" } else { "in this layer" };
     let n = range.clone().count();
     ui.weak(format!("{} {which}, {}", plural(n, "drawing"), plural(frames as usize, "frame")));
+    others_note(ui, app);
     ui.horizontal(|ui| {
         for c in Cycle::ALL {
             ui.selectable_value(&mut r.cycle, c, c.label());
@@ -340,6 +358,7 @@ pub fn stretch_dialog(ui: &mut Ui, s: &mut Stretch, app: &App) -> Outcome {
     let frames: u32 = l.instances[range.clone()].iter().map(|i| i.len).sum();
     let which = if app.timeline.range.is_some() { "selected" } else { "in this layer" };
     ui.weak(format!("{} {which}, {}", plural(n as usize, "drawing"), plural(frames as usize, "frame")));
+    others_note(ui, app);
     let head = l.head(*range.start());
     ui.horizontal(|ui| {
         ui.label("New length");
@@ -358,11 +377,7 @@ pub fn stretch_dialog(ui: &mut Ui, s: &mut Stretch, app: &App) -> Outcome {
     match buttons(ui, "Stretch", s.frames != frames) {
         Some(true) => {
             let to = s.frames;
-            Outcome::Do(Box::new(move |app| {
-                let keep = app.timeline.range.clone();
-                app.edit_shot("Stretch drawings", |s, c| s.layer_mut(c.layer).fit(range, to));
-                app.timeline.range = keep;
-            }))
+            Outcome::Do(Box::new(move |app| app.stretch_drawings(to)))
         }
         Some(false) => Outcome::Close,
         None => Outcome::Stay,
@@ -372,10 +387,11 @@ pub fn stretch_dialog(ui: &mut Ui, s: &mut Stretch, app: &App) -> Outcome {
 /// Exposure of the drawing under the playhead or the selected ones, to type or
 /// to drag.
 pub fn exposure_field(app: &mut App, ui: &mut Ui) {
-    let range = app.chosen();
-    let mut n = range.clone().map_or(1, |r| app.layer().instances[*r.start()].len);
     let l = app.layer();
-    let range = range.filter(|_| !l.folder && !l.locked && l.timing == Timing::Free);
+    let range = app.chosen().filter(|_| !l.folder);
+    let mut n = range.clone().map_or(1, |r| l.instances[*r.start()].len);
+    let free = !l.folder && !l.locked && l.timing == Timing::Free;
+    let range = range.filter(|_| free || app.several());
     let digits = n.to_string().len();
     let field = egui::DragValue::new(&mut n).range(1..=9_999).speed(0.1).prefix("× ").update_while_editing(false);
     let tip = format!("Exposure of this drawing, or of the selected ones  ({})", Cmd::SetExposure.shortcut(ui.ctx()));
@@ -385,12 +401,15 @@ pub fn exposure_field(app: &mut App, ui: &mut Ui) {
         theme::select_all(ui.ctx(), r.id, digits);
     }
     let Some(range) = range.filter(|_| r.changed()) else { return };
+    let list = app.timed();
+    let all: Vec<_> = list.iter().filter_map(|i| Some((*i, app.chosen_on(*i)?))).collect();
     let keep = app.timeline.range.clone();
     let key = 0x0E_0000_0000 + app.layer().instances[*range.start()].id;
     app.edit_keyed("Set exposure", key, |p, c| {
-        let l = p.shot_mut(c.shot).layer_mut(c.layer);
-        range.clone().for_each(|i| l.set_exposure(i, n));
-        if keep.is_none() {
+        let s = p.shot_mut(c.shot);
+        all.into_iter().for_each(|(i, r)| r.for_each(|d| s.layer_mut(i).set_exposure(d, n)));
+        let l = &s.layers[c.layer];
+        if keep.is_none() && free {
             // The playhead stays on the drawing.
             c.frame = c.frame.min(l.head(*range.start()) + n - 1);
         }
@@ -406,11 +425,10 @@ pub fn drawing_items(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         for n in 1..=4u32 {
             if ui.button(format!("On {n}s")).clicked() {
-                if app.timing_free() {
-                    let (keep, r) = (app.timeline.range.clone(), app.chosen_or_all());
-                    app.edit_shot("Set exposure", |s, c| r.for_each(|i| s.layer_mut(c.layer).set_exposure(i, n)));
-                    app.timeline.range = keep;
-                }
+                let list = app.timed();
+                app.edit_chosen("Set exposure", &list, App::chosen_or_all_on, |l, r| {
+                    r.for_each(|i| l.set_exposure(i, n));
+                });
                 ui.close();
             }
         }
@@ -459,7 +477,7 @@ pub fn layer_items(app: &mut App, ui: &mut Ui, idx: usize) {
                 let button = egui::Button::new(&l.name).selected(on);
                 if ui.add_enabled(shot.can_follow(idx, *i), button).clicked() {
                     if on {
-                        app.set_timing(idx, Timing::Free);
+                        app.set_timing(&[idx], Timing::Free);
                     } else {
                         app.match_timing(idx, *i, true);
                     }

@@ -181,7 +181,7 @@ pub fn import(data: &[u8], name: &str, progress: &Progress) -> Result<Import, Tv
         // Only worth a mention if the paper can be seen.
         if c.paper != project.background {
             let px = render::flatten(
-                &render::steps(&shot.layers, shot.range().start, None, &|_| None),
+                &render::steps(&shot.layers, shot.range().start, &[], &|_| None),
                 project.canvas(),
                 None,
             );

@@ -215,7 +215,7 @@ impl Canvas {
 
     /// What is on screen differs from what is stored.
     pub fn is_live(&self) -> bool {
-        self.live().is_some()
+        !self.live().is_empty()
     }
 
     /// There is a transform or paste that has not been applied yet.
@@ -291,12 +291,12 @@ impl Canvas {
         self.matrix(ppp).invert().map_or((0.0, 0.0), |m| m.apply(p.x, p.y))
     }
 
-    /// The drawing to show instead of the stored one.
-    fn live(&self) -> Option<(usize, &Arc<Image>)> {
+    /// The drawings to show instead of the stored ones, and their layers.
+    fn live(&self) -> Vec<(usize, &Arc<Image>)> {
         match &self.gesture {
-            Gesture::Paint(p) => Some((p.target.layer, &p.image)),
-            Gesture::Ruled(r) => Some((r.target.layer, &r.image)),
-            _ => self.float.as_ref().filter(|f| f.touched).map(|f| (f.target.layer, &f.composed)),
+            Gesture::Paint(p) => vec![(p.target.layer, &p.image)],
+            Gesture::Ruled(r) => vec![(r.target.layer, &r.image)],
+            _ => self.float.as_ref().filter(|f| f.touched).map_or(Vec::new(), |f| f.live()),
         }
     }
 }
@@ -418,7 +418,7 @@ impl App {
         let (x, y) = (x.floor() as i32, y.floor() as i32);
         // The paper has no end while the camera can move over it.
         let paper = self.project.background.filter(|_| self.camera_in_use() || self.project.canvas().contains(x, y));
-        let steps = render::steps(&self.shot().layers, self.cursor.frame, None, &|i| self.colored(i));
+        let steps = render::steps(&self.shot().layers, self.cursor.frame, &[], &|i| self.colored(i));
         let p = unpremultiply(render::sample(&steps, x, y, paper));
         (p[3] > 0).then_some([p[0], p[1], p[2]])
     }
@@ -434,7 +434,7 @@ impl App {
         let p = self.canvas.pointer.filter(|p| self.canvas.rect.contains(*p))?;
         let (x, y) = self.canvas.to_canvas(p, self.files.ctx.pixels_per_point());
         let (x, y) = (x.floor() as i32, y.floor() as i32);
-        let steps = render::steps(&self.shot().layers, self.cursor.frame, None, &|i| self.colored(i));
+        let steps = render::steps(&self.shot().layers, self.cursor.frame, &[], &|i| self.colored(i));
         // Lines are thin, so look around a little before going deeper.
         steps.iter().rev().find_map(|s| match s {
             Step::Draw { layer, image, .. } => {
@@ -527,8 +527,8 @@ impl App {
             Tool::Transform => {
                 if self.canvas.float.is_none() {
                     match self.target() {
-                        Err(e) => self.toast(e),
-                        Ok(_) => self.toast("There is nothing here to move"),
+                        Err(e) if !self.layer().folder => self.toast(e),
+                        _ => self.toast("There is nothing here to move"),
                     }
                 }
                 let ppp = self.files.ctx.pixels_per_point();
@@ -786,7 +786,7 @@ fn job(app: &mut App, overlaid: bool) -> Job {
     let p = &app.project;
     let shot = app.shot();
     let live = app.canvas.live();
-    let steps = render::steps(&shot.layers, app.cursor.frame, live, &|i| app.colored(i));
+    let steps = render::steps(&shot.layers, app.cursor.frame, &live, &|i| app.colored(i));
     let mut ops: Vec<Op> = Vec::with_capacity(steps.len());
     let still = app.player.is_none() && app.flip.is_none();
     let light = app.prefs.onion.on && still && !overlaid;
@@ -815,7 +815,8 @@ fn job(app: &mut App, overlaid: bool) -> Job {
     let (current, l) = (app.cursor.layer, app.layer());
     if l.coloring.is_some() && still && !overlaid && shot.shown(current) {
         let stored = l.resolve(app.cursor.frame).map(|i| &l.instances[i].image);
-        if let Some(image) = live.map(|l| l.1).or(stored).filter(|i| !i.is_blank()) {
+        let live = live.iter().find(|(i, _)| *i == current).map(|(_, image)| *image);
+        if let Some(image) = live.or(stored).filter(|i| !i.is_blank()) {
             let (image, blend) = (image.clone(), BlendMode::Normal);
             let tint = [0.0, 0.0, 0.0, 0.3];
             ops.push(Op::Draw(DrawItem { image, opacity: 0.9, blend, atop: false, tint }));

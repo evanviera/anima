@@ -26,15 +26,24 @@ pub struct Rig {
     pub place: Placement,
 }
 
-pub struct Float {
-    pub target: Target,
+/// What was lifted off the drawing of one layer.
+struct Piece {
+    target: Target,
     /// The drawing without the lifted pixels.
     rest: Arc<Image>,
     lifted: Arc<Image>,
+    preview: Arc<Image>,
+    composed: Arc<Image>,
+}
+
+/// Lifted pixels, from all selected layers. They move together.
+pub struct Float {
+    /// The drawings it was made for, also those with nothing to lift.
+    of: Vec<Target>,
+    /// From bottom to top.
+    pieces: Vec<Piece>,
     rig: Rig,
     clip: IRect,
-    pub preview: Arc<Image>,
-    pub composed: Arc<Image>,
     /// False until something was moved: applying then does nothing.
     pub touched: bool,
     pasted: bool,
@@ -259,31 +268,50 @@ impl Float {
     }
 
     fn refresh(&mut self) {
-        self.preview = Arc::new(transform(&self.lifted, &self.rig.matrix(), self.clip));
-        self.composed = Arc::new(paste(&self.rest, &self.preview));
+        let (m, clip) = (self.rig.matrix(), self.clip);
+        self.pieces.par_iter_mut().for_each(|p| {
+            p.preview = Arc::new(transform(&p.lifted, &m, clip));
+            p.composed = Arc::new(paste(&p.rest, &p.preview));
+        });
+    }
+
+    /// Which layers look different while this is going on, and how.
+    pub fn live(&self) -> Vec<(usize, &Arc<Image>)> {
+        self.pieces.iter().map(|p| (p.target.layer, &p.composed)).collect()
+    }
+
+    /// The moved pixels of each layer.
+    pub fn previews(&self) -> impl Iterator<Item = &Arc<Image>> {
+        self.pieces.iter().map(|p| &p.preview)
     }
 }
 
 impl App {
-    /// Starts moving `lifted`, which lies on top of `target`'s drawing.
-    pub fn start_float(&mut self, target: Target, lifted: Arc<Image>, pasted: bool) {
+    /// Starts moving a pasted picture, which lies on top of `target`'s drawing.
+    pub fn start_float(&mut self, target: Target, image: Arc<Image>) {
         self.commit_float();
         let rest = target.image.clone();
-        self.lift(target, rest, lifted, pasted);
+        self.lift(vec![(target, rest, image)], true);
         self.tool = Tool::Transform;
     }
 
-    fn lift(&mut self, target: Target, rest: Arc<Image>, lifted: Arc<Image>, pasted: bool) {
-        let bounds = lifted.content_bounds();
-        if bounds.is_empty() {
-            return;
-        }
+    /// Takes hold of (drawing, what stays of it, what is lifted).
+    fn lift(&mut self, parts: Vec<(Target, Arc<Image>, Arc<Image>)>, pasted: bool) {
+        let of = parts.iter().map(|p| p.0.clone()).collect();
+        let parts = parts.into_iter().filter(|p| !p.2.content_bounds().is_empty());
+        let pieces: Vec<Piece> = parts
+            .map(|(target, rest, lifted)| Piece {
+                composed: target.image.clone(),
+                preview: lifted.clone(),
+                target,
+                rest,
+                lifted,
+            })
+            .collect();
+        let Some(bounds) = pieces.iter().map(|p| p.lifted.content_bounds()).reduce(|a, b| a.union(&b)) else { return };
         let mut f = Float {
-            composed: target.image.clone(),
-            preview: lifted.clone(),
-            target,
-            rest,
-            lifted,
+            of,
+            pieces,
             rig: Rig::new(bounds),
             clip: self.project.sheet(),
             touched: pasted,
@@ -296,6 +324,22 @@ impl App {
         self.canvas.float = Some(f);
     }
 
+    /// The layers a transform works on: the selected ones, or all in the
+    /// folder that is selected.
+    fn moved_layers(&self) -> Vec<usize> {
+        if self.layer().folder {
+            self.shot().leaves(&self.picked())
+        } else {
+            self.drawn()
+        }
+    }
+
+    /// The drawings under the playhead that can be moved.
+    fn movable(&self) -> Vec<Target> {
+        let list = self.moved_layers().into_iter().filter_map(|i| self.target_on(i).ok());
+        list.filter(|t| t.prepare != Prepare::NewDrawing && !t.image.is_blank()).collect()
+    }
+
     /// While the transform tool is active, something is always lifted: the
     /// selection or the whole drawing.
     pub fn refresh_float(&mut self) {
@@ -305,31 +349,32 @@ impl App {
             }
             return;
         }
-        if let Some(f) = &self.canvas.float {
-            let at = (f.target.layer, f.target.frame) == (self.cursor.layer, self.cursor.frame);
-            if f.touched || (at && self.canvas_float_current()) {
-                return;
-            }
-        }
-        self.canvas.float = None;
-        let Ok(target) = self.target() else { return };
-        if target.prepare == Prepare::NewDrawing || target.image.is_blank() {
+        if self.canvas.touched() {
             return;
         }
-        let (lifted, rest) = match &self.selection {
-            Some(s) => s.mask.cut(&target.image),
-            None => ((*target.image).clone(), Image::new()),
-        };
-        self.lift(target, Arc::new(rest), Arc::new(lifted), false);
+        let targets = self.movable();
+        if self.canvas.float.as_ref().is_some_and(|f| self.is_current(f, &targets)) {
+            return;
+        }
+        self.canvas.float = None;
+        let mask = self.selection.as_ref().map(|s| s.mask.clone());
+        let parts = targets.into_par_iter().map(|t| {
+            let (lifted, rest) = match &mask {
+                Some(m) => m.cut(&t.image),
+                None => ((*t.image).clone(), Image::new()),
+            };
+            (t, Arc::new(rest), Arc::new(lifted))
+        });
+        self.lift(parts.collect(), false);
     }
 
-    fn canvas_float_current(&self) -> bool {
-        let Some(f) = &self.canvas.float else { return false };
+    fn is_current(&self, f: &Float, targets: &[Target]) -> bool {
         let same_selection = match (&self.selection, &f.selection) {
             (Some(a), Some(b)) => Arc::ptr_eq(&a.mask, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        same_selection && self.target().is_ok_and(|t| Arc::ptr_eq(&t.image, &f.target.image))
+        let same = |a: &Target, b: &Target| (a.layer, a.frame) == (b.layer, b.frame) && Arc::ptr_eq(&a.image, &b.image);
+        same_selection && f.of.len() == targets.len() && f.of.iter().zip(targets).all(|(a, b)| same(a, b))
     }
 
     fn reach(&self) -> Reach {
@@ -344,10 +389,21 @@ impl App {
 
     /// What the options bar says about it.
     pub fn transform_reach(&self) -> String {
-        match (self.reach(), &self.timeline.range) {
-            (Reach::Selected, Some(r)) => format!("{} selected drawings", r.clone().count()),
-            (Reach::Layer, _) => format!("All {} drawings", self.layer().instances.len()),
-            _ => "This drawing".into(),
+        let list = self.moved_layers();
+        let count = |i: &usize| self.shot().layers[*i].instances.len();
+        let what = match self.reach() {
+            Reach::Selected => {
+                let n: usize = list.iter().filter_map(|i| self.chosen_on(*i)).map(|r| r.count()).sum();
+                format!("{n} selected drawings")
+            }
+            Reach::Layer => format!("All {} drawings", list.iter().map(count).sum::<usize>()),
+            Reach::One if list.len() > 1 => "The drawings here".into(),
+            Reach::One => "This drawing".into(),
+        };
+        if list.len() > 1 {
+            format!("{what} on {} layers", list.len())
+        } else {
+            what
         }
     }
 
@@ -356,27 +412,38 @@ impl App {
         let Some(f) = self.canvas.float.take().filter(|f| f.touched) else { return };
         let (matrix, reach) = (f.rig.matrix(), if f.pasted { Reach::One } else { self.reach() });
         if reach == Reach::One {
-            self.commit_drawing(if f.pasted { "Paste" } else { "Transform" }, &f.target, (*f.composed).clone());
+            self.edit_shot(if f.pasted { "Paste" } else { "Transform" }, |s, _| {
+                f.pieces.iter().for_each(|p| p.target.put(s, p.composed.clone()));
+            });
         } else {
-            let range = self.timeline.range.clone();
+            let layers = self.moved_layers();
+            let usable = |i: &usize| self.target_on(*i).is_ok() || !self.shot().layers[*i].locked;
+            let chosen: Vec<_> = layers
+                .into_iter()
+                .filter(usable)
+                .filter_map(|i| match reach {
+                    Reach::Selected => Some((i, self.chosen_on(i)?)),
+                    _ => Some((i, 0..=self.shot().layers[i].instances.len() - 1)),
+                })
+                .collect();
+            let keep = self.timeline.range.clone();
             let (mask, clip) = (f.selection.clone(), f.clip);
             self.edit_shot("Transform drawings", |s, _| {
-                let all = &mut s.layer_mut(f.target.layer).instances;
-                let chosen = match &range {
-                    Some(r) if reach == Reach::Selected => &mut all[r.clone()],
-                    _ => &mut all[..],
-                };
                 // Drawings that are used twice stay the same drawing.
-                let mut images: HashMap<u64, Arc<Image>> =
-                    chosen.iter().map(|i| (i.image.rev(), i.image.clone())).collect();
+                let mut images: HashMap<u64, Arc<Image>> = HashMap::new();
+                for (i, r) in &chosen {
+                    images.extend(s.layers[*i].instances[r.clone()].iter().map(|i| (i.image.rev(), i.image.clone())));
+                }
                 images.par_iter_mut().for_each(|(_, image)| {
                     *image = Arc::new(transform_drawing(image, mask.as_deref(), &matrix, clip));
                 });
-                for i in chosen {
-                    i.image = images[&i.image.rev()].clone();
+                for (i, r) in chosen {
+                    for d in &mut s.layer_mut(i).instances[r] {
+                        d.image = images[&d.image.rev()].clone();
+                    }
                 }
             });
-            self.timeline.range = range;
+            self.timeline.range = keep;
         }
         if !f.pasted {
             self.last_action = Some(Arc::new(Action::Transform { matrix, mask: f.selection }));
@@ -393,7 +460,7 @@ impl App {
     pub fn drop_float(&mut self, label: &str) {
         if let Some(f) = self.canvas.float.take() {
             if !f.pasted {
-                self.commit_drawing(label, &f.target, (*f.rest).clone());
+                self.edit_shot(label, |s, _| f.pieces.iter().for_each(|p| p.target.put(s, p.rest.clone())));
             }
         }
     }
@@ -433,14 +500,18 @@ mod tests {
         let r = IRect::new(100, 100, 140, 120);
         let image = Arc::new(Image::from_pixels(r, &vec![[255; 4]; r.area()]));
         let blank = Arc::new(Image::new());
-        Float {
-            target: Target { layer: 0, frame: 0, prepare: Prepare::Nothing, image: image.clone() },
-            rest: blank,
+        let piece = |layer| Piece {
+            target: Target { layer, frame: 0, prepare: Prepare::Nothing, image: image.clone() },
+            rest: blank.clone(),
             lifted: image.clone(),
+            preview: image.clone(),
+            composed: image.clone(),
+        };
+        Float {
+            of: Vec::new(),
+            pieces: vec![piece(0), piece(2)],
             rig: Rig::new(r),
             clip: IRect::from_size(400, 400),
-            preview: image.clone(),
-            composed: image,
             touched: false,
             pasted: false,
             selection: None,
@@ -457,7 +528,7 @@ mod tests {
         assert_eq!(f.rig.place.scale, (2.0, 3.0));
         assert_eq!(f.rig.handle((-1.0, -1.0), &view), pos2(100.0, 100.0));
         // Enlarging softens the edge, but the solid part ends exactly there.
-        let solid = |x, y| f.preview.get(x, y)[3] > 127;
+        let solid = |x, y| f.pieces[0].preview.get(x, y)[3] > 127;
         assert!(solid(100, 130) && solid(179, 130) && solid(140, 100) && solid(140, 159));
         assert!(!solid(99, 130) && !solid(180, 130) && !solid(140, 99) && !solid(140, 160));
         f.drag(&g, (180.0, 160.0), true, false);
@@ -471,10 +542,12 @@ mod tests {
         let g = f.grab(pos2(110.0, 110.0), (110.0, 110.0), &view);
         assert!(g.part == Part::Move);
         f.drag(&g, (115.3, 90.0), false, false);
-        assert_eq!(f.composed.content_bounds(), IRect::new(105, 80, 145, 100));
+        for (layer, image) in f.live() {
+            assert_eq!(image.content_bounds(), IRect::new(105, 80, 145, 100), "{layer}");
+        }
         let g = f.grab(pos2(225.0, 90.0), (225.0, 90.0), &view);
         assert!(g.part == Part::Rotate);
         f.drag(&g, (125.0, 190.0), true, false);
-        assert_eq!(f.composed.content_bounds(), IRect::new(115, 70, 135, 110));
+        assert_eq!(f.pieces[1].composed.content_bounds(), IRect::new(115, 70, 135, 110));
     }
 }

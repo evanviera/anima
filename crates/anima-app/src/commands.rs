@@ -102,6 +102,9 @@ pub enum Cmd {
     LayerLight,
     LayerUp,
     LayerDown,
+    AddLayerUp,
+    AddLayerDown,
+    SelectLayers,
     MoveLayerUp,
     MoveLayerDown,
     PickLayer,
@@ -146,6 +149,7 @@ const C: Modifiers = Modifiers::COMMAND;
 const S: Modifiers = Modifiers::SHIFT;
 
 const CS: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+const CA: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
 
 const fn k(m: Modifiers, key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(m, key)
@@ -264,7 +268,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (NewColorLayer, "New colour layer for these lines", &[]),
             (CarryColors, "Carry colour marks to the next drawings", &[]),
             (NewFolder, "New folder", &[]),
-            (GroupLayer, "Put layer in a folder", &[k(C, Key::G)]),
+            (GroupLayer, "Put layers in a folder", &[k(C, Key::G)]),
             (DuplicateLayer, "Duplicate layer", &[k(C, Key::J)]),
             (DuplicateStructure, "Duplicate structure above", &[k(CS, Key::D)]),
             (DuplicateStructureBelow, "Duplicate structure below", &[]),
@@ -273,14 +277,17 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (DeleteLayer, "Delete layer", &[k(CS, Key::Delete), k(CS, Key::Backspace)]),
             (RenameLayer, "Rename layer", &[k(C, Key::R)]),
             (SplitLayer, "Split layer here", &[k(S, Key::K)]),
-            (MergeDown, "Merge down / flatten folder", &[k(C, Key::E)]),
+            (MergeDown, "Merge down / merge selected", &[k(C, Key::E)]),
             (ClipLayer, "Clip to layer below", &[k(CS, Key::G)]),
             (ToggleLayer, "Show / hide layer", &[k(S, Key::H)]),
-            (SoloLayer, "Show only this layer", &[]),
+            (SoloLayer, "Show only these layers", &[]),
             (ShowAllLayers, "Show all layers", &[]),
             (LayerLight, "Keep layer on the light table", &[k(C, Key::L)]),
             (LayerUp, "Layer above", &[k(N, Key::ArrowUp)]),
             (LayerDown, "Layer below", &[k(N, Key::ArrowDown)]),
+            (AddLayerUp, "Select the layer above as well", &[k(S, Key::ArrowUp)]),
+            (AddLayerDown, "Select the layer below as well", &[k(S, Key::ArrowDown)]),
+            (SelectLayers, "Select all layers", &[k(CA, Key::A)]),
             (MoveLayerUp, "Move layer up", &[k(C, Key::ArrowUp)]),
             (MoveLayerDown, "Move layer down", &[k(C, Key::ArrowDown)]),
             (Groups, "Groups…", &[]),
@@ -403,6 +410,8 @@ impl Cmd {
                 | NextFrame
                 | LayerUp
                 | LayerDown
+                | AddLayerUp
+                | AddLayerDown
                 | RotateLeft
                 | RotateRight
                 | ZoomIn
@@ -422,6 +431,8 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Cmd> {
         return Vec::new();
     }
     let map = Keymap::get(ctx);
+    // Escape closes an open menu and nothing else.
+    let menu = egui::Popup::is_any_open(ctx);
     ctx.input(|i| {
         i.events
             .iter()
@@ -436,7 +447,7 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Cmd> {
                 }
                 _ => None,
             })
-            .filter(|c| !c.is_held())
+            .filter(|c| !c.is_held() && !(menu && *c == Cancel))
             .collect()
     })
 }

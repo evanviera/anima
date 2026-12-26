@@ -100,7 +100,7 @@ fn picture(seed: u32, r: IRect) -> Arc<Image> {
 }
 
 fn job(p: &Project) -> Job {
-    let steps = render::steps(&p.shots[0].layers, 0, None, &|_| None);
+    let steps = render::steps(&p.shots[0].layers, 0, &[], &|_| None);
     let paper = p.background.map_or([0.0; 4], |b| [b[0], b[1], b[2], 255].map(|c| c as f32 / 255.0));
     Job { paper, ops: steps.iter().map(Op::from).collect(), ..Job::new(p.canvas()) }
 }
@@ -272,7 +272,7 @@ fn paint_past_the_canvas_has_no_paper() {
             }
             let area = IRect::new(-64, -40, 330, 250);
             let got = rig.draw(&Job { area, ..job(&p) });
-            let steps = render::steps(&p.shots[0].layers, 0, None, &|_| None);
+            let steps = render::steps(&p.shots[0].layers, 0, &[], &|_| None);
             let (paper, bare) = (render::flatten(&steps, area, p.background), render::flatten(&steps, area, None));
             let mut want = Vec::new();
             for y in area.y0..area.y1 {

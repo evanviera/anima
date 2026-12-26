@@ -38,13 +38,13 @@ pub enum Step {
     },
 }
 
-/// The compositing program for `frame`. `live` replaces the drawing of one
-/// layer, for a stroke in progress. `colored` is asked for the picture of
+/// The compositing program for `frame`. `live` replaces the drawings of some
+/// layers, for a stroke in progress. `colored` is asked for the picture of
 /// layers that colour in lines; see [`colors`].
 pub fn steps(
     layers: &[Arc<Layer>],
     frame: u32,
-    live: Option<(usize, &Arc<Image>)>,
+    live: &[(usize, &Arc<Image>)],
     colored: &dyn Fn(usize) -> Option<Arc<Image>>,
 ) -> Vec<Step> {
     steps_of(layers, frame, live, colored, &|_| true)
@@ -55,7 +55,7 @@ pub fn steps(
 pub fn steps_of(
     layers: &[Arc<Layer>],
     frame: u32,
-    live: Option<(usize, &Arc<Image>)>,
+    live: &[(usize, &Arc<Image>)],
     colored: &dyn Fn(usize) -> Option<Arc<Image>>,
     keep: &dyn Fn(usize) -> bool,
 ) -> Vec<Step> {
@@ -73,7 +73,7 @@ pub fn colors(layers: &[Arc<Layer>], frame: u32, canvas: IRect) -> impl Fn(usize
 struct Program<'a> {
     layers: &'a [Arc<Layer>],
     frame: u32,
-    live: Option<(usize, &'a Arc<Image>)>,
+    live: &'a [(usize, &'a Arc<Image>)],
     colored: &'a dyn Fn(usize) -> Option<Arc<Image>>,
     keep: &'a dyn Fn(usize) -> bool,
     out: Vec<Step>,
@@ -132,10 +132,10 @@ impl Program<'_> {
             if !(self.keep)(idx) {
                 return false;
             }
-            let image = match self.live {
+            let image = match self.live.iter().find(|(i, _)| *i == idx) {
                 _ if l.coloring.is_some() => (self.colored)(idx),
-                Some((i, image)) if i == idx => Some(image.clone()),
-                _ => l.resolve(self.frame).map(|i| l.instances[i].image.clone()),
+                Some((_, image)) => Some((*image).clone()),
+                None => l.resolve(self.frame).map(|i| l.instances[i].image.clone()),
             };
             let Some(image) = image else { return false };
             if image.is_blank() {
@@ -225,7 +225,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
 
 /// Flattens one frame to premultiplied pixels of canvas size.
 pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> Vec<Px> {
-    let steps = steps(&shot.layers, frame, None, &colors(&shot.layers, frame, project.canvas()));
+    let steps = steps(&shot.layers, frame, &[], &colors(&shot.layers, frame, project.canvas()));
     flatten(&steps, project.canvas(), project.background.filter(|_| background))
 }
 
@@ -554,8 +554,8 @@ mod tests {
     #[test]
     fn live_drawing_replaces_the_stored_one() {
         let l = vec![Arc::new(Layer::new("a"))];
-        assert!(steps(&l, 0, None, &|_| None).is_empty());
+        assert!(steps(&l, 0, &[], &|_| None).is_empty());
         let img = solid(RED, span(0, 5));
-        assert_eq!(steps(&l, 0, Some((0, &img)), &|_| None).len(), 1);
+        assert_eq!(steps(&l, 0, &[(0, &img)], &|_| None).len(), 1);
     }
 }

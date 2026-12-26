@@ -40,6 +40,7 @@ pub mod psd;
 pub mod regions;
 pub mod render;
 pub mod sound;
+pub mod stack;
 pub mod timing;
 pub mod transform;
 pub mod tvpaint;

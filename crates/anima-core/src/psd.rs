@@ -916,7 +916,7 @@ mod tests {
     fn composites() {
         let p = import(FILES[0]).unwrap();
         let layers: Vec<_> = p.layers.into_iter().map(Arc::new).collect();
-        let px = render::flatten(&render::steps(&layers, 0, None, &|_| None), IRect::from_size(64, 48), None);
+        let px = render::flatten(&render::steps(&layers, 0, &[], &|_| None), IRect::from_size(64, 48), None);
         // Green, magenta screened on top = white, then 20% of 12, 34, 56.
         let got = px[12 * 64 + 22];
         assert!(got.iter().zip([206, 211, 215, 255]).all(|(a, b)| a.abs_diff(b) <= 1), "{got:?}");

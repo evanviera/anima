@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn nothing_moved_looks_the_same() {
         let p = busy();
-        let s = steps(&p.shots[0].layers, 0, None, &colors(&p.shots[0].layers, 0, p.canvas()));
+        let s = steps(&p.shots[0].layers, 0, &[], &colors(&p.shots[0].layers, 0, p.canvas()));
         let paper = crate::render::paper_rgba(p.background);
         let want = compose(&p, &p.shots[0], 0, true);
         assert!(view(&s, &|_| Affine::IDENTITY, p.canvas(), paper).to_px() == want);
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn places_past_the_canvas_are_reached() {
         let p = busy();
-        let s = steps(&p.shots[0].layers, 0, None, &colors(&p.shots[0].layers, 0, p.canvas()));
+        let s = steps(&p.shots[0].layers, 0, &[], &colors(&p.shots[0].layers, 0, p.canvas()));
         let area = IRect::new(-130, -40, 420, 390);
         let paper = crate::render::paper_rgba(p.background);
         let want = flatten(&s, area, p.background);
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn reduced_pictures_match_large_ones() {
         let p = busy();
-        let s = steps(&p.shots[0].layers, 0, None, &colors(&p.shots[0].layers, 0, p.canvas()));
+        let s = steps(&p.shots[0].layers, 0, &[], &colors(&p.shots[0].layers, 0, p.canvas()));
         let paper = crate::render::paper_rgba(p.background);
         for (k, by) in [(0.5, 1), (0.25, 1), (0.125, 1), (0.3, 14)] {
             let r = IRect::new(0, 0, (300.0 * k) as i32, (200.0 * k) as i32);

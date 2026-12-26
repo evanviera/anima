@@ -98,7 +98,7 @@ impl Fill {
             let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
             return Areas::new(&lines, c.gaps, c.threshold, stage).give(image, x, y, color);
         }
-        let steps = render::steps(&shot.layers, frame, None, &|i| regions::colored(&shot.layers, i, frame, stage));
+        let steps = render::steps(&shot.layers, frame, &[], &|i| regions::colored(&shot.layers, i, frame, stage));
         let mut area = stage;
         if !stage.contains(x, y) {
             // Out there the paint around it is the only border.
@@ -234,7 +234,10 @@ impl App {
         let Some(action) = self.last_action.clone() else {
             return self.toast("Nothing to repeat yet. Draw something first.");
         };
-        let Some(range) = self.timeline.range.clone() else {
+        // Paint stays on the current layer. What is done to drawings that are
+        // there already goes for all selected layers.
+        let paints = !matches!(*action, Action::Transform { .. } | Action::Clear);
+        if self.timeline.range.is_none() && (paints || !self.several()) {
             let Some(target) = self.paint_target(false) else { return };
             let seed = self.canvas.next_seed();
             let (label, work) = self.work(&action, seed);
@@ -243,25 +246,29 @@ impl App {
                 None => self.toast("That changes nothing here"),
             }
             return;
-        };
-        if !self.unlocked() {
-            return;
         }
+        let layers = match paints {
+            true if !self.unlocked() => return,
+            true => vec![self.cursor.layer],
+            false => self.paintable(),
+        };
         let seed = self.canvas.next_seed();
         let (label, work) = self.work(&action, seed);
-        let l = self.layer();
-        let list: Vec<(usize, u32, Arc<Image>)> =
-            range.clone().map(|i| (i, l.head(i), l.instances[i].image.clone())).collect();
-        let done: Vec<(usize, Image)> =
-            list.par_iter().filter_map(|(i, frame, image)| Some((*i, work(*frame, image)?))).collect();
-        self.edit_shot(label, |s, c| {
-            let l = s.layer_mut(c.layer);
-            for (i, image) in done {
-                l.instances[i].image = Arc::new(image);
+        let mut list: Vec<(usize, usize, u32, Arc<Image>)> = Vec::new();
+        for i in layers {
+            let l = &self.shot().layers[i];
+            list.extend(self.seen_on(i).into_iter().flatten().map(|d| (i, d, l.head(d), l.instances[d].image.clone())));
+        }
+        let done: Vec<(usize, usize, Image)> =
+            list.par_iter().filter_map(|(i, d, frame, image)| Some((*i, *d, work(*frame, image)?))).collect();
+        let keep = self.timeline.range.clone();
+        self.edit_shot(label, |s, _| {
+            for (i, d, image) in done {
+                s.layer_mut(i).instances[d].image = Arc::new(image);
             }
         });
+        self.timeline.range = keep;
         self.toast(format!("{label} on {} drawings", list.len()));
-        self.timeline.range = Some(range);
     }
 }
 

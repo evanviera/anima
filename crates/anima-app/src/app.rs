@@ -85,7 +85,17 @@ pub struct Selection {
 #[derive(Clone)]
 pub enum Clip {
     Pixels(Arc<Image>),
-    Drawings(Vec<Instance>),
+    /// From one or more layers, the lowest first.
+    Drawings(Vec<Row>),
+}
+
+/// Drawings copied from one layer.
+#[derive(Clone)]
+pub struct Row {
+    pub name: String,
+    /// Frames between the first of all copied drawings and these.
+    pub after: u32,
+    pub list: Vec<Instance>,
 }
 
 /// What has to happen before a drawing can be changed.
@@ -103,6 +113,21 @@ pub struct Target {
     pub frame: u32,
     pub prepare: Prepare,
     pub image: Arc<Image>,
+}
+
+impl Target {
+    /// Puts a changed picture in its place.
+    pub fn put(&self, shot: &mut Shot, image: Arc<Image>) {
+        let l = shot.layer_mut(self.layer);
+        match self.prepare {
+            Prepare::Nothing => {}
+            Prepare::NewDrawing => _ = l.new_drawing(self.frame),
+            Prepare::SplitHold => _ = l.split_instance(self.frame),
+        }
+        if let Some(i) = l.resolve(self.frame) {
+            l.instances[i].image = image;
+        }
+    }
 }
 
 struct Toast {
@@ -294,6 +319,7 @@ impl App {
         c.shot = c.shot.min(p.shots.len() - 1);
         c.layer = c.layer.min(p.shots[c.shot].layers.len() - 1);
         self.timeline.range = None;
+        self.timeline.picked.keep_with(p.shots[c.shot].layers[c.layer].id);
         self.canvas.float = None;
         self.refresh_sound();
     }
@@ -346,6 +372,7 @@ impl App {
             self.commit_float();
             self.cursor.layer = layer;
             self.timeline.range = None;
+            self.timeline.picked = Default::default();
             self.timeline.reveal_layer = true;
         }
     }
@@ -361,8 +388,13 @@ impl App {
 
     /// Finds the drawing under the playhead, or says why it cannot be drawn on.
     pub fn target(&self) -> Result<Target, String> {
-        let (layer, frame) = (self.cursor.layer, self.cursor.frame);
-        let l = self.layer();
+        self.target_on(self.cursor.layer)
+    }
+
+    /// The same on any layer.
+    pub fn target_on(&self, layer: usize) -> Result<Target, String> {
+        let frame = self.cursor.frame;
+        let l = &self.shot().layers[layer];
         if l.folder {
             return Err("This is a folder. Select a layer inside it to draw.".into());
         }
@@ -406,21 +438,7 @@ impl App {
 
     /// Stores an edited drawing as one undo step.
     pub fn commit_drawing(&mut self, label: &str, target: &Target, image: Image) {
-        self.edit_shot(label, |shot, _| {
-            let l = shot.layer_mut(target.layer);
-            match target.prepare {
-                Prepare::Nothing => {}
-                Prepare::NewDrawing => {
-                    l.new_drawing(target.frame);
-                }
-                Prepare::SplitHold => {
-                    l.split_instance(target.frame);
-                }
-            }
-            if let Some(i) = l.resolve(target.frame) {
-                l.instances[i].image = Arc::new(image);
-            }
-        });
+        self.edit_shot(label, |shot, _| target.put(shot, Arc::new(image)));
     }
 
     /// What there is to select: all that the camera sees, and the paint of the
@@ -566,13 +584,11 @@ impl App {
             Cmd::ResetCamera => !camera::untouched(&self.shot().camera),
             Cmd::NewColorLayer => l.coloring.is_none(),
             Cmd::CarryColors => l.coloring.is_some(),
+            Cmd::CopyToSpare | Cmd::SwapSpare | Cmd::BrushFromDrawing => !l.folder,
             Cmd::SplitDrawing
             | Cmd::SplitLayer
             | Cmd::InsertDrawing
             | Cmd::MarkAs(_)
-            | Cmd::CopyToSpare
-            | Cmd::SwapSpare
-            | Cmd::BrushFromDrawing
             | Cmd::NewDrawing
             | Cmd::DuplicateDrawing
             | Cmd::DeleteDrawing
@@ -581,8 +597,8 @@ impl App {
             | Cmd::Shorter
             | Cmd::Copy
             | Cmd::Cut
-            | Cmd::Clear => !l.folder,
-            Cmd::MergeDown => l.folder || self.cursor.layer > 0,
+            | Cmd::Clear => !self.drawn().is_empty(),
+            Cmd::MergeDown => l.folder || self.cursor.layer > 0 || self.several(),
             Cmd::CutToLayer
             | Cmd::CopyToLayer
             | Cmd::SetExposure
@@ -593,25 +609,15 @@ impl App {
             | Cmd::SelectDrawings
             | Cmd::DuplicateStructure
             | Cmd::DuplicateStructureBelow
-            | Cmd::MatchBelow
-            | Cmd::LockTiming => !l.folder && l.coloring.is_none(),
+            | Cmd::LockTiming => self.drawn().iter().any(|i| self.shot().layers[*i].coloring.is_none()),
+            Cmd::MatchBelow => !l.folder && l.coloring.is_none(),
             _ => true,
         }
     }
 
-    /// Instances the timing commands act on: the selected range, or the
-    /// drawing under the playhead.
+    /// The drawings of the current layer that commands about timing act on.
     pub fn chosen(&self) -> Option<std::ops::RangeInclusive<usize>> {
-        if let Some(r) = &self.timeline.range {
-            return Some(r.clone());
-        }
-        self.layer().locate(self.cursor.frame).map(|(i, _)| i..=i)
-    }
-
-    /// The same for commands about pictures, which also reach the drawing
-    /// that is held or repeated here.
-    pub fn chosen_or_seen(&self) -> Option<std::ops::RangeInclusive<usize>> {
-        self.chosen().or_else(|| self.layer().resolve(self.cursor.frame).map(|i| i..=i))
+        self.chosen_on(self.cursor.layer)
     }
 
     pub fn unlocked(&mut self) -> bool {
@@ -749,7 +755,11 @@ impl App {
             Cmd::Confirm => self.commit_float(),
             Cmd::Cancel => {
                 if !self.cancel_float() && self.timeline.range.take().is_none() {
-                    self.selection = None;
+                    if self.several() {
+                        self.only_layer(layer);
+                    } else {
+                        self.selection = None;
+                    }
                 }
             }
 
@@ -786,106 +796,15 @@ impl App {
                 self.prefs.bg = fg;
             }
 
-            Cmd::NewDrawing => {
-                if self.timing_free() {
-                    let hold = self.prefs.exposure.max(1);
-                    self.edit_shot("New drawing", |s, c| {
-                        let l = s.layer_mut(c.layer);
-                        let fits = l.locate(c.frame).is_none_or(|(_, off)| off == 0);
-                        c.frame = l.new_drawing(c.frame);
-                        if let Some((i, 0)) = l.locate(c.frame).filter(|_| fits) {
-                            l.set_exposure(i, l.instances[i].len.max(hold));
-                        }
-                    });
-                    self.timeline.reveal_frame = true;
-                }
-            }
-            Cmd::InsertDrawing => {
-                if self.timing_free() {
-                    let hold = self.prefs.exposure.max(1);
-                    self.edit_shot("Insert drawing", |s, c| {
-                        let l = s.layer_mut(c.layer);
-                        c.frame = match l.locate(c.frame) {
-                            Some((i, _)) => {
-                                l.instances.insert(i, Instance::blank(hold));
-                                l.head(i)
-                            }
-                            None => l.new_drawing(c.frame),
-                        };
-                    });
-                    self.timeline.reveal_frame = true;
-                }
-            }
-            Cmd::DuplicateDrawing => {
-                if let Some(r) = self.chosen().filter(|_| self.timing_free()) {
-                    self.edit_shot("Duplicate drawing", |s, c| {
-                        let l = s.layer_mut(c.layer);
-                        let copies: Vec<_> = l.instances[r.clone()].iter().map(Instance::copy).collect();
-                        let at = r.end() + 1;
-                        l.instances.splice(at..at, copies);
-                        c.frame = l.head(at);
-                    });
-                    self.timeline.reveal_frame = true;
-                }
-            }
-            Cmd::SplitDrawing => {
-                if self.timing_free() {
-                    if self.layer().locate(frame).is_some_and(|(_, off)| off > 0) {
-                        self.edit_layer("Split drawing", layer, |l| l.split_instance(frame));
-                    } else {
-                        self.toast("Move the playhead into a hold to split it");
-                    }
-                }
-            }
-            Cmd::DeleteDrawing | Cmd::RemoveDrawing => {
-                if let Some(r) = self.chosen().filter(|_| self.timing_free()) {
-                    let close = cmd == Cmd::RemoveDrawing;
-                    self.edit_shot("Delete drawing", |s, c| {
-                        let l = s.layer_mut(c.layer);
-                        let head = l.head(*r.start());
-                        for i in r.rev() {
-                            if close {
-                                l.remove_instance(i)
-                            } else {
-                                l.erase_instance(i)
-                            }
-                        }
-                        if close {
-                            c.frame = head.min(l.end().saturating_sub(1));
-                        }
-                    });
-                }
-            }
-            Cmd::Longer | Cmd::Shorter => {
-                if let Some(r) = self.chosen().filter(|_| self.timing_free()) {
-                    let keep = self.timeline.range.clone();
-                    self.edit_shot("Change exposure", |s, c| {
-                        let l = s.layer_mut(c.layer);
-                        for i in r {
-                            let len = l.instances[i].len;
-                            l.set_exposure(i, if cmd == Cmd::Longer { len + 1 } else { len - (len > 1) as u32 });
-                        }
-                        if keep.is_none() {
-                            if let Some((i, _)) = l.locate(c.frame) {
-                                c.frame = c.frame.min(l.head(i) + l.instances[i].len - 1);
-                            }
-                        }
-                    });
-                    self.timeline.range = keep;
-                }
-            }
-            Cmd::MarkAs(mark) => {
-                if let Some(r) = self.chosen_or_seen().filter(|_| self.unlocked()) {
-                    let keep = self.timeline.range.clone();
-                    self.edit_layer("Mark drawing", layer, |l| {
-                        let list = &mut l.instances[r];
-                        // The same key takes it away again.
-                        let new = if list.iter().all(|i| i.mark == mark) { Mark::None } else { mark };
-                        list.iter_mut().for_each(|i| i.mark = new);
-                    });
-                    self.timeline.range = keep;
-                }
-            }
+            Cmd::NewDrawing
+            | Cmd::InsertDrawing
+            | Cmd::DuplicateDrawing
+            | Cmd::SplitDrawing
+            | Cmd::DeleteDrawing
+            | Cmd::RemoveDrawing
+            | Cmd::Longer
+            | Cmd::Shorter
+            | Cmd::MarkAs(_) => self.drawing_command(cmd),
             Cmd::PrevKey | Cmd::NextKey => {
                 let l = self.layer();
                 let list = l.instances.iter().enumerate();
@@ -909,7 +828,7 @@ impl App {
                 // The end that is not under the playhead stays.
                 let anchor = if *range.start() == i { *range.end() } else { *range.start() };
                 self.go_to_frame(f);
-                self.timeline.range = Some(anchor.min(to)..=anchor.max(to));
+                self.select_drawings(anchor.min(to)..=anchor.max(to));
             }
             Cmd::PrevDrawing => {
                 if let Some(f) = self.layer().prev_head(frame) {
@@ -945,94 +864,29 @@ impl App {
             }),
             Cmd::ClearMarks => self.edit_shot("Clear marks", |s, _| s.marks = None),
 
-            Cmd::NewLayer => {
-                self.edit_shot("New layer", |s, c| c.layer = s.insert_above(c.layer, Layer::new(s.free_layer_name())));
-                self.timeline.reveal_layer = true;
-            }
-            Cmd::NewColorLayer => {
-                self.edit_shot("New colour layer", |s, c| {
-                    let name = format!("{} colour", s.layers[c.layer].name);
-                    c.layer = s.insert_coloring(c.layer, name);
-                });
-                self.timeline.reveal_layer = true;
-                self.toast("Paint rough marks: each area between the lines takes the colour of its mark");
-            }
             Cmd::CarryColors => self.carry_colors(),
-            Cmd::NewFolder => {
-                self.edit_shot("New folder", |s, c| c.layer = s.insert_above(c.layer, Layer::folder("Folder")));
-                self.timeline.reveal_layer = true;
-            }
-            Cmd::GroupLayer => self.edit_shot("Group", |s, c| c.layer = s.group(c.layer, "Folder")),
-            Cmd::DuplicateLayer => self.edit_shot("Duplicate layer", |s, c| c.layer = s.duplicate_layer(c.layer)),
-            Cmd::DeleteLayer => self.edit_shot("Delete layer", |s, c| {
-                let below = s.span(c.layer).start.saturating_sub(1);
-                s.remove_layer(c.layer);
-                c.layer = below;
-            }),
-            Cmd::SplitLayer => {
-                if self.timing_free() {
-                    let l = self.layer();
-                    if frame > l.start && frame < l.end() {
-                        self.edit_shot("Split layer", |s, c| {
-                            c.layer = s.split_layer(c.layer, c.frame).unwrap_or(c.layer);
-                        });
-                    } else {
-                        self.toast("Move the playhead inside the layer to split it");
-                    }
-                }
-            }
-            Cmd::MergeDown => {
-                let folder = self.layer().folder;
-                let canvas = self.project.stage(self.shot());
-                let ok = self.edit_shot(if folder { "Flatten folder" } else { "Merge down" }, |s, c| {
-                    if folder {
-                        let start = s.span(c.layer).start;
-                        let ok = s.flatten_folder(c.layer, canvas);
-                        c.layer = if ok { start } else { c.layer };
-                        ok
-                    } else {
-                        let ok = s.merge_down(c.layer, canvas);
-                        c.layer -= ok as usize;
-                        ok
-                    }
-                });
-                if !ok {
-                    self.history.discard_last();
-                    self.toast("There is no matching layer directly below to merge with");
-                }
-            }
-            Cmd::ClipLayer => self.edit_layer("Clip layer", layer, |l| l.clip = !l.clip),
-            Cmd::ToggleLayer => self.edit_layer("Show / hide layer", layer, |l| l.visible = !l.visible),
-            Cmd::RenameLayer => self.rename_layer(layer),
-            Cmd::SoloLayer => self.edit_shot("Show only this layer", |s, c| show_only(s, c.layer)),
-            Cmd::ShowAllLayers => self.edit_shot("Show all layers", |s, _| {
-                (0..s.layers.len()).for_each(|i| s.layer_mut(i).visible = true);
-            }),
-            Cmd::LayerLight => self.tweak_layer(layer, |l| l.light_table = !l.light_table),
-            Cmd::MoveLayerUp | Cmd::MoveLayerDown => {
-                if let Some((gap, depth)) = step_layer(self.shot(), layer, cmd == Cmd::MoveLayerUp) {
-                    self.edit_shot("Move layer", |s, c| c.layer = s.move_layer(c.layer, gap, depth));
-                    self.timeline.reveal_layer = true;
-                }
-            }
-            Cmd::PickLayer => match self.layer_under_pointer() {
-                Some(l) => {
-                    self.go_to_layer(l);
-                    self.timeline.reveal_layer = true;
-                    let text = format!("Layer “{}”", self.layer().name);
-                    self.toast(text);
-                }
-                None => self.toast("Point at a drawing to go to its layer"),
-            },
-            Cmd::LayerUp | Cmd::LayerDown => {
-                let rows = self.timeline_rows();
-                if let Some(at) = rows.iter().position(|r| *r == layer) {
-                    let to = if cmd == Cmd::LayerUp { at.checked_sub(1) } else { Some(at + 1) };
-                    if let Some(l) = to.and_then(|t| rows.get(t)) {
-                        self.go_to_layer(*l);
-                    }
-                }
-            }
+            Cmd::NewLayer
+            | Cmd::NewColorLayer
+            | Cmd::NewFolder
+            | Cmd::GroupLayer
+            | Cmd::DuplicateLayer
+            | Cmd::DeleteLayer
+            | Cmd::SplitLayer
+            | Cmd::MergeDown
+            | Cmd::ClipLayer
+            | Cmd::ToggleLayer
+            | Cmd::RenameLayer
+            | Cmd::SoloLayer
+            | Cmd::ShowAllLayers
+            | Cmd::LayerLight
+            | Cmd::MoveLayerUp
+            | Cmd::MoveLayerDown
+            | Cmd::PickLayer
+            | Cmd::LayerUp
+            | Cmd::LayerDown
+            | Cmd::AddLayerUp
+            | Cmd::AddLayerDown
+            | Cmd::SelectLayers => self.layer_command(cmd),
 
             Cmd::NewShot => {
                 self.edit("New shot", |p, c| {
@@ -1099,57 +953,6 @@ impl App {
         }
     }
 
-    // ---- Clipboard ----------------------------------------------------------
-
-    fn copy(&mut self, ctx: &egui::Context) {
-        let l = self.layer();
-        let clip = if let Some(f) = self.canvas.float.as_ref().filter(|f| f.touched) {
-            Some(Clip::Pixels(f.preview.clone()))
-        } else if let (Some(sel), Some(i)) = (&self.selection, l.resolve(self.cursor.frame)) {
-            Some(Clip::Pixels(Arc::new(sel.mask.cut(&l.instances[i].image).0)))
-        } else {
-            self.chosen_or_seen().map(|r| Clip::Drawings(l.instances[r].to_vec()))
-        };
-        match clip {
-            Some(Clip::Pixels(i)) if i.is_blank() => self.toast("Nothing to copy here"),
-            Some(c) => {
-                self.toast(match &c {
-                    Clip::Pixels(_) => "Copied selection".to_owned(),
-                    Clip::Drawings(d) if d.len() == 1 => "Copied drawing".to_owned(),
-                    Clip::Drawings(d) => format!("Copied {} drawings", d.len()),
-                });
-                self.clip = Some(c);
-                // The system only sends a paste event if there is something
-                // on its clipboard.
-                ctx.copy_text("Anima drawing".into());
-            }
-            None => self.toast("Nothing to copy here"),
-        }
-    }
-
-    fn clear(&mut self, label: &str) {
-        if self.canvas.touched() {
-            self.drop_float(label);
-            return;
-        }
-        if !self.unlocked() {
-            return;
-        }
-        let Some(r) = self.chosen_or_seen() else { return };
-        let (mask, keep) = (self.selection.as_ref().map(|s| s.mask.clone()), self.timeline.range.clone());
-        self.edit_shot(label, |s, c| {
-            let l = s.layer_mut(c.layer);
-            for i in r {
-                let image = &mut l.instances[i].image;
-                *image = Arc::new(match &mask {
-                    Some(m) => m.cut(image).1,
-                    None => Image::new(),
-                });
-            }
-        });
-        self.timeline.range = keep;
-    }
-
     /// Turns the selection or the drawing into a brush of its own.
     fn brush_from_drawing(&mut self) {
         let l = self.layer();
@@ -1204,36 +1007,6 @@ impl App {
     pub fn finish_quit(&mut self, ctx: &egui::Context) {
         self.closing = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-}
-
-/// Hides all other layers, or shows them again if they are hidden already.
-pub fn show_only(s: &mut Shot, idx: usize) {
-    let mut keep: Vec<usize> = s.span(idx).collect();
-    let mut at = idx;
-    while let Some(p) = s.parent(at) {
-        keep.push(p);
-        at = p;
-    }
-    let others: Vec<usize> = (0..s.layers.len()).filter(|i| !keep.contains(i)).collect();
-    let hide = others.iter().any(|i| s.layers[*i].visible);
-    others.iter().for_each(|i| s.layer_mut(*i).visible = !hide);
-    keep.iter().for_each(|i| s.layer_mut(*i).visible = true);
-}
-
-/// Where a layer goes when it is moved by one place: (gap, depth).
-fn step_layer(s: &Shot, idx: usize, up: bool) -> Option<(usize, u8)> {
-    let (span, depth) = (s.span(idx), s.layers[idx].depth);
-    if up {
-        let next = s.layers[span.end..].iter().position(|l| l.depth <= depth)? + span.end;
-        // The next one is either beside it or the folder it is in.
-        Some((next + 1, s.layers[next].depth.min(depth)))
-    } else {
-        let below = span.start.checked_sub(1)?;
-        match s.layers[below].depth {
-            d if d >= depth => Some((s.span(below).start, depth)),
-            d => Some((span.start, d)),
-        }
     }
 }
 
@@ -1319,34 +1092,5 @@ impl eframe::App for App {
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         theme::CANVAS.to_normalized_gamma_f32()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layers_step_through_folders() {
-        // From the bottom: a, (b, c) in f, d.
-        let mut s = Shot::new("s");
-        let inside = |n: &str| Layer { depth: 1, ..Layer::new(n) };
-        s.set_layers(
-            [Layer::new("a"), inside("b"), inside("c"), Layer::folder("f"), Layer::new("d")].map(Arc::new).into(),
-        );
-        let names = |s: &Shot| s.layers.iter().map(|l| format!("{}{}", l.name, l.depth)).collect::<Vec<_>>().join(" ");
-        assert_eq!(names(&s), "a0 b1 c1 f0 d0");
-        let step = |s: &Shot, i: usize, up: bool| {
-            let mut s = s.clone();
-            step_layer(&s, i, up).map(|(gap, depth)| s.move_layer(i, gap, depth));
-            names(&s)
-        };
-        assert_eq!(step(&s, 1, true), "a0 c1 b1 f0 d0");
-        assert_eq!(step(&s, 2, true), "a0 b1 f0 c0 d0", "out of the folder");
-        assert_eq!(step(&s, 1, false), "a0 b0 c1 f0 d0", "out of the folder");
-        assert_eq!(step(&s, 3, true), "a0 d0 b1 c1 f0");
-        assert_eq!(step(&s, 4, false), "a0 d0 b1 c1 f0", "past the whole folder");
-        assert_eq!(step(&s, 4, true), names(&s));
-        assert_eq!(step(&s, 0, false), names(&s));
     }
 }

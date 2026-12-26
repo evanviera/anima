@@ -111,7 +111,7 @@ impl<'a> Scene<'a> {
         let layers = &self.shot.layers;
         let area = self.project.stage(self.shot);
         let colored = |i: usize| -> Option<Arc<Image>> { regions::colored(layers, i, self.frame, area) };
-        let steps = render::steps_of(layers, self.frame, None, &colored, &|i| self.keeps(source, i));
+        let steps = render::steps_of(layers, self.frame, &[], &colored, &|i| self.keeps(source, i));
         let places: Vec<Affine> = (0..layers.len()).map(|i| self.place(i, camera)).collect();
         let place = |i: usize| places[i];
         let paper = if paper { self.paper_rgba() } else { CLEAR };

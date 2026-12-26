@@ -30,7 +30,7 @@ pub fn menu(app: &mut App, ui: &mut Ui, layer: usize) {
             ui.painter().circle_filled(r.rect.left_center() + vec2(13.0, 0.0), 5.0, c);
         }
         if r.clicked() && own != group {
-            app.edit_layer("Group", layer, |l| l.group = group);
+            app.edit_picked("Group", |l| l.group = group);
             ui.close();
         }
     };

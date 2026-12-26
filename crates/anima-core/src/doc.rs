@@ -470,7 +470,7 @@ impl Layer {
 }
 
 /// Copies of layers that belong together.
-fn duplicate_layers(layers: &[Arc<Layer>]) -> Vec<Layer> {
+pub(crate) fn duplicate_layers(layers: &[Arc<Layer>]) -> Vec<Layer> {
     let mut out: Vec<Layer> = layers.iter().map(|l| l.duplicate()).collect();
     let ids = layers.iter().zip(&out).map(|(a, b)| (a.id, b.id)).collect();
     out.iter_mut().for_each(|l| relink(l, &ids));
@@ -604,7 +604,7 @@ impl Shot {
     }
 
     /// Makes nesting consistent after layers were added, moved or removed.
-    fn fix_depths(&mut self) {
+    pub(crate) fn fix_depths(&mut self) {
         let mut max = 0;
         for l in self.layers.iter_mut().rev() {
             if l.depth > max {
@@ -646,21 +646,12 @@ impl Shot {
 
     /// Copies a layer, or a folder with its contents, right above itself.
     pub fn duplicate_layer(&mut self, idx: usize) -> usize {
-        let span = self.span(idx);
-        let mut copies = duplicate_layers(&self.layers[span.clone()]);
-        let top = copies.last_mut().unwrap();
-        top.name = format!("{} copy", top.name);
-        let n = copies.len();
-        self.layers.splice(span.end..span.end, copies.into_iter().map(Arc::new));
-        span.end + n - 1
+        self.duplicate_layers(&[idx])[0]
     }
 
     /// Removes a layer, or a folder with its contents.
     pub fn remove_layer(&mut self, idx: usize) {
-        let span = self.span(idx);
-        let mut layers = std::mem::take(&mut self.layers);
-        layers.drain(span);
-        self.set_layers(layers);
+        self.remove_layers(&[idx]);
     }
 
     /// Depths a layer dropped into gap `gap` (0 = under everything) may have.
@@ -673,29 +664,12 @@ impl Shot {
     /// Moves a layer or folder into the gap below layer `gap` and returns its
     /// new index.
     pub fn move_layer(&mut self, from: usize, gap: usize, depth: u8) -> usize {
-        let span = self.span(from);
-        let old = self.layers[from].depth;
-        let mut moved: Vec<Arc<Layer>> = self.layers.drain(span.clone()).collect();
-        let at = if gap >= span.end { gap - span.len() } else { gap.min(span.start) };
-        let (min, max) = self.gap_depths(at);
-        let depth = depth.clamp(min, max);
-        if depth != old {
-            moved.iter_mut().map(Arc::make_mut).for_each(|l| l.depth = l.depth - old + depth);
-        }
-        let n = moved.len();
-        self.layers.splice(at..at, moved);
-        self.fix_depths();
-        at + n - 1
+        self.move_layers(&[from], gap, depth)[0]
     }
 
     /// Puts a layer into a folder of its own. Returns the folder's index.
     pub fn group(&mut self, idx: usize, name: impl Into<String>) -> usize {
-        let span = self.span(idx);
-        let mut folder = Layer::folder(name);
-        folder.depth = self.layers[idx].depth;
-        self.layers[span.clone()].iter_mut().for_each(|l| Arc::make_mut(l).depth += 1);
-        self.layers.insert(span.end, Arc::new(folder));
-        span.end
+        self.group_layers(&[idx], name)
     }
 
     /// Dissolves a folder, keeping its contents.
@@ -816,7 +790,8 @@ impl Shot {
             ..low.clone_meta()
         };
         self.layers[idx - 1] = Arc::new(merged);
-        self.layers.remove(idx);
+        let gone = self.layers.remove(idx).id;
+        self.replace_lines(&[gone], self.layers[idx - 1].id);
         true
     }
 
@@ -871,7 +846,7 @@ impl Shot {
             last = Some(now);
             let image = cache
                 .entry(revs)
-                .or_insert_with(|| Arc::new(render::flatten_image(&render::steps(parts, f, None, &|_| None))));
+                .or_insert_with(|| Arc::new(render::flatten_image(&render::steps(parts, f, &[], &|_| None))));
             out.push(Instance::new(image.clone(), 1));
         }
         if out.is_empty() {
