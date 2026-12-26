@@ -362,7 +362,10 @@ impl App {
         let Some(target) = self.paint_target(erase) else { return };
         let tool = if m.eraser { Tool::Eraser } else { self.tool };
         let seed = self.canvas.next_seed();
-        let params = self.stroke_params(tool, erase, seed);
+        let mut params = self.stroke_params(tool, erase, seed);
+        if erase && self.erases_rough(tool) {
+            params.only = Some(Arc::new(self.prefs.rough.lines_of(&target.image)));
+        }
         let mut stroke = Stroke::new(self.brush_of(tool), params, target.image.clone());
         if let (true, Some(from)) = (keys.shift, self.canvas.last_point) {
             let s = InputSample { x: from.0, y: from.1, ..m.sample };
@@ -772,7 +775,7 @@ fn ghosts(app: &App, idx: usize) -> Vec<Op> {
     let ghost = |(i, step, strength): (usize, i32, f32)| {
         let c = if step < 0 { o.prev_color } else { o.next_color }.map(|c| c as f32 / 255.0);
         Op::Draw(DrawItem {
-            image: app.pegs.shown(&l.instances[i], clip),
+            image: app.seen(idx, &app.pegs.shown(&l.instances[i], clip), None),
             opacity: strength * l.opacity,
             blend: BlendMode::Normal,
             atop: false,
@@ -804,7 +807,14 @@ fn job(app: &mut App, overlaid: bool) -> Job {
                 ops.extend(ghosts(app, lit.remove(at)));
             }
         }
-        ops.push(Op::from(s));
+        let mut op = Op::from(s);
+        if let (Step::Draw { layer, .. }, Op::Draw(d), false) = (s, &mut op, overlaid) {
+            let l = &shot.layers[*layer];
+            let passing = live.iter().any(|(i, _)| i == layer);
+            let stored = l.resolve(app.cursor.frame).filter(|_| passing).map(|i| &l.instances[i].image);
+            d.image = app.seen(*layer, &d.image, stored);
+        }
+        ops.push(op);
     }
     // Layers with nothing at this frame still show their neighbours.
     for l in lit {
@@ -817,7 +827,7 @@ fn job(app: &mut App, overlaid: bool) -> Job {
         let stored = l.resolve(app.cursor.frame).map(|i| &l.instances[i].image);
         let live = live.iter().find(|(i, _)| *i == current).map(|(_, image)| *image);
         if let Some(image) = live.or(stored).filter(|i| !i.is_blank()) {
-            let (image, blend) = (image.clone(), BlendMode::Normal);
+            let (image, blend) = (app.seen(current, image, None), BlendMode::Normal);
             let tint = [0.0, 0.0, 0.0, 0.3];
             ops.push(Op::Draw(DrawItem { image, opacity: 0.9, blend, atop: false, tint }));
         }
@@ -1195,6 +1205,9 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect, finished: bool) {
     }
     if app.canvas.look_through {
         parts.push("Through the camera".into());
+    }
+    if app.lines.on() {
+        parts.push("Without rough lines".into());
     }
     if app.pegs.on && app.pegs.any_moved() && app.prefs.onion.on {
         parts.push("Shifted light table".into());

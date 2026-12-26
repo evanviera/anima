@@ -37,6 +37,7 @@ pub mod keyed;
 pub mod mask;
 pub mod pic;
 pub mod psd;
+pub mod recolor;
 pub mod regions;
 pub mod render;
 pub mod sound;

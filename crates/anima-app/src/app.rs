@@ -16,6 +16,8 @@ use crate::player::Player;
 use crate::prefs::Prefs;
 use crate::preview::Preview;
 use crate::repeat::Action;
+use crate::rough::{Altered, Hold};
+use crate::swap::{self, Swap};
 use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
@@ -182,6 +184,11 @@ pub struct App {
     pub nodes: Nodes,
     /// The window with the groups is open.
     pub groups_open: bool,
+    /// The window that replaces colours.
+    pub swap: Option<Swap>,
+    /// Only the clean lines are shown.
+    pub lines: Hold,
+    pub altered: Altered,
     pub player: Option<Player>,
     pub selection: Option<Selection>,
     /// The transform tool changes every drawing of the layer.
@@ -238,6 +245,9 @@ impl App {
             preview: Preview::default(),
             nodes: Nodes::default(),
             groups_open: false,
+            swap: None,
+            lines: Hold::default(),
+            altered: Altered::default(),
             player: None,
             selection: None,
             transform_all: false,
@@ -558,6 +568,9 @@ impl App {
             Cmd::LookThrough => self.canvas.look_through,
             Cmd::NodeEditor => self.nodes.open,
             Cmd::Groups => self.groups_open,
+            Cmd::ReplaceColors => self.swap.is_some(),
+            Cmd::RoughEraser => self.tool == Tool::Eraser && self.prefs.rough.erase,
+            Cmd::Lines => self.lines.on(),
             Cmd::CameraKey => self.shot().camera.key_at(self.cursor.frame as i32).is_some(),
             Cmd::Peek => self.final_on(),
             Cmd::HidePanels => self.hide_panels,
@@ -597,7 +610,8 @@ impl App {
             | Cmd::Shorter
             | Cmd::Copy
             | Cmd::Cut
-            | Cmd::Clear => !self.drawn().is_empty(),
+            | Cmd::Clear
+            | Cmd::ClearRough => !self.drawn().is_empty(),
             Cmd::MergeDown => l.folder || self.cursor.layer > 0 || self.several(),
             Cmd::CutToLayer
             | Cmd::CopyToLayer
@@ -658,6 +672,7 @@ impl App {
                 | Cmd::LookThrough
                 | Cmd::NodeEditor
                 | Cmd::Groups
+                | Cmd::ReplaceColors
         );
         if self.player.is_some() && !goes_on {
             self.stop();
@@ -726,6 +741,13 @@ impl App {
                 self.clear("Clear");
                 self.last_action = Some(Arc::new(Action::Clear));
             }
+            Cmd::ClearRough => self.clear_rough(),
+            Cmd::ReplaceColors => {
+                self.swap = match self.swap {
+                    Some(_) => None,
+                    None => Some(Swap::new(self)),
+                }
+            }
             Cmd::CopyToSpare | Cmd::SwapSpare => {
                 let Some(t) = self.paint_target(false) else { return };
                 let page = std::mem::replace(&mut self.spare, t.image.clone());
@@ -782,6 +804,7 @@ impl App {
                 self.toast(format!("Paint mode: {}", mode.label()));
             }
             Cmd::BrushFromDrawing => self.brush_from_drawing(),
+            Cmd::RoughEraser => self.rough_eraser(),
             Cmd::Bigger | Cmd::Smaller => {
                 let b = self.active_brush_mut();
                 let s = b.shape.size;
@@ -949,7 +972,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
             }
 
-            Cmd::Flip | Cmd::Peek | Cmd::Pan | Cmd::Zoom | Cmd::Rotate | Cmd::Size => {}
+            Cmd::Flip | Cmd::Peek | Cmd::Lines | Cmd::Pan | Cmd::Zoom | Cmd::Rotate | Cmd::Size => {}
         }
     }
 
@@ -1047,6 +1070,7 @@ impl eframe::App for App {
         }
         self.update_flip(&ctx);
         self.update_preview(&ctx);
+        self.update_lines(&ctx);
         self.advance_playback(&ctx);
 
         if !self.hide_panels {
@@ -1061,6 +1085,7 @@ impl eframe::App for App {
             }
         }
         groups::window(self, &ctx);
+        swap::window(self, &ctx);
         let area = canvas::show(self, ui);
         dialogs::show(self, &ctx);
         self.show_tasks(&ctx, area);

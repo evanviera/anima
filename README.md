@@ -85,6 +85,22 @@ Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linu
 - **Dragging drawings** moves later ones along. Hold `Shift` while you drag to drop them over what is there instead. *Timing › Paste and drop over what is there* makes that the usual way.
 - **Join identical neighbours** makes one long drawing of several that look the same.
 
+## Rough lines
+
+Sketch in blue or red, ink in black, all on one layer if you like. The eraser has a **Rough lines** button that says which lines are rough: everything but black, or one colour.
+
+| | |
+|---|---|
+| Hold or tap `0` | Look at the drawing without its rough lines |
+| `Shift+B` | An eraser that only takes rough lines |
+| `Ctrl+Alt+B` | Clear the rough lines of this drawing or of all selected ones, inside the selection if there is one |
+
+Black lines stay whole where a rough line ran underneath, without a coloured fringe.
+
+## Replacing colours
+
+`Edit > Replace colours…` (`Ctrl+Alt+R`) lists the colours of a drawing, a layer or a whole shot. Give any number of them a new colour or remove them, see it on the canvas right away, then press **Replace**. This also works on the marks of colour layers. `Enter` does the same again on other drawings.
+
 ## Several layers at once
 
 `Ctrl` + click on a layer adds it to the selection, `Shift` + click selects all up to it, and so do `Shift+Up` and `Shift+Down`. `Ctrl+Alt+A` selects all layers. The brighter outline marks the current one, which you paint on.

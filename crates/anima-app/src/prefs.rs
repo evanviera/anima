@@ -162,6 +162,24 @@ impl Default for Fill {
     }
 }
 
+/// Which lines are rough ones.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rough {
+    /// Only `color`. Otherwise everything that is not dark.
+    pub one: bool,
+    pub color: [u8; 3],
+    pub tolerance: f32,
+    /// The eraser leaves everything else alone.
+    pub erase: bool,
+}
+
+impl Default for Rough {
+    fn default() -> Self {
+        Rough { one: false, color: [90, 130, 220], tolerance: 0.15, erase: false }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewProject {
@@ -197,6 +215,7 @@ pub struct Prefs {
     pub onion: Onion,
     pub flip: Flip,
     pub fill: Fill,
+    pub rough: Rough,
     pub new: NewProject,
     /// Drawing where there is no drawing makes one.
     pub auto_create: bool,
@@ -231,6 +250,7 @@ impl Default for Prefs {
             onion: Onion::default(),
             flip: Flip::default(),
             fill: Fill::default(),
+            rough: Rough::default(),
             new: NewProject::default(),
             auto_create: true,
             auto_break: false,

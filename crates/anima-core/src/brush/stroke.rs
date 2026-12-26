@@ -16,6 +16,7 @@ use crate::blend::{over, BlendMode};
 use crate::color::{hsv_to_rgb, rgb_to_hsv, to_u8, Rgb};
 use crate::image::{tile_rect, tiles_in, Px, Tile, TileKey, TILE, TILE_LEN, TILE_US};
 use crate::mask::Mask;
+use crate::recolor::Recolor;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::{PI, TAU};
@@ -137,6 +138,8 @@ pub struct StrokeParams {
     pub selection: Option<Arc<Mask>>,
     /// Leave the silhouette of the drawing as it is.
     pub lock_alpha: bool,
+    /// Erasing only takes these colours.
+    pub only: Option<Arc<Recolor>>,
     pub seed: u64,
 }
 
@@ -163,7 +166,34 @@ impl Path {
 
 impl StrokeParams {
     pub fn new(color: Rgb, clip: IRect) -> Self {
-        Self { color, background: [1.0; 3], mode: StrokeMode::Color, clip, selection: None, lock_alpha: false, seed: 1 }
+        Self {
+            color,
+            background: [1.0; 3],
+            mode: StrokeMode::Color,
+            clip,
+            selection: None,
+            lock_alpha: false,
+            only: None,
+            seed: 1,
+        }
+    }
+
+    /// Paints on a premultiplied pixel with coverage `a`.
+    #[inline]
+    pub fn paint(&self, d: Px, rgb: Rgb, a: f32) -> Px {
+        match &self.only {
+            Some(_) if d[3] == 0 => d,
+            Some(_) => self.paint_f(d.map(|c| c as f32 / 255.0), rgb, a, self.mode).map(to_u8),
+            None => self.mode.apply(d, rgb, a),
+        }
+    }
+
+    #[inline]
+    pub(super) fn paint_f(&self, d: [f32; 4], rgb: Rgb, a: f32, mode: StrokeMode) -> [f32; 4] {
+        match &self.only {
+            Some(only) if mode == StrokeMode::Erase => only.fade_f(d, a),
+            _ => mode.apply_f(d, rgb, a),
+        }
     }
 }
 
@@ -505,19 +535,19 @@ impl Stroke {
                 }
             }
             let row = &mut px[o..o + n];
-            match (&mask.rgb, self.params.mode) {
-                (Some(rgb), mode) => {
+            match &mask.rgb {
+                Some(rgb) => {
                     for ((p, c), rgb) in row.iter_mut().zip(cov.iter()).zip(&rgb[o..o + n]) {
                         if *c > 0.0 {
-                            *p = mode.apply(*p, *rgb, *c);
+                            *p = self.params.paint(*p, *rgb, *c);
                         }
                     }
                 }
-                (None, mode) => {
+                None => {
                     let rgb = self.stroke_color;
                     for (p, c) in row.iter_mut().zip(cov.iter()) {
                         if *c > 0.0 {
-                            *p = mode.apply(*p, rgb, *c);
+                            *p = self.params.paint(*p, rgb, *c);
                         }
                     }
                 }

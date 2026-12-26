@@ -168,7 +168,7 @@ impl Direct {
                         StrokeMode::Color | StrokeMode::Behind if params.lock_alpha => StrokeMode::Recolor,
                         m => m,
                     };
-                    *d = mode.apply_f(*d, rgb, a);
+                    *d = params.paint_f(*d, rgb, a, mode);
                 }
             }
         });

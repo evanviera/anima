@@ -4,7 +4,7 @@ use crate::app::{App, Form, Tool};
 use crate::commands::{self, Cmd, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::library::{OWN, PREVIEW};
-use crate::{camera, light_table, theme};
+use crate::{camera, light_table, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, Mark, StrokeMode};
@@ -30,7 +30,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                                 | Cmd::ProjectSettings
                                 | Cmd::Repeat
                                 | Cmd::CopyToLayer
-                                | Cmd::Clear
+                                | Cmd::ReplaceColors
                                 | Cmd::InvertSelection
                                 | Cmd::SwapSpare
                                 | Cmd::Use(Tool::Hand)
@@ -209,8 +209,14 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
     bar_slider(ui, "Flow", &mut b.flow, 0.01..=1.0, false, "%");
     bar_slider(ui, "Smoothing", &mut b.smoothing, 0.0..=1.0, false, "%");
     if tool != Tool::Eraser {
-        mode_menu(app, ui);
+        return mode_menu(app, ui);
     }
+    let on = app.prefs.rough.erase;
+    let text = if on { "Only rough lines" } else { "Rough lines" };
+    let text = egui::RichText::new(text).color(if on { theme::ACCENT } else { theme::TEXT });
+    let config =
+        egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    egui::containers::menu::MenuButton::new(text).config(config).ui(ui, |ui| rough::menu(app, ui));
 }
 
 fn mode_menu(app: &mut App, ui: &mut Ui) {

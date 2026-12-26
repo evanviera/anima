@@ -34,6 +34,8 @@ pub enum Cmd {
     SelectAll,
     Deselect,
     InvertSelection,
+    ClearRough,
+    ReplaceColors,
     CopyToSpare,
     SwapSpare,
     Confirm,
@@ -46,6 +48,7 @@ pub enum Cmd {
     Bigger,
     Smaller,
     SwapColors,
+    RoughEraser,
     BrushFromDrawing,
 
     NewDrawing,
@@ -138,6 +141,7 @@ pub enum Cmd {
     // These work while the key is held down.
     Flip,
     Peek,
+    Lines,
     Pan,
     Zoom,
     Rotate,
@@ -190,6 +194,8 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (CutToLayer, "Cut to a new layer", &[k(CS, Key::X)]),
             (CopyToLayer, "Copy to a new layer", &[k(CS, Key::C)]),
             (Clear, "Clear drawing or selection", &[k(N, Key::Delete), k(N, Key::Backspace)]),
+            (ClearRough, "Clear rough lines", &[k(CA, Key::B)]),
+            (ReplaceColors, "Replace colours…", &[k(CA, Key::R)]),
             (SelectAll, "Select all", &[k(C, Key::A)]),
             (Deselect, "Deselect", &[k(C, Key::D)]),
             (InvertSelection, "Invert selection", &[k(CS, Key::I)]),
@@ -218,6 +224,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
             (Bigger, "Bigger brush", &[k(N, Key::CloseBracket)]),
             (Smaller, "Smaller brush", &[k(N, Key::OpenBracket)]),
             (SwapColors, "Swap colours", &[k(N, Key::X)]),
+            (RoughEraser, "Eraser for rough lines only", &[k(S, Key::B)]),
             (BrushFromDrawing, "Brush from drawing or selection", &[k(C, Key::B)]),
         ],
     ),
@@ -332,6 +339,7 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
         &[
             (Flip, "Flip: tap, or hold and move the pen", &[k(N, Key::Z)]),
             (Peek, "Final picture: hold to see it, tap to keep it on", &[k(N, Key::Y)]),
+            (Lines, "Lines without the rough: hold to see them, tap to keep it on", &[k(N, Key::Num0)]),
             (Pan, "Pan", &[k(N, Key::Space)]),
             (Zoom, "Zoom by dragging", &[k(C, Key::Space)]),
             (Rotate, "Rotate the paper", &[k(N, Key::R)]),
@@ -421,7 +429,7 @@ impl Cmd {
 
     /// Held keys are looked at where they matter instead of being run.
     pub fn is_held(self) -> bool {
-        matches!(self, Flip | Peek | Pan | Zoom | Rotate | Size)
+        matches!(self, Flip | Peek | Lines | Pan | Zoom | Rotate | Size)
     }
 }
 

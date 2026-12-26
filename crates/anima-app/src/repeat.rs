@@ -3,16 +3,19 @@
 
 use crate::app::{App, Target, Tool};
 use crate::prefs;
+use crate::timing::plural;
 use anima_core::brush::Path;
 use anima_core::color::to_u8;
 use anima_core::fill::{flood, FillOptions};
 use anima_core::geom::Affine;
 use anima_core::image::{tile_rect, TILE};
+use anima_core::recolor::Recolor;
 use anima_core::regions::{self, Areas, Request};
 use anima_core::render::Step;
 use anima_core::transform::{paste, transform};
 use anima_core::{render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Repeating uses the brush and colour of the moment, so an action only holds
@@ -40,6 +43,10 @@ pub enum Action {
         mask: Option<Arc<Mask>>,
     },
     Clear,
+    /// Takes the rough lines away.
+    ClearRough,
+    /// Gives colours other ones.
+    Recolor(Arc<Recolor>),
 }
 
 /// Turns a drawing at a frame into another one. None leaves it alone.
@@ -139,6 +146,7 @@ impl App {
             clip: self.project.sheet(),
             selection: self.selection.as_ref().map(|s| s.mask.clone()),
             lock_alpha: l.alpha_lock,
+            only: None,
             seed,
         }
     }
@@ -176,6 +184,14 @@ impl App {
                 let params = self.stroke_params(*tool, *erase, seed);
                 let label = if *tool == Tool::Line { "Line" } else { stroke_label(params.mode) };
                 let (path, brush) = (path.clone(), self.brush_of(*tool).clone());
+                if *erase && self.erases_rough(*tool) {
+                    let rough = self.prefs.rough.clone();
+                    let only = move |i: &Image| Some(Arc::new(rough.lines_of(i)));
+                    let erase = move |_, i: &Arc<Image>| {
+                        Stroke::replay(&path, &brush, StrokeParams { only: only(i), ..params.clone() }, i)
+                    };
+                    return (label, Box::new(erase));
+                }
                 (label, Box::new(move |_, i| Stroke::replay(&path, &brush, params.clone(), i)))
             }
             Action::Shape { points, filled, erase } => {
@@ -212,6 +228,16 @@ impl App {
                 let cut = move |_, i: &Arc<Image>| Some(mask.as_ref().map_or_else(Image::new, |m| m.cut(i).1));
                 ("Clear", Box::new(cut))
             }
+            Action::ClearRough => {
+                let mask = self.selection.as_ref().map(|s| s.mask.clone());
+                let rough = self.prefs.rough.clone();
+                ("Clear rough lines", Box::new(move |_, i| rough.lines_of(i).image(i, mask.as_deref())))
+            }
+            Action::Recolor(how) => {
+                let mask = self.selection.as_ref().map(|s| s.mask.clone());
+                let how = how.clone();
+                ("Replace colours", Box::new(move |_, i| how.image(i, mask.as_deref())))
+            }
         }
     }
 
@@ -236,7 +262,7 @@ impl App {
         };
         // Paint stays on the current layer. What is done to drawings that are
         // there already goes for all selected layers.
-        let paints = !matches!(*action, Action::Transform { .. } | Action::Clear);
+        let paints = matches!(*action, Action::Stroke { .. } | Action::Shape { .. } | Action::Fill { .. });
         if self.timeline.range.is_none() && (paints || !self.several()) {
             let Some(target) = self.paint_target(false) else { return };
             let seed = self.canvas.next_seed();
@@ -254,21 +280,44 @@ impl App {
         };
         let seed = self.canvas.next_seed();
         let (label, work) = self.work(&action, seed);
-        let mut list: Vec<(usize, usize, u32, Arc<Image>)> = Vec::new();
+        let mut list = Vec::new();
         for i in layers {
-            let l = &self.shot().layers[i];
-            list.extend(self.seen_on(i).into_iter().flatten().map(|d| (i, d, l.head(d), l.instances[d].image.clone())));
+            list.extend(self.seen_on(i).into_iter().flatten().map(|d| (i, d)));
         }
-        let done: Vec<(usize, usize, Image)> =
-            list.par_iter().filter_map(|(i, d, frame, image)| Some((*i, *d, work(*frame, image)?))).collect();
+        let n = list.len();
+        match self.change_drawings(label, list, paints, work) {
+            0 => self.toast("That changes nothing here"),
+            _ => self.toast(format!("{label} on {}", plural(n, "drawing"))),
+        }
+    }
+
+    /// Does something to a list of drawings (layer, drawing) at once and tells
+    /// how many of them changed. Copies of one drawing stay copies, unless the
+    /// result depends on the frame.
+    pub fn change_drawings(&mut self, label: &str, list: Vec<(usize, usize)>, by_frame: bool, work: Work) -> usize {
+        let layers = &self.shot().layers;
+        let mut different: HashMap<(u64, u32), (u32, Arc<Image>)> = HashMap::new();
+        let mut keys = Vec::new();
+        for (i, d) in list {
+            let (frame, image) = (layers[i].head(d), &layers[i].instances[d].image);
+            let key = (image.rev(), if by_frame { frame } else { 0 });
+            different.entry(key).or_insert_with(|| (frame, image.clone()));
+            keys.push((i, d, key));
+        }
+        let done: HashMap<_, Arc<Image>> =
+            different.par_iter().filter_map(|(k, (frame, i))| Some((*k, Arc::new(work(*frame, i)?)))).collect();
+        keys.retain(|k| done.contains_key(&k.2));
+        if keys.is_empty() {
+            return 0;
+        }
         let keep = self.timeline.range.clone();
         self.edit_shot(label, |s, _| {
-            for (i, d, image) in done {
-                s.layer_mut(i).instances[d].image = Arc::new(image);
+            for (i, d, key) in &keys {
+                s.layer_mut(*i).instances[*d].image = done[key].clone();
             }
         });
         self.timeline.range = keep;
-        self.toast(format!("{label} on {} drawings", list.len()));
+        keys.len()
     }
 }
 
