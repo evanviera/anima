@@ -131,6 +131,20 @@ pub enum Cmd {
     NodeEditor,
     Groups,
 
+    MotionKey,
+    PrevMotionKey,
+    NextMotionKey,
+    ClearMotionKeys,
+    /// The curves between the keys.
+    MotionGraph,
+    /// Shows layers where they were drawn.
+    StillLayers,
+    CopyMotion,
+    PasteMotion,
+    ResetMotion,
+    ClearMotion,
+    BakeMotion,
+
     FitView,
     ActualSize,
     ZoomIn,
@@ -243,6 +257,7 @@ pub const TABLE: &[Section] = &[
             (Use(Tool::Rect), "Rectangle selection", &[k(N, Key::M)]),
             (Use(Tool::Lasso), "Lasso selection", &[k(N, Key::L)]),
             (Use(Tool::Transform), "Move and transform", &[k(N, Key::V)]),
+            (Use(Tool::Motion), "Move and animate whole layers", &[k(S, Key::M)]),
             (Use(Tool::Pegs), "Shift and trace", &[k(N, Key::Q)]),
             (Use(Tool::Camera), "Camera", &[k(S, Key::C)]),
             (Use(Tool::Hand), "Pan", &[k(N, Key::H)]),
@@ -326,6 +341,22 @@ pub const TABLE: &[Section] = &[
             (MoveLayerDown, "Move layer down", &[k(C, Key::ArrowDown)]),
             (Groups, "Groups…", &[]),
             (PickLayer, "Go to the layer under the pointer", &[k(S, Key::V)]),
+        ],
+    ),
+    (
+        "Motion",
+        &[
+            (MotionKey, "Set / remove layer key", &[k(S, Key::A)]),
+            (PrevMotionKey, "Previous layer key", &[k(A, Key::Comma)]),
+            (NextMotionKey, "Next layer key", &[k(A, Key::Period)]),
+            (ClearMotionKeys, "Remove all layer keys", &[]),
+            (MotionGraph, "Graph of the motion", &[k(S, Key::F6)]),
+            (StillLayers, "Show layers without motion", &[]),
+            (CopyMotion, "Copy motion", &[]),
+            (PasteMotion, "Paste motion", &[]),
+            (ResetMotion, "Put the layer back here", &[]),
+            (ClearMotion, "Remove motion", &[]),
+            (BakeMotion, "Turn motion into drawings…", &[]),
         ],
     ),
     (
@@ -572,6 +603,8 @@ impl Cmd {
                 | NextKey
                 | PrevCameraKey
                 | NextCameraKey
+                | PrevMotionKey
+                | NextMotionKey
                 | SelectBack
                 | SelectForward
                 | PrevFrame

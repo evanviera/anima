@@ -1,5 +1,5 @@
-//! Rows of keys at the top of the timeline: those of the camera, and those of
-//! the look.
+//! Rows of keys at the top of the timeline: those of the camera, those of the
+//! selected layers, and those of the look.
 
 use crate::app::{App, Tool};
 use crate::camera::ease_list;
@@ -9,6 +9,7 @@ use crate::timeline::{scrub_to, Drag, Grid};
 use anima_core::camera::Camera;
 use anima_core::comp::Look;
 use anima_core::keyed::Ease;
+use anima_core::motion::Motion;
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ pub const HEIGHT: f32 = 22.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Row {
     Camera,
+    Motion,
     Look,
 }
 
@@ -25,6 +27,8 @@ pub enum Row {
 #[derive(Clone)]
 pub enum Before {
     Camera(Camera),
+    /// By layer.
+    Motion(Vec<(usize, Motion)>),
     Look(Arc<Look>),
 }
 
@@ -38,7 +42,9 @@ impl App {
     pub fn key_rows(&self) -> Vec<Row> {
         let look = self.project.look_of(self.shot());
         let look = look.is_some_and(|l| self.nodes.open || !l.key_frames(&[]).is_empty());
-        [(self.camera_in_use(), Row::Camera), (look, Row::Look)].into_iter().filter(|r| r.0).map(|r| r.1).collect()
+        let motion = self.tool == Tool::Motion || !self.motion_keys().is_empty();
+        let rows = [(self.camera_in_use(), Row::Camera), (motion, Row::Motion), (look, Row::Look)];
+        rows.into_iter().filter(|r| r.0).map(|r| r.1).collect()
     }
 
     /// The nodes whose keys the timeline shows. None means all.
@@ -58,6 +64,10 @@ impl App {
     fn keys_of(&self, row: Row) -> Vec<(i32, Ease)> {
         match row {
             Row::Camera => self.shot().camera.keys().iter().map(|k| (k.frame, k.ease)).collect(),
+            Row::Motion => {
+                let keys = self.motion_keys().into_iter();
+                keys.map(|f| (f, self.motion_ease(f).unwrap_or_default())).collect()
+            }
             Row::Look => {
                 let Some(l) = self.project.look_of(self.shot()) else { return Vec::new() };
                 let nodes = self.keyed_nodes();
@@ -66,13 +76,23 @@ impl App {
         }
     }
 
-    fn move_key(&mut self, from: i32, before: Before, to: i32) {
+    fn move_key(&mut self, from: i32, before: Before, to: i32, copy: bool) {
         let nodes = self.keyed_nodes();
-        self.edit_keyed("Move key", self.drag_key(), |p, c| {
+        self.edit_keyed(if copy { "Copy key" } else { "Move key" }, self.drag_key(), |p, c| {
             match before {
                 Before::Camera(mut keys) => {
                     keys.move_key(from, to);
                     p.shot_mut(c.shot).camera = keys;
+                }
+                Before::Motion(list) => {
+                    for (i, mut m) in list {
+                        if copy {
+                            m.copy_key(from, to);
+                        } else {
+                            m.move_key(from, to);
+                        }
+                        p.shot_mut(c.shot).layer_mut(i).motion = m;
+                    }
                 }
                 Before::Look(l) => {
                     if let Some(look) = p.look_mut(l.id) {
@@ -148,6 +168,12 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, row: Row, line: Rect, keys: &[(i3
         app.go_to_frame(key.map_or(g.frame(o.x).max(0) as u32, |f| f as u32));
         let before = match row {
             Row::Camera => Some(Before::Camera(app.shot().camera.clone())),
+            Row::Motion => {
+                let list = app.movers();
+                let motion = |i: &usize| (*i, app.shot().layers[*i].motion.clone());
+                let before = list.iter().map(motion).collect();
+                (!app.refuse_locked(&list)).then_some(Before::Motion(before))
+            }
             Row::Look => app.project.look_of(app.shot()).cloned().map(Before::Look),
         };
         app.timeline.drag = Some(match (key, before) {
@@ -155,13 +181,18 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, row: Row, line: Rect, keys: &[(i3
             _ => Drag::Scrub,
         });
     }
-    if let (true, Some(pos)) = (r.dragged_by(egui::PointerButton::Primary), r.interact_pointer_pos()) {
+    let (held, ended) = (r.dragged_by(egui::PointerButton::Primary), r.drag_stopped_by(egui::PointerButton::Primary));
+    if held {
+        app.timeline.drag_mods = ui.input(|i| i.modifiers);
+    }
+    if let (true, Some(pos)) = (held || ended, r.interact_pointer_pos()) {
         let to = g.frame(pos.x).clamp(0, 99_999) as u32;
         match app.timeline.drag.clone() {
             Some(Drag::Key { row: taken, from, before }) if taken == row => {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 if to != app.cursor.frame {
-                    app.move_key(from, before, to as i32);
+                    let copy = row == Row::Motion && app.timeline.drag_mods.alt;
+                    app.move_key(from, before, to as i32, copy);
                     app.timeline.reveal_frame = true;
                 }
             }
@@ -171,6 +202,9 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, row: Row, line: Rect, keys: &[(i3
     }
     if r.double_clicked() && row == Row::Camera && !app.is_on(Cmd::CameraKey) {
         app.toggle_camera_key();
+    }
+    if r.double_clicked() && row == Row::Motion && !app.on_motion_key() {
+        app.run(Cmd::MotionKey, ui.ctx());
     }
     r.context_menu(|ui| menu(app, ui, row));
 }
@@ -184,6 +218,7 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
         if let Some(e) = ease_list(ui, ease) {
             match row {
                 Row::Camera => app.edit_shot("Camera easing", |s, _| s.camera.set_ease(frame, e)),
+                Row::Motion => app.set_motion_ease(frame, e),
                 Row::Look => app.edit_look_keys("Easing", |l, nodes| l.set_ease(nodes, frame, e)),
             }
         }
@@ -200,6 +235,18 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
                 ui.close();
             }
             commands::item(app, ui, Cmd::ResetCamera);
+        }
+        (Row::Motion, _) => {
+            for c in [Cmd::MotionKey, Cmd::PrevMotionKey, Cmd::NextMotionKey] {
+                commands::item(app, ui, c);
+            }
+            ui.separator();
+            for c in [Cmd::MotionGraph, Cmd::CopyMotion, Cmd::PasteMotion, Cmd::ClearMotionKeys] {
+                commands::item(app, ui, c);
+            }
+            ui.separator();
+            commands::item(app, ui, Cmd::BakeMotion);
+            ui.weak("Drag a key to move it, with Alt to copy it");
         }
         (Row::Look, Some(_)) => {
             if ui.button("Remove keys").clicked() {
@@ -225,6 +272,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, rows: &[Row], area: Rect) {
         p.hline(area.x_range(), line.bottom(), Stroke::new(1.0, theme::LINE));
         let (icon, name, on) = match row {
             Row::Camera => (Icon::Camera, "Camera".to_owned(), app.tool == Tool::Camera),
+            Row::Motion => (Icon::Motion, format!("Motion of {}", app.movers_name()), app.tool == Tool::Motion),
             Row::Look => {
                 let name = app.project.look_of(app.shot()).map_or("", |l| &l.name);
                 let some = if app.keyed_nodes().is_empty() { "" } else { " (selected)" };
@@ -235,11 +283,19 @@ pub fn headers(app: &mut App, ui: &mut Ui, rows: &[Row], area: Rect) {
         let color = if on { theme::ACCENT } else { theme::TEXT };
         icon.paint(&p, square(line.left() + 17.0).shrink(1.0), color);
         let text = pos2(line.left() + 32.0, line.center().y);
-        p.text(text, Align2::LEFT_CENTER, name, FontId::proportional(12.0), color);
-        let cmd = if row == Row::Camera { Cmd::Use(Tool::Camera) } else { Cmd::NodeEditor };
+        let room = line.with_max_x(line.right() - if row == Row::Look { 4.0 } else { 46.0 });
+        p.with_clip_rect(room.intersect(area)).text(text, Align2::LEFT_CENTER, name, FontId::proportional(12.0), color);
+        let cmd = match row {
+            Row::Camera => Cmd::Use(Tool::Camera),
+            Row::Motion => Cmd::Use(Tool::Motion),
+            Row::Look => Cmd::NodeEditor,
+        };
         let r = r.on_hover_text(cmd.tip(ui.ctx()));
-        let buttons: &[(Cmd, Icon)] =
-            if row == Row::Camera { &[(Cmd::LookThrough, Icon::Eye), (Cmd::CameraKey, Icon::Key)] } else { &[] };
+        let buttons: &[(Cmd, Icon)] = match row {
+            Row::Camera => &[(Cmd::LookThrough, Icon::Eye), (Cmd::CameraKey, Icon::Key)],
+            Row::Motion => &[(Cmd::MotionGraph, Icon::Graph), (Cmd::MotionKey, Icon::Key)],
+            Row::Look => &[],
+        };
         let mut taken = false;
         for (i, (cmd, icon)) in buttons.iter().enumerate() {
             let at = square(line.right() - 13.0 - i as f32 * 20.0);

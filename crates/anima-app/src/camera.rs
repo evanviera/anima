@@ -227,10 +227,10 @@ impl App {
 }
 
 /// Choices for how the camera, or a value, gets to its next key.
-pub fn ease_list(ui: &mut Ui, now: Ease) -> Option<Ease> {
-    let mut out = None;
+pub fn ease_list(ui: &mut Ui, now: impl Into<Option<Ease>>) -> Option<Ease> {
+    let (now, mut out) = (now.into(), None);
     for e in Ease::ALL {
-        if ui.selectable_label(now == e, e.label()).clicked() {
+        if ui.selectable_label(now == Some(e), e.label()).clicked() {
             out = Some(e);
             ui.close();
         }

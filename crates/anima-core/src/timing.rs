@@ -76,7 +76,7 @@ fn total(list: &[Instance]) -> u32 {
 }
 
 impl Layer {
-    /// The timing of this layer without its drawings.
+    /// The timing of this layer without its drawings. It moves the same way.
     pub fn structure(&self, name: impl Into<String>) -> Layer {
         let blank = |i: &Instance| Instance { mark: i.mark, ..Instance::blank(i.len) };
         Layer {
@@ -84,6 +84,7 @@ impl Layer {
             post: self.post,
             tag: self.tag,
             group: self.group,
+            motion: self.motion.clone(),
             ..Layer::with_instances(name, self.start, self.instances.iter().map(blank).collect())
         }
     }
@@ -420,6 +421,7 @@ impl Shot {
             group: l.group,
             clip: l.clip,
             depth: l.depth,
+            motion: l.motion.clone(),
             ..Layer::with_instances(self.name_after(idx), l.head(*range.start()), list.iter().map(up).collect())
         };
         new.visible = true;

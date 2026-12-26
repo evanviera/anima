@@ -11,9 +11,8 @@ use anima_core::geom::Affine;
 use anima_core::image::{tile_rect, TILE};
 use anima_core::recolor::Recolor;
 use anima_core::regions::{self, Areas, Request};
-use anima_core::render::Step;
 use anima_core::transform::{paste, transform};
-use anima_core::{render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
+use anima_core::{motion, render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -49,8 +48,12 @@ pub enum Action {
     Recolor(Arc<Recolor>),
 }
 
-/// Turns a drawing at a frame into another one. None leaves it alone.
-pub type Work = Box<dyn Fn(u32, &Arc<Image>) -> Option<Image> + Sync + Send>;
+/// Where a drawing is seen: layer and frame.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Spot(pub usize, pub u32);
+
+/// Turns the drawing at a spot into another one. None leaves it alone.
+pub type Work = Box<dyn Fn(Spot, &Arc<Image>) -> Option<Image> + Sync + Send>;
 
 /// Paints one colour through a mask.
 fn paint_mask(image: &Image, mask: &Mask, p: &StrokeParams) -> Image {
@@ -91,13 +94,18 @@ struct Fill {
     layer: usize,
     options: prefs::Fill,
     params: StrokeParams,
+    /// Layers count as if they did not move.
+    at_home: bool,
 }
 
 impl Fill {
     fn run(&self, frame: u32, image: &Arc<Image>, x: i32, y: i32) -> Option<Image> {
         let (p, f) = (&self.project, &self.options);
         let shot = &p.shots[self.shot];
-        let stage = p.stage(shot);
+        // All that the camera sees, as it lies on this layer.
+        let place = motion::place(&shot.layers, self.layer, frame).filter(|_| !self.at_home);
+        let back = place.map_or(Some(Affine::IDENTITY), |m| m.invert())?;
+        let stage = back.map_rect(&p.stage(shot)).intersect(&p.sheet());
         if let Some(c) = &shot.layers[self.layer].coloring {
             // On a colour layer this gives the area another mark.
             let lines = Request::new(&shot.layers, self.layer, frame, stage)
@@ -105,15 +113,16 @@ impl Fill {
             let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
             return Areas::new(&lines, c.gaps, c.threshold, stage).give(image, x, y, color);
         }
-        let steps = render::steps(&shot.layers, frame, &[], &|i| regions::colored(&shot.layers, i, frame, stage));
+        let layers = if self.at_home { motion::at_home(&shot.layers) } else { shot.layers.clone() };
+        let colored = |i| regions::colored(&shot.layers, i, frame, p.stage(shot));
+        let mut steps = render::steps(&layers, frame, &[], &colored);
+        if place.is_some() {
+            steps = render::seen_from(&steps, &back);
+        }
         let mut area = stage;
         if !stage.contains(x, y) {
             // Out there the paint around it is the only border.
-            let paint = |s: &Step| match s {
-                Step::Draw { image, .. } => image.tile_bounds(),
-                _ => IRect::new(0, 0, 0, 0),
-            };
-            area = steps.iter().map(paint).fold(area, |a, b| a.union(&b));
+            area = area.union(&render::painted(&steps));
             area = area.union(&IRect::new(x, y, x + 1, y + 1).inflate(TILE)).intersect(&p.sheet());
         }
         let px = if f.all_layers { render::flatten(&steps, area, None) } else { image.read_rect(area) };
@@ -214,29 +223,35 @@ impl App {
                 }
                 let (shot, layer) = (self.cursor.shot, self.cursor.layer);
                 let options = self.prefs.fill.clone();
-                let fill = Fill { project: self.project.clone(), shot, layer, options, params };
+                let at_home = self.canvas.at_home;
+                let fill = Fill { project: self.project.clone(), shot, layer, options, params, at_home };
                 let (x, y) = (*x, *y);
-                ("Fill", Box::new(move |frame, i| fill.run(frame, i, x, y)))
+                ("Fill", Box::new(move |at, i| fill.run(at.1, i, x, y)))
             }
             Action::Transform { matrix, mask } => {
-                let mask = self.selection.as_ref().map(|s| s.mask.clone()).or(mask.clone());
-                let m = *matrix;
-                ("Transform", Box::new(move |_, i| Some(transform_drawing(i, mask.as_deref(), &m, sheet))))
+                let masks = self.masks(self.selection.is_none().then(|| mask.clone()).flatten());
+                let current = self.cursor.layer;
+                let ways: Vec<_> =
+                    (0..self.shot().layers.len()).map(|i| self.seen_from_layer(matrix, current, i)).collect();
+                let go = move |at: Spot, i: &Arc<Image>| {
+                    Some(transform_drawing(i, masks.on(at.0).as_deref(), &ways[at.0], sheet))
+                };
+                ("Transform", Box::new(go))
             }
             Action::Clear => {
-                let mask = self.selection.as_ref().map(|s| s.mask.clone());
-                let cut = move |_, i: &Arc<Image>| Some(mask.as_ref().map_or_else(Image::new, |m| m.cut(i).1));
+                let masks = self.masks(None);
+                let cut = move |at: Spot, i: &Arc<Image>| Some(masks.on(at.0).map_or_else(Image::new, |m| m.cut(i).1));
                 ("Clear", Box::new(cut))
             }
             Action::ClearRough => {
-                let mask = self.selection.as_ref().map(|s| s.mask.clone());
+                let masks = self.masks(None);
                 let rough = self.prefs.rough.clone();
-                ("Clear rough lines", Box::new(move |_, i| rough.lines_of(i).image(i, mask.as_deref())))
+                ("Clear rough lines", Box::new(move |at, i| rough.lines_of(i).image(i, masks.on(at.0).as_deref())))
             }
             Action::Recolor(how) => {
-                let mask = self.selection.as_ref().map(|s| s.mask.clone());
+                let masks = self.masks(None);
                 let how = how.clone();
-                ("Replace colours", Box::new(move |_, i| how.image(i, mask.as_deref())))
+                ("Replace colours", Box::new(move |at, i| how.image(i, masks.on(at.0).as_deref())))
             }
         }
     }
@@ -245,7 +260,7 @@ impl App {
     pub fn act(&mut self, action: Action, target: &Target) {
         let seed = self.canvas.next_seed();
         let (label, work) = self.work(&action, seed);
-        if let Some(image) = work(target.frame, &target.image) {
+        if let Some(image) = work(target.spot(), &target.image) {
             self.commit_drawing(label, target, image);
         }
         self.last_action = Some(Arc::new(action));
@@ -267,7 +282,7 @@ impl App {
             let Some(target) = self.paint_target(false) else { return };
             let seed = self.canvas.next_seed();
             let (label, work) = self.work(&action, seed);
-            match work(target.frame, &target.image) {
+            match work(target.spot(), &target.image) {
                 Some(image) => self.commit_drawing(label, &target, image),
                 None => self.toast("That changes nothing here"),
             }
@@ -296,16 +311,18 @@ impl App {
     /// result depends on the frame.
     pub fn change_drawings(&mut self, label: &str, list: Vec<(usize, usize)>, by_frame: bool, work: Work) -> usize {
         let layers = &self.shot().layers;
-        let mut different: HashMap<(u64, u32), (u32, Arc<Image>)> = HashMap::new();
+        // The selection can lie differently on each layer.
+        let apart = list.iter().any(|(i, _)| self.between(self.cursor.layer, *i).is_some());
+        let mut different: HashMap<(u64, Spot), (Spot, Arc<Image>)> = HashMap::new();
         let mut keys = Vec::new();
         for (i, d) in list {
             let (frame, image) = (layers[i].head(d), &layers[i].instances[d].image);
-            let key = (image.rev(), if by_frame { frame } else { 0 });
-            different.entry(key).or_insert_with(|| (frame, image.clone()));
+            let key = (image.rev(), Spot(if apart { i } else { 0 }, if by_frame { frame } else { 0 }));
+            different.entry(key).or_insert_with(|| (Spot(i, frame), image.clone()));
             keys.push((i, d, key));
         }
         let done: HashMap<_, Arc<Image>> =
-            different.par_iter().filter_map(|(k, (frame, i))| Some((*k, Arc::new(work(*frame, i)?)))).collect();
+            different.par_iter().filter_map(|(k, (at, i))| Some((*k, Arc::new(work(*at, i)?)))).collect();
         keys.retain(|k| done.contains_key(&k.2));
         if keys.is_empty() {
             return 0;

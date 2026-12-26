@@ -7,13 +7,14 @@ use crate::light_table;
 use crate::sounds::{self, Place};
 use crate::theme::{self, Icon};
 use crate::{groups, keyrows, layers, nodes, presets, timing};
+use anima_core::motion::{Channel, Motion};
 use anima_core::{Behavior, BlendMode, Instance, Layer, Mark, Shot, Timing};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 pub const ROW: f32 = 34.0;
-const HEADER: f32 = 246.0;
+pub const HEADER: f32 = 246.0;
 const RULER: f32 = 26.0;
 const SHOT: Vec2 = vec2(112.0, 58.0);
 
@@ -31,6 +32,8 @@ pub enum Drag {
     Slide {
         grab: i64,
         starts: Vec<(usize, u32)>,
+        /// Their keys go along, and those of folders that are moved as a whole.
+        motions: Vec<(usize, Motion)>,
     },
     /// Drawings, and the frame they were taken at. The first of the layers was
     /// grabbed.
@@ -83,7 +86,7 @@ pub struct Timeline {
     pub drag_id: u64,
     /// The keys that were held when the drag was last shown. Letting go of them
     /// together with the button makes no difference.
-    drag_mods: egui::Modifiers,
+    pub drag_mods: egui::Modifiers,
     /// The current press has been dealt with.
     pressed: bool,
     rename: Option<(Rename, String, bool)>,
@@ -220,6 +223,10 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 ui.toggle_value(&mut app.prefs.play_project, "Play all")
                     .on_hover_text("Play the whole project instead of this shot");
                 nodes::button(app, ui);
+                let mut on = app.graph.open;
+                if ui.toggle_value(&mut on, "Graph").on_hover_text(Cmd::MotionGraph.tip(ui.ctx())).clicked() {
+                    app.run(Cmd::MotionGraph, ui.ctx());
+                }
             });
         });
     });
@@ -383,6 +390,12 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// Without any rows, for what else goes by the same frames.
+    pub fn bare(rect: Rect, t: &Timeline) -> Grid {
+        let (rows, sounds, film) = Default::default();
+        Grid { rect, scroll: t.scroll, cell: t.cell, rows, sounds, film }
+    }
+
     pub fn x(&self, frame: f32) -> f32 {
         self.rect.left() + frame * self.cell - self.scroll.x
     }
@@ -422,7 +435,12 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     let rows = app.timeline_rows();
     let sounds = app.sound_rows();
     let film = app.film_sound_rows();
+    let before = (app.timeline.scroll.x, app.timeline.cell);
     navigate(app, ui, area, body, rows.len() + sounds.len() + film.len());
+    if app.graph.open && before != (app.timeline.scroll.x, app.timeline.cell) {
+        // It is painted before the timeline and has to catch up.
+        ui.ctx().request_repaint();
+    }
     let grid = Grid { rect: body, scroll: app.timeline.scroll, cell: app.timeline.cell, rows, sounds, film };
 
     ui.painter().rect_filled(body, 0.0, theme::SUNKEN);
@@ -489,7 +507,7 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
     t.scroll.x = t.scroll.x.max(0.0);
 }
 
-fn zoom_cells(t: &mut Timeline, body: Rect, at: f32, factor: f32) {
+pub fn zoom_cells(t: &mut Timeline, body: Rect, at: f32, factor: f32) {
     let f = (at - body.left() + t.scroll.x) / t.cell;
     t.cell = (t.cell * factor).clamp(3.0, 90.0);
     t.scroll.x = f * t.cell - (at - body.left());
@@ -634,6 +652,14 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
         let base = theme::TAGS[l.tag as usize % theme::TAGS.len()];
         let inner = line.y_range().shrink(3.0);
 
+        let keys = l.motion.key_frames(&Channel::ALL);
+        let mark_keys = |line: Rect| {
+            for f in keys {
+                let c = pos2(g.x(f as f32 + 0.5), line.bottom() - 6.0);
+                let r = (g.cell * 0.4).clamp(2.0, 3.5);
+                keyrows::diamond(&p, c, r, Color32::WHITE.gamma_multiply(dim), Stroke::new(1.0, theme::LINE));
+            }
+        };
         if l.folder {
             // A folder covers the time its contents cover.
             let span = shot.span(idx);
@@ -643,6 +669,7 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
                 let r = Rect::from_x_y_ranges(g.x(a as f32)..=g.x(b as f32) - 1.0, inner.shrink(9.0));
                 p.rect_filled(r, 2.0, base.gamma_multiply(0.45 * dim));
             }
+            mark_keys(line);
             continue;
         }
 
@@ -688,6 +715,7 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
                 p.rect_stroke(r, 3.0, Stroke::new(1.5, edge), StrokeKind::Inside);
             }
         }
+        mark_keys(line);
     }
 
     sounds::paint(app, ui, g);
@@ -906,7 +934,11 @@ fn start_drag(app: &mut App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) -
         let moves = |l: &Layer| !l.folder && !l.locked && l.timing == Timing::Free;
         let starts: Vec<_> =
             s.leaves(&list).into_iter().filter(|i| moves(&s.layers[*i])).map(|i| (i, s.layers[i].start)).collect();
-        return (!starts.is_empty()).then(|| Drag::Slide { grab: g.frame(pos.x), starts });
+        let whole = |i: &usize| s.layers[*i].folder || starts.iter().any(|s| s.0 == *i);
+        let inside = s.roots(&list).into_iter().flat_map(|r| s.span(r)).filter(whole);
+        let keyed = inside.filter(|i| s.layers[*i].motion.is_keyed());
+        let motions = keyed.map(|i| (i, s.layers[i].motion.clone())).collect();
+        return (!starts.is_empty()).then(|| Drag::Slide { grab: g.frame(pos.x), starts, motions });
     }
     let Some(i) = inst else { return Some(Drag::Scrub) };
     // Copies can be taken from a layer with a locked timing.
@@ -955,7 +987,7 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
                 }
             });
         }
-        Some(Drag::Slide { grab, starts }) => {
+        Some(Drag::Slide { grab, starts, motions }) => {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             let least = starts.iter().map(|s| s.1).min().unwrap_or(0) as i64;
             let by = (g.frame(pos.x) - grab).max(-least);
@@ -963,6 +995,10 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
                 let s = p.shot_mut(c.shot);
                 for (i, start) in &starts {
                     s.layer_mut(*i).start = (*start as i64 + by) as u32;
+                }
+                for (i, mut m) in motions {
+                    m.shift(by as i32);
+                    s.layer_mut(i).motion = m;
                 }
                 c.frame = (grab + by).max(0) as u32;
             });

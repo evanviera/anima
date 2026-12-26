@@ -5,11 +5,13 @@ use crate::blend::{over, over_row, BlendMode};
 use crate::color::to_u8;
 use crate::comp;
 use crate::doc::{Layer, Project, Shot};
-use crate::geom::IRect;
+use crate::geom::{Affine, IRect};
 use crate::image::{tile_rect, tiles_in, Image, Px, TileKey, TILE, TILE_LEN, TILE_US};
-use crate::pic::Pic;
+use crate::motion;
+use crate::pic::{self, Pic};
 use crate::regions;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -25,9 +27,11 @@ pub enum Step {
         blend: BlendMode,
         atop: bool,
     },
-    /// Start a new canvas: empty, or a copy of the current one.
+    /// Start a new canvas: empty, or a copy of the current one. With a place,
+    /// what is put on it moves there before it goes onto the one below.
     Push {
         copy: bool,
+        place: Option<Affine>,
     },
     /// Composite the top canvas onto the one below it. `PassThrough` fades
     /// between the two, which is only used after a copying push.
@@ -60,8 +64,8 @@ pub fn steps_of(
     keep: &dyn Fn(usize) -> bool,
 ) -> Vec<Step> {
     let depth = layers.iter().map(|l| l.depth).min().unwrap_or(0);
-    let mut p = Program { layers, frame, live, colored, keep, out: Vec::new() };
-    p.run(0..layers.len(), depth);
+    let mut p = Program { layers, frame, live, colored, keep, out: Vec::new(), open: None };
+    p.run(0..layers.len(), depth, None);
     p.out
 }
 
@@ -77,10 +81,14 @@ struct Program<'a> {
     colored: &'a dyn Fn(usize) -> Option<Arc<Image>>,
     keep: &'a dyn Fn(usize) -> bool,
     out: Vec<Step>,
+    /// The last step ends a group of moved layers that others with the same
+    /// place can join: where that step is, and the place.
+    open: Option<(usize, Affine)>,
 }
 
 impl Program<'_> {
-    fn run(&mut self, range: Range<usize>, depth: u8) {
+    /// `place` is where the folders around these layers take them.
+    fn run(&mut self, range: Range<usize>, depth: u8, place: Option<Affine>) {
         // Each sibling together with the start of its contents.
         let mut start = range.start;
         let mut siblings: Vec<(usize, usize)> = Vec::new();
@@ -90,7 +98,6 @@ impl Program<'_> {
                 start = i + 1;
             }
         }
-        let shown = |l: &Layer| l.visible && l.opacity > 0.0;
         let mut at = 0;
         while at < siblings.len() {
             let base = siblings[at];
@@ -101,31 +108,60 @@ impl Program<'_> {
             let clipped = &siblings[at + 1..end];
             at = end;
             let l = &self.layers[base.1];
-            if !shown(l) {
+            let opacity = self.opacity(base.1);
+            if opacity <= 0.0 {
                 continue;
             }
-            let top = self.out.len();
-            self.out.push(Step::Push { copy: false });
-            if self.emit(base, 1.0, BlendMode::Normal, false) {
+            let clipped: Vec<_> =
+                clipped.iter().map(|c| (*c, self.opacity(c.1), self.place(c.1, place))).filter(|c| c.1 > 0.0).collect();
+            let own = self.place(base.1, place);
+            // What moves together is put together first.
+            let all = own.filter(|p| clipped.iter().all(|c| c.2 == Some(*p)));
+            let apart = |p: Option<Affine>| if all.is_some() { None } else { p };
+            let (top, open) = (self.out.len(), self.open);
+            self.out.push(Step::Push { copy: false, place: all });
+            if self.emit(base, 1.0, BlendMode::Normal, false, apart(own)) {
                 let bare = self.out.len();
-                for c in clipped.iter().filter(|c| shown(&self.layers[c.1])) {
-                    let c_layer = &self.layers[c.1];
-                    self.emit(*c, c_layer.opacity, c_layer.blend, true);
+                for (c, opacity, place) in &clipped {
+                    self.emit(*c, *opacity, self.layers[c.1].blend, true, apart(*place));
                 }
                 if self.out.len() > bare {
                     let blend = if l.blend == BlendMode::PassThrough { BlendMode::Normal } else { l.blend };
-                    self.out.push(Step::Pop { opacity: l.opacity, blend, atop: false });
+                    self.out.push(Step::Pop { opacity, blend, atop: false });
                     continue;
                 }
             }
             // Nothing clipped to it: no canvas of its own needed.
             self.out.truncate(top);
-            self.emit(base, l.opacity, l.blend, false);
+            self.open = open;
+            self.emit(base, opacity, l.blend, false, own);
         }
     }
 
-    /// Adds a layer or folder. False if it shows nothing.
-    fn emit(&mut self, (start, idx): (usize, usize), opacity: f32, blend: BlendMode, atop: bool) -> bool {
+    /// 0 if it is hidden.
+    fn opacity(&self, idx: usize) -> f32 {
+        let l = &self.layers[idx];
+        if l.visible {
+            l.opacity * motion::of(self.layers, idx).opacity(self.frame as i32)
+        } else {
+            0.0
+        }
+    }
+
+    fn place(&self, idx: usize, around: Option<Affine>) -> Option<Affine> {
+        motion::join(motion::of(self.layers, idx).place(self.frame as i32), around)
+    }
+
+    /// Adds a layer or folder that is seen at `place`. False if it shows
+    /// nothing.
+    fn emit(
+        &mut self,
+        (start, idx): (usize, usize),
+        opacity: f32,
+        blend: BlendMode,
+        atop: bool,
+        place: Option<Affine>,
+    ) -> bool {
         let l = &self.layers[idx];
         let top = self.out.len();
         if !l.folder {
@@ -141,16 +177,38 @@ impl Program<'_> {
             if image.is_blank() {
                 return false;
             }
+            let Some(place) = place else {
+                self.out.push(Step::Draw { layer: idx, image, opacity, blend, atop });
+                return true;
+            };
+            // As sharp edges ring a little, it has to fade after it is moved.
+            if blend != BlendMode::Normal || atop || opacity < 1.0 {
+                self.out.push(Step::Push { copy: false, place: Some(place) });
+                self.out.push(Step::Draw { layer: idx, image, opacity: 1.0, blend: BlendMode::Normal, atop: false });
+                self.out.push(Step::Pop { opacity, blend, atop });
+                return true;
+            }
+            if self.open.is_some_and(|(at, there)| at + 1 == top && there == place) {
+                self.out.pop();
+            } else {
+                self.out.push(Step::Push { copy: false, place: Some(place) });
+            }
             self.out.push(Step::Draw { layer: idx, image, opacity, blend, atop });
+            self.open = Some((self.out.len(), place));
+            self.out.push(Step::Pop { opacity: 1.0, blend, atop });
             return true;
         }
         let through = blend == BlendMode::PassThrough && !atop;
         if through && opacity >= 1.0 {
-            self.run(start..idx, l.depth + 1);
-            return self.out.len() > top;
+            let before = self.out.len();
+            self.run(start..idx, l.depth + 1, place);
+            // It may have joined the group before.
+            return self.out.len() > before;
         }
-        self.out.push(Step::Push { copy: through });
-        self.run(start..idx, l.depth + 1);
+        // What it lets through is moved one by one.
+        let (inner, own) = if through { (place, None) } else { (None, place) };
+        self.out.push(Step::Push { copy: through, place: own });
+        self.run(start..idx, l.depth + 1, inner);
         if self.out.len() == top + 1 {
             self.out.truncate(top);
             return false;
@@ -161,9 +219,109 @@ impl Program<'_> {
     }
 }
 
+/// `image` moved to `place`, as far as it lands inside `area`. Whole pixels
+/// are moved without any loss, everything else is as sharp as can be.
+pub fn moved(image: &Image, place: &Affine, area: IRect) -> Image {
+    let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+    if motion::same_place(place, &Affine::translate(place.e, place.f)) && whole(place.e) && whole(place.f) {
+        return image.translated(place.e.round() as i32, place.f.round() as i32);
+    }
+    let bounds = image.content_bounds();
+    let rect = place.map_rect(&bounds).inflate(2).intersect(&area);
+    let Some(back) = place.invert().filter(|_| !bounds.is_empty() && !rect.is_empty()) else { return Image::new() };
+    // Only what ends up inside, with some around it for the resampling.
+    let k = back.a.hypot(back.c).max(back.b.hypot(back.d)).clamp(1.0, 1024.0);
+    let from = back.map_rect(&rect).inflate(4 * k.ceil() as i32).intersect(&bounds);
+    let pic = pic::warp(&Pic::from_px(from, &image.read_rect(from)), place, rect);
+    Image::from_pixels(rect, &pic.to_px())
+}
+
+/// Puts everything that moves in place, as far as it is seen in `area`. What is
+/// left can be drawn without moving anything.
+fn settle(steps: &[Step], area: IRect) -> Cow<'_, [Step]> {
+    if !steps.iter().any(|s| matches!(s, Step::Push { place: Some(_), .. })) {
+        return Cow::Borrowed(steps);
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < steps.len() {
+        let Step::Push { place: Some(place), .. } = &steps[at] else {
+            out.push(steps[at].clone());
+            at += 1;
+            continue;
+        };
+        let end = group_end(steps, at);
+        let (inner, last) = (&steps[at + 1..end], &steps[end]);
+        at = end + 1;
+        let image = match inner {
+            [Step::Draw { image, opacity: 1.0, blend: BlendMode::Normal, .. }] => image.clone(),
+            // Inside, no more is needed than what comes into view.
+            _ => {
+                let seen = place.invert().map_or(IRect::new(0, 0, 0, 0), |m| m.map_rect(&area).inflate(16));
+                Arc::new(flatten_image(inner, seen))
+            }
+        };
+        let layer = inner.iter().find_map(|s| if let Step::Draw { layer, .. } = s { Some(*layer) } else { None });
+        let (Some(layer), Step::Pop { opacity, blend, atop }) = (layer, last) else { continue };
+        let image = Arc::new(moved(&image, place, area));
+        out.push(Step::Draw { layer, image, opacity: *opacity, blend: *blend, atop: *atop });
+    }
+    Cow::Owned(out)
+}
+
+/// The step that ends the group that begins at `at`.
+pub(crate) fn group_end(steps: &[Step], at: usize) -> usize {
+    let mut depth = 0;
+    for (i, s) in steps.iter().enumerate().skip(at) {
+        match s {
+            Step::Draw { .. } => {}
+            Step::Push { .. } => depth += 1,
+            Step::Pop { .. } => depth -= 1,
+        }
+        if depth == 0 {
+            return i;
+        }
+    }
+    steps.len() - 1
+}
+
+/// The program as someone on a moved layer sees it: everything goes to `back`,
+/// and what moves along with that layer is where it was drawn.
+pub fn seen_from(steps: &[Step], back: &Affine) -> Vec<Step> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < steps.len() {
+        let end = group_end(steps, at);
+        let group = &steps[at..=end];
+        at = end + 1;
+        match &group[0] {
+            Step::Push { copy: false, place } => {
+                let place = Some(place.map_or(*back, |p| p.then(back)));
+                let place = place.filter(|p| !motion::same_place(p, &Affine::IDENTITY));
+                out.push(Step::Push { copy: false, place });
+                out.extend_from_slice(&group[1..]);
+            }
+            Step::Push { copy: true, .. } => {
+                out.push(group[0].clone());
+                out.extend(seen_from(&group[1..group.len() - 1], back));
+                out.push(group[group.len() - 1].clone());
+            }
+            Step::Draw { layer, image, opacity, blend, atop } => {
+                let (layer, image) = (*layer, image.clone());
+                out.push(Step::Push { copy: false, place: Some(*back) });
+                out.push(Step::Draw { layer, image, opacity: 1.0, blend: BlendMode::Normal, atop: false });
+                out.push(Step::Pop { opacity: *opacity, blend: *blend, atop: *atop });
+            }
+            Step::Pop { .. } => {}
+        }
+    }
+    out
+}
+
 type Canvas = Vec<[f32; 4]>;
 
 /// Runs the program for one tile into `stack[0]`. False if nothing was drawn.
+/// Places do not count here, see [`settle`].
 fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canvas>) -> bool {
     if !steps.iter().any(|s| matches!(s, Step::Draw { image, .. } if image.tile(key).is_some())) {
         return false;
@@ -188,7 +346,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
                     }
                 }
             }
-            &Step::Push { copy } => {
+            &Step::Push { copy, .. } => {
                 sp += 1;
                 if stack.len() == sp {
                     stack.push(vec![[0.0; 4]; TILE_LEN]);
@@ -232,12 +390,74 @@ pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> 
 /// Colour of a single pixel.
 pub fn sample(steps: &[Step], x: i32, y: i32, paper: Option<[u8; 3]>) -> Px {
     let paper = paper_rgba(paper);
-    let key = (x.div_euclid(TILE), y.div_euclid(TILE));
-    let mut stack = Vec::new();
-    if run_tile(steps, key, paper, &mut stack) {
-        stack[0][(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize].map(to_u8)
+    // Of each canvas its colour here, what erasing reveals and where on it this
+    // pixel is.
+    let mut stack = vec![(paper, paper, Some((x as f32 + 0.5, y as f32 + 0.5)))];
+    for step in steps {
+        let (now, floor, at) = *stack.last().expect("there is always one");
+        match step {
+            Step::Draw { image, opacity, blend, atop, .. } => {
+                let Some((x, y)) = at else { continue };
+                let px = image.get(x.floor() as i32, y.floor() as i32).map(|c| c as f32 / 255.0 * opacity);
+                stack.last_mut().unwrap().0 = put(now, px, *blend, *atop, floor);
+            }
+            Step::Push { copy: true, .. } => stack.push((now, floor, at)),
+            Step::Push { place, .. } => {
+                let at = match place {
+                    Some(m) => at.zip(m.invert()).map(|(p, m)| m.apply(p.0, p.1)),
+                    None => at,
+                };
+                stack.push(([0.0; 4], [0.0; 4], at));
+            }
+            Step::Pop { opacity, blend, atop } => {
+                stack.pop();
+                let low = stack.last_mut().expect("groups are complete");
+                low.0 = match blend {
+                    BlendMode::PassThrough => std::array::from_fn(|i| low.0[i] + (now[i] - low.0[i]) * opacity),
+                    _ => put(low.0, now.map(|c| c * opacity), *blend, *atop, low.1),
+                };
+            }
+        }
+    }
+    stack[0].0.map(to_u8)
+}
+
+/// The topmost layer with paint within `reach` pixels of a point.
+pub fn layer_at(steps: &[Step], x: f32, y: f32, reach: i32) -> Option<usize> {
+    let mut found = None;
+    let mut places = vec![Some(Affine::IDENTITY)];
+    for s in steps {
+        let now = places[places.len() - 1];
+        match s {
+            Step::Push { place, .. } => {
+                let back = place.map_or(Some(Affine::IDENTITY), |m| m.invert());
+                places.push(now.zip(back).map(|(a, b)| a.then(&b)));
+            }
+            Step::Pop { .. } => _ = places.pop(),
+            Step::Draw { layer, image, .. } => {
+                let paint = |m: Affine| {
+                    let hit = |(dx, dy)| {
+                        let p = m.apply(x.floor() + 0.5 + dx as f32, y.floor() + 0.5 + dy as f32);
+                        image.get(p.0.floor() as i32, p.1.floor() as i32)[3] > 40
+                    };
+                    (-reach..=reach).any(|dy| (-reach..=reach).any(|dx| hit((dx, dy))))
+                };
+                if now.is_some_and(paint) {
+                    found = Some(*layer);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Blends one colour onto another. Erasing reveals `floor`.
+fn put(low: [f32; 4], top: [f32; 4], blend: BlendMode, atop: bool, floor: [f32; 4]) -> [f32; 4] {
+    let out = over(low, top, blend, atop);
+    if blend == BlendMode::Erase {
+        std::array::from_fn(|i| out[i] + floor[i] * top[3])
     } else {
-        paper.map(to_u8)
+        out
     }
 }
 
@@ -251,6 +471,7 @@ pub fn paper_rgba(paper: Option<[u8; 3]>) -> [f32; 4] {
 
 /// Runs a compositing program over an area.
 pub fn flatten(steps: &[Step], area: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
+    let steps = &*settle(steps, area);
     let paper = paper_rgba(paper);
     let w = area.width() as usize;
     let mut out = vec![paper.map(to_u8); area.area()];
@@ -291,8 +512,30 @@ pub fn flatten(steps: &[Step], area: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
     out
 }
 
-/// Bounds of all tiles a program draws.
+/// Bounds of all tiles a program draws, where they end up.
 pub fn painted(steps: &[Step]) -> IRect {
+    let nothing = IRect::new(0, 0, 0, 0);
+    let mut stack = vec![(nothing, None)];
+    for s in steps {
+        match s {
+            Step::Draw { image, .. } => {
+                let r = &mut stack.last_mut().expect("there is always one").0;
+                *r = r.union(&image.tile_bounds());
+            }
+            Step::Push { place, .. } => stack.push((nothing, *place)),
+            Step::Pop { .. } => {
+                let (r, place) = stack.pop().expect("groups are complete");
+                let r = place.map_or(r, |m: Affine| m.map_rect(&r));
+                let low = &mut stack.last_mut().expect("groups are complete").0;
+                *low = low.union(&r);
+            }
+        }
+    }
+    stack[0].0
+}
+
+/// Bounds of all tiles a program draws, where they were drawn.
+pub(crate) fn drawn(steps: &[Step]) -> IRect {
     steps.iter().fold(IRect::new(0, 0, 0, 0), |r, s| match s {
         Step::Draw { image, .. } => r.union(&image.tile_bounds()),
         _ => r,
@@ -344,10 +587,11 @@ fn halve(px: &mut [[f32; 4]], n: usize) {
 }
 
 /// Flattens a compositing program into a new drawing, including anything
-/// outside the canvas.
-pub fn flatten_image(steps: &[Step]) -> Image {
+/// outside the canvas. What moves is cut off at the edges of `area`.
+pub fn flatten_image(steps: &[Step], area: IRect) -> Image {
+    let steps = &*settle(steps, area);
     let mut out = Image::new();
-    out.update_tiles(painted(steps), |key, px| {
+    out.update_tiles(drawn(steps), |key, px| {
         let mut stack = Vec::new();
         if run_tile(steps, key, [0.0; 4], &mut stack) {
             px.iter_mut().zip(&stack[0]).for_each(|(p, a)| *p = a.map(to_u8));
@@ -474,6 +718,20 @@ mod tests {
         assert_eq!(area(IRect::new(-10, 0, 100, 100)), canvas);
         assert_eq!(area(IRect::new(190, 10, 230, 90)), IRect::new(0, -7, 230, 108));
         assert_eq!(thumbnail_area(&Image::default(), canvas), canvas);
+    }
+
+    #[test]
+    fn the_layer_under_a_point_is_found_where_it_was_moved_to() {
+        let mut p = Project::new("p", 100, 100, 24.0);
+        let low = paint("low", RED, IRect::new(0, 0, 100, 100));
+        let mut top = paint("top", BLUE, IRect::new(0, 0, 10, 10));
+        top.motion.set_pose(0, &motion::Pose { x: 50.0, ..motion::Pose::default() });
+        p.shot_mut(0).layers = vec![Arc::new(low), Arc::new(top)];
+        let steps = steps(&p.shots[0].layers, 0, &[], &|_| None);
+        assert_eq!(layer_at(&steps, 55.0, 5.0, 0), Some(1));
+        assert_eq!(layer_at(&steps, 5.0, 5.0, 0), Some(0), "it is not there any more");
+        assert_eq!(layer_at(&steps, 61.0, 5.0, 2), Some(1), "just beside it");
+        assert_eq!(layer_at(&steps, 150.0, 5.0, 0), None);
     }
 
     fn paint(name: &str, c: Px, r: IRect) -> Layer {

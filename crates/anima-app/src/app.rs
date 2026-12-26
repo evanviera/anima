@@ -9,15 +9,17 @@ use crate::dialogs::{After, Dialog};
 use crate::files::{Files, Recovery};
 use crate::film;
 use crate::flip::Flipping;
+use crate::graph::{self, Graph};
 use crate::groups;
 use crate::keys::{Chain, KeyPrefs, Keymap};
 use crate::library::Library;
+use crate::motion_tool::Moving;
 use crate::nodes::{self, Nodes};
 use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
 use crate::preview::Preview;
-use crate::repeat::Action;
+use crate::repeat::{Action, Spot};
 use crate::rough::{Altered, Hold};
 use crate::swap::{self, Swap};
 use crate::theme::{self, Icon};
@@ -44,6 +46,8 @@ pub enum Tool {
     Rect,
     Lasso,
     Transform,
+    /// Moves whole layers, over time if there are keys.
+    Motion,
     /// Moves light table drawings, not the ones on the layer.
     Pegs,
     Camera,
@@ -51,7 +55,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 13] = [
+    pub const ALL: [(Tool, Icon); 14] = [
         (Tool::Brush, Icon::Brush),
         (Tool::Eraser, Icon::Eraser),
         (Tool::Smudge, Icon::Smudge),
@@ -62,6 +66,7 @@ impl Tool {
         (Tool::Rect, Icon::Rect),
         (Tool::Lasso, Icon::Lasso),
         (Tool::Transform, Icon::Move),
+        (Tool::Motion, Icon::Motion),
         (Tool::Pegs, Icon::Pegs),
         (Tool::Camera, Icon::Camera),
         (Tool::Hand, Icon::Hand),
@@ -120,6 +125,10 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn spot(&self) -> Spot {
+        Spot(self.layer, self.frame)
+    }
+
     /// Puts a changed picture in its place.
     pub fn put(&self, shot: &mut Shot, image: Arc<Image>) {
         let l = shot.layer_mut(self.layer);
@@ -202,6 +211,8 @@ pub struct App {
     pub last_action: Option<Arc<Action>>,
     pub flip: Option<Flipping>,
     pub pegs: Pegs,
+    pub moving: Moving,
+    pub graph: Graph,
     pub colors: Colors,
     pub speaker: Speaker,
     /// Edit mode.
@@ -267,6 +278,8 @@ impl App {
             last_action: None,
             flip: None,
             pegs: Pegs::default(),
+            moving: Moving::default(),
+            graph: Graph::default(),
             colors: Colors::default(),
             speaker: Speaker::default(),
             film: film::Film::default(),
@@ -464,6 +477,9 @@ impl App {
         if !self.shot().shown(layer) {
             return Err(format!("“{}” is hidden", l.name));
         }
+        if self.place_of(layer).is_some_and(|m| m.invert().is_none()) {
+            return Err(format!("“{}” is scaled down to nothing here", l.name));
+        }
         if l.coloring.is_some() {
             // Marks belong to the lines they are painted on: they count from
             // the frame on where these lines appear.
@@ -506,6 +522,8 @@ impl App {
     fn selectable(&self) -> IRect {
         let drawing = self.layer().resolve(self.cursor.frame).map(|i| self.layer().instances[i].image.tile_bounds());
         let stage = self.project.stage(self.shot());
+        let back = self.place_of(self.cursor.layer).and_then(|m| m.invert());
+        let stage = back.map_or(stage, |m| m.map_rect(&stage).intersect(&self.project.sheet()));
         drawing.map_or(stage, |d| stage.union(&d))
     }
 
@@ -623,6 +641,9 @@ impl App {
             Cmd::RoughEraser => self.tool == Tool::Eraser && self.prefs.rough.erase,
             Cmd::Lines => self.lines.on(),
             Cmd::CameraKey => self.shot().camera.key_at(self.cursor.frame as i32).is_some(),
+            Cmd::MotionKey => self.on_motion_key(),
+            Cmd::StillLayers => self.canvas.at_home,
+            Cmd::MotionGraph => self.graph.open,
             Cmd::Peek => self.final_on(),
             Cmd::HidePanels => self.hide_panels,
             Cmd::ClipLayer => self.layer().clip,
@@ -656,6 +677,15 @@ impl App {
             Cmd::PrevCameraKey => self.shot().camera.prev_key(self.cursor.frame as i32).is_some_and(|f| f >= 0),
             Cmd::NextCameraKey => self.shot().camera.next_key(self.cursor.frame as i32).is_some(),
             Cmd::ResetCamera => !camera::untouched(&self.shot().camera),
+            Cmd::PrevMotionKey
+            | Cmd::NextMotionKey
+            | Cmd::ClearMotionKeys
+            | Cmd::ResetMotion
+            | Cmd::ClearMotion
+            | Cmd::CopyMotion
+            | Cmd::PasteMotion
+            | Cmd::BakeMotion
+            | Cmd::StillLayers => self.can_motion(cmd),
             Cmd::NewColorLayer => l.coloring.is_none(),
             Cmd::CarryColors => l.coloring.is_some(),
             Cmd::Preset(id) => self.prefs.layers.get(id).is_some(),
@@ -733,6 +763,8 @@ impl App {
                 | Cmd::ResetRotation
                 | Cmd::LookThrough
                 | Cmd::NodeEditor
+                | Cmd::StillLayers
+                | Cmd::MotionGraph
                 | Cmd::Groups
                 | Cmd::ReplaceColors
         );
@@ -807,6 +839,13 @@ impl App {
                     self.toggle_camera_key();
                 } else {
                     self.toast("The camera has no key here. Choose another tool to clear drawings.");
+                }
+            }
+            Cmd::Clear | Cmd::DeleteDrawing if self.tool == Tool::Motion => {
+                if self.on_motion_key() {
+                    self.motion_command(Cmd::MotionKey);
+                } else {
+                    self.toast("The layer has no key here. Choose another tool to clear drawings.");
                 }
             }
             Cmd::Clear => {
@@ -1036,6 +1075,20 @@ impl App {
             Cmd::PrevCameraKey | Cmd::NextCameraKey => self.go_to_camera_key(cmd == Cmd::NextCameraKey),
             Cmd::ResetCamera => self.reset_camera(),
             Cmd::NodeEditor => self.toggle_node_editor(),
+            Cmd::MotionKey
+            | Cmd::PrevMotionKey
+            | Cmd::NextMotionKey
+            | Cmd::ClearMotionKeys
+            | Cmd::ResetMotion
+            | Cmd::ClearMotion
+            | Cmd::CopyMotion
+            | Cmd::PasteMotion
+            | Cmd::BakeMotion => self.motion_command(cmd),
+            Cmd::MotionGraph => self.graph.open = !self.graph.open,
+            Cmd::StillLayers => {
+                self.commit_float();
+                self.canvas.at_home = !self.canvas.at_home;
+            }
             Cmd::Groups => self.groups_open = !self.groups_open,
             Cmd::LookThrough => {
                 if !self.camera_in_use() {
@@ -1095,6 +1148,9 @@ impl App {
         if !self.hide_panels {
             panels::menu_bar(self, ui);
             panels::options_bar(self, ui);
+            if self.graph.open {
+                graph::show(self, ui);
+            }
             timeline::show(self, ui);
             panels::tool_strip(self, ui);
             if self.nodes.open {
@@ -1148,6 +1204,7 @@ impl eframe::App for App {
         ctx.input(|i| keys.note(i));
         if self.dialog.is_none() {
             self.node_keys(&ctx);
+            self.graph_keys(&ctx);
             for cmd in commands::pressed(&ctx) {
                 self.run(cmd, &ctx);
             }

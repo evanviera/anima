@@ -224,15 +224,16 @@ impl App {
         self.commit_float();
         let list = if cut { self.paintable() } else { self.drawn() };
         let chosen = list.iter().filter(|i| self.shot().layers[**i].coloring.is_none());
-        let chosen: Vec<_> = chosen.filter_map(|i| Some((self.shot().layers[*i].id, self.seen_on(*i)?))).collect();
+        let masks = self.masks(None);
+        let chosen: Vec<_> =
+            chosen.filter_map(|i| Some((self.shot().layers[*i].id, self.seen_on(*i)?, masks.on(*i)))).collect();
         if list.is_empty() {
             return;
         }
-        let mask = self.selection.as_ref().map(|s| s.mask.clone());
         let label = if cut { "Cut to a new layer" } else { "Copy to a new layer" };
         let new = self.edit_shot(label, |s, _| {
             let mut new = Vec::new();
-            for (id, r) in chosen {
+            for (id, r, mask) in chosen {
                 let made = s.find(id).and_then(|i| s.lift(i, r, mask.as_deref(), cut));
                 new.extend(made.map(|i| s.layers[i].id));
             }

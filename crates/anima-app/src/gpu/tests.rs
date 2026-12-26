@@ -356,3 +356,77 @@ fn new_paint_shows_on_an_older_finished_picture() {
     // The next finished picture has it.
     assert_eq!(rig.screen(&show(&p, None), size)[at(140, 100)], [128, 128, 128, 255]);
 }
+
+#[test]
+fn moved_layers_match_the_cpu() {
+    use anima_core::motion::Pose;
+    let mut rig = rig!(64 << 20);
+    let soft = |seed, r| Layer::with_instances("l", 0, vec![Instance::new(picture(seed, r), 1)]);
+    let poses = [
+        Pose { x: 31.0, y: -12.0, ..Pose::default() },
+        Pose { x: 10.5, y: 0.25, turn: 20.0, ..Pose::default() },
+        Pose { scale_x: 2.3, scale_y: 1.7, turn: -70.0, ..Pose::default() },
+        Pose { scale_x: 0.6, scale_y: 0.3, ..Pose::default() },
+        Pose { scale_x: -0.21, scale_y: 0.9, turn: 33.0, x: 20.0, ..Pose::default() },
+        Pose { scale_x: 0.09, scale_y: 0.11, turn: 5.0, opacity: 0.7, ..Pose::default() },
+    ];
+    let area = IRect::new(-128, -128, 512, 384);
+    for (i, pose) in poses.iter().enumerate() {
+        for blend in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Erase] {
+            for inside in 0..4 {
+                let mut p = project(BlendMode::Normal, Some([250, 240, 200]));
+                let shot = p.shot_mut(0);
+                let l = shot.layer_mut(1);
+                (l.blend, l.motion.pivot) = (blend, Some((150.0, 90.0)));
+                l.motion.set_pose(0, pose);
+                match inside {
+                    1 => shot.layer_mut(2).clip = true,
+                    2 => shot.layer_mut(1).clip = true,
+                    3 => {
+                        shot.layers.insert(2, Arc::new(soft(9, IRect::new(60, 60, 190, 160))));
+                        let f = shot.group(1, "folder");
+                        shot.move_layer(3, f, 1);
+                        let f = shot.layers.iter().position(|l| l.folder).unwrap();
+                        let l = shot.layer_mut(f);
+                        (l.opacity, l.motion.pivot) = (0.8, Some((100.0, 100.0)));
+                        l.motion.set_pose(0, &Pose { x: -25.0, turn: 11.0, ..Pose::default() });
+                    }
+                    _ => {}
+                }
+                let steps = render::steps(&p.shots[0].layers, 0, &[], &|_| None);
+                let got = rig.draw(&Job { area, sheet: area, ..job(&p) });
+                let want = render::flatten(&steps, area, p.background);
+                let what = format!("pose {i}, {blend:?}, {inside}");
+                assert_similar(&got, &want, &what);
+                assert_close(&got, &want, 6, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn painting_on_a_moved_layer_only_redraws_what_changed() {
+    use anima_core::motion::Pose;
+    let mut rig = rig!(64 << 20);
+    let mut p = Project::new("t", 1024, 768, 24.0);
+    let all = IRect::from_size(1024, 768);
+    let layer = |seed| Layer::with_instances("l", 0, vec![Instance::new(picture(seed, all), 1)]);
+    p.shot_mut(0).layers = vec![Arc::new(layer(3)), Arc::new(layer(5)), Arc::new(layer(7))];
+    let shot = p.shot_mut(0);
+    (shot.layer_mut(1).blend, shot.layer_mut(2).opacity) = (BlendMode::Multiply, 0.5);
+    for (i, turn) in [(1, 30.0), (2, -200.0)] {
+        let l = shot.layer_mut(i);
+        l.motion.pivot = Some((500.0, 400.0));
+        l.motion.set_pose(0, &Pose { turn, scale_x: 0.7, scale_y: 0.4, x: 13.3, ..Pose::default() });
+    }
+    rig.draw(&job(&p));
+    let full = rig.gpu.stats.dirty;
+    for (i, at) in [(1, 300), (2, 600), (0, 100), (1, 700)] {
+        let img = Arc::make_mut(&mut p.shot_mut(0).layer_mut(i).instances[0].image);
+        img.update_tiles(IRect::new(at, 300, at + 20, 330), |_, px| px.fill([9, 90, 9, 255]));
+        let partial = rig.draw(&job(&p));
+        assert!(rig.gpu.stats.dirty * 4 < full, "{} of {full}", rig.gpu.stats.dirty);
+        let mut fresh = Rig::new(64 << 20).unwrap();
+        assert_close(&partial, &fresh.draw(&job(&p)), 0, &format!("layer {i} at {at}"));
+    }
+}

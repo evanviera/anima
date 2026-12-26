@@ -343,3 +343,64 @@ fn project_settings_change() {
     assert_eq!(p.background, Some([16, 32, 48]));
     assert!(fails(&p, "change_project", json!({ "width": 0 })).contains("not possible"));
 }
+
+#[test]
+fn layers_are_animated_with_keys() {
+    let mut p = sample();
+    let keys = json!([{ "frame": 1, "x": 0, "rotation": 0 }, { "frame": 11, "x": 20, "scale": 50, "rotation": 90, "easing": "Even speed" }]);
+    let done = run(&mut p, "move_layers", json!({ "layers": [{ "layer": "Line", "shot": "A", "keys": keys }] }));
+    let m = &p.shots[0].layers[0].motion;
+    assert_eq!(m.pivot, Some((32.0, 18.0)), "the middle of what is drawn");
+    assert_eq!((m.pose(0).x, m.pose(5).x, m.pose(10).x), (0.0, 10.0, 20.0));
+    // The scale has one key only and is the same all the time.
+    assert_eq!((m.pose(0).scale_x, m.pose(10).scale_y, m.pose(10).turn), (0.5, 0.5, 90.0));
+    let said = &done["changed"][0]["motion"];
+    let last =
+        json!({ "frame": 11, "x": 20.0, "scale_x": 50.0, "scale_y": 50.0, "rotation": 90.0, "easing": "Even speed" });
+    assert_eq!(said["keys"][1], last);
+    assert_eq!(&see(&p, "get_shot", json!({ "shot": "A" }))["layers"][0]["motion"], said);
+
+    // What was said can be done again, somewhere else.
+    let again = json!([{ "layer": "Line", "shot": "B", "pivot": said["pivot"], "keys": said["keys"] }]);
+    run(&mut p, "move_layers", json!({ "layers": again }));
+    assert_eq!(p.shots[1].layers[0].motion, p.shots[0].layers[0].motion);
+
+    let one = |change: Value| {
+        let mut l = json!({ "layer": "Line", "shot": "A" });
+        l.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        json!({ "layers": [l] })
+    };
+    // A key without values holds the pose there is.
+    run(&mut p, "move_layers", one(json!({ "keys": [{ "frame": 6 }] })));
+    assert!(p.shots[0].layers[0].motion.has_key(5));
+    run(&mut p, "move_layers", one(json!({ "remove_keys": [6] })));
+    assert!(!p.shots[0].layers[0].motion.has_key(5));
+    assert!(fails(&p, "move_layers", one(json!({ "place": { "x": 5 } }))).contains("keys for x"));
+    assert!(fails(&p, "move_layers", one(json!({ "keys": [{ "frame": 1, "opacity": 140 }] }))).contains("140"));
+    assert!(fails(&p, "move_layers", one(json!({ "keys": [{ "x": 5 }] }))).contains("frame"));
+    run(&mut p, "move_layers", one(json!({ "clear": true, "place": { "x": 5, "opacity": 50 } })));
+    let m = &p.shots[0].layers[0].motion;
+    assert_eq!((m.is_keyed(), m.pose(3).x, m.opacity(3)), (false, 5.0, 0.5));
+}
+
+#[test]
+fn motion_becomes_drawings() {
+    let mut p = sample();
+    let a = json!({ "layers": ["Line"], "shot": "A", "every": 2 });
+    assert!(fails(&p, "bake_motion", a.clone()).contains("do not move"));
+    let keys = json!([{ "frame": 1, "x": 0 }, { "frame": 9, "x": 16 }]);
+    run(&mut p, "move_layers", json!({ "layers": [{ "layer": "Line", "shot": "A", "keys": keys }] }));
+    let id = p.shots[0].layers[0].id;
+    let done = run(&mut p, "bake_motion", a);
+    assert_eq!(done["drawings_made"], 5, "two for each drawing, and the empty one");
+    let s = &p.shots[0];
+    assert_eq!((s.layers.len(), s.layers[0].name.as_str(), s.layers[0].visible), (2, "Line (moving)", false));
+    let l = &s.layers[1];
+    assert_eq!((l.id, l.motion.is_still(), l.instances.len(), l.end()), (id, true, 5, 12));
+    assert!(l.instances[2].image.content_bounds().x0 > 0, "painted where it had moved to");
+    let mut p = sample();
+    p.shot_mut(0).layer_mut(0).locked = true;
+    let keys = json!([{ "frame": 1, "x": 5 }]);
+    assert!(fails(&p, "move_layers", json!({ "layers": [{ "layer": "Line", "shot": "A", "keys": keys }] }))
+        .contains("locked"));
+}

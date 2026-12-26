@@ -5,6 +5,7 @@ use super::{stage, Kind, Look, Source};
 use crate::doc::{Project, Shot};
 use crate::geom::{Affine, IRect};
 use crate::image::{Image, Px};
+use crate::motion;
 use crate::pic::{mix, Pic, Rgba, CLEAR};
 use crate::regions::{self, Request};
 use crate::render::{self, Step};
@@ -120,14 +121,13 @@ impl<'a> Scene<'a> {
             return go_on(pic, seen, None);
         }
         // Paper is not paint, so look again where there is any.
+        let ends = stage::places(&steps, &place);
         let paint = |strip: IRect| {
-            let near = |s: &Step| match s {
-                Step::Draw { layer, image, .. } => {
-                    !place(*layer).map_rect(&image.tile_bounds()).inflate(4).intersect(&strip).is_empty()
-                }
+            let near = |(s, end): (&Step, &Affine)| match s {
+                Step::Draw { image, .. } => !end.map_rect(&image.tile_bounds()).inflate(4).intersect(&strip).is_empty(),
                 _ => false,
             };
-            steps.iter().any(near).then(|| stage::view(&steps, &place, strip, CLEAR))
+            steps.iter().zip(&ends).any(near).then(|| stage::view(&steps, &place, strip, CLEAR))
         };
         go_on(pic, seen, Some((paper, &paint)))
     }
@@ -147,7 +147,8 @@ impl<'a> Scene<'a> {
         let area = self.project.stage(self.shot);
         let layers = &self.shot.layers;
         for (i, l) in layers.iter().enumerate() {
-            (l.visible, l.opacity.to_bits(), l.blend, l.clip, l.depth, l.folder).hash(&mut h);
+            let opacity = l.opacity * motion::of(layers, i).opacity(self.frame as i32);
+            (l.visible, opacity.to_bits(), l.blend, l.clip, l.depth, l.folder).hash(&mut h);
             if l.folder || !self.shot.shown(i) || !self.keeps(source, i) {
                 continue;
             }
@@ -156,6 +157,9 @@ impl<'a> Scene<'a> {
                 None => l.resolve(self.frame).map(|n| l.instances[n].image.rev()).hash(&mut h),
             }
             hash_affine(&self.place(i, camera), &mut h);
+            if let Some(m) = motion::place(layers, i, self.frame) {
+                hash_affine(&m, &mut h);
+            }
         }
         (paper && self.paper, self.project.background).hash(&mut h);
         h.finish()

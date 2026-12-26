@@ -8,6 +8,8 @@ struct Canvas { size: vec2f }
 
 // Set in `mode` when the source only shows where the target has paint.
 const ATOP = 256u;
+// The source is moved: `back0` and `back1` lead from the canvas to it.
+const MOVED = 512u;
 const ERASE = 28u;
 
 struct Inst {
@@ -17,6 +19,8 @@ struct Inst {
     @location(3) tint: vec4f,      // colour, amount; for Erase: what it reveals
     @location(4) opacity: f32,
     @location(5) mode: u32,
+    @location(6) back0: vec3f,
+    @location(7) back1: vec3f,
 }
 struct V {
     @builtin(position) pos: vec4f,
@@ -24,6 +28,8 @@ struct V {
     @location(1) @interpolate(flat) tint: vec4f,
     @location(2) @interpolate(flat) opacity: f32,
     @location(3) @interpolate(flat) mode: u32,
+    @location(4) @interpolate(flat) back0: vec3f,
+    @location(5) @interpolate(flat) back1: vec3f,
 }
 
 fn corner(i: u32) -> vec2f { return vec2f(f32(i & 1u), f32(i >> 1u)); }
@@ -33,10 +39,63 @@ fn place(p: vec2f) -> vec4f {
 }
 
 @vertex fn vs_tile(@builtin(vertex_index) i: u32, t: Inst) -> V {
-    return V(place(t.dst + corner(i) * t.size), t.src - t.dst, t.tint, t.opacity, t.mode);
+    return V(place(t.dst + corner(i) * t.size), t.src - t.dst, t.tint, t.opacity, t.mode, t.back0, t.back1);
 }
 
-fn texel(v: V) -> vec4f { return textureLoad(atlas, vec2i(floor(v.pos.xy) + v.offset), 0); }
+// Catmull-Rom, as in anima-core/src/pic.rs.
+fn kernel(at: f32) -> f32 {
+    let x = abs(at);
+    if (x < 1.0) { return (1.5 * x - 2.5) * x * x + 1.0; }
+    if (x < 2.0) { return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0; }
+    return 0.0;
+}
+
+// The average of a block of source pixels.
+fn block(at: vec2i, size: vec2i) -> vec4f {
+    let end = vec2i(textureDimensions(atlas));
+    let start = at * size;
+    let step = max(size / 8, vec2i(1));
+    var sum = vec4f(0.0);
+    for (var y = 0; y < size.y; y += step.y) {
+        for (var x = 0; x < size.x; x += step.x) {
+            let p = start + vec2i(x, y);
+            if (all(p >= vec2i(0)) && all(p < end)) { sum += textureLoad(atlas, p, 0); }
+        }
+    }
+    let n = size / step;
+    return sum / f32(n.x * n.y);
+}
+
+// The moved source at a pixel of the canvas. What gets smaller is averaged:
+// first in blocks, then by a wider kernel.
+fn moved(v: V) -> vec4f {
+    let at = vec3f(v.pos.xy, 1.0);
+    let shrink = max(vec2f(length(v.back0.xy), length(v.back1.xy)), vec2f(1.0));
+    let half = min(floor(log2(shrink)), vec2f(10.0));
+    let size = exp2(half);
+    let wide = shrink / size;
+    let c = vec2f(dot(v.back0, at), dot(v.back1, at)) / size - 0.5;
+    let first = vec2i(floor(c - 2.0 * wide)) + 1;
+    let n = clamp(vec2i(ceil(c + 2.0 * wide)) - first, vec2i(1), vec2i(9));
+    var out = vec4f(0.0);
+    var sum = vec2f(0.0);
+    for (var x = 0; x < n.x; x++) { sum.x += kernel((f32(first.x + x) - c.x) / wide.x); }
+    for (var y = 0; y < n.y; y++) {
+        let wy = kernel((f32(first.y + y) - c.y) / wide.y);
+        sum.y += wy;
+        for (var x = 0; x < n.x; x++) {
+            let w = wy * kernel((f32(first.x + x) - c.x) / wide.x);
+            if (w != 0.0) { out += block(first + vec2i(x, y), vec2i(size)) * w; }
+        }
+    }
+    out = clamp(out / (sum.x * sum.y), vec4f(0.0), vec4f(1.0));
+    return min(out, vec4f(out.a));
+}
+
+fn texel(v: V) -> vec4f {
+    if ((v.mode & MOVED) != 0u) { return moved(v); }
+    return textureLoad(atlas, vec2i(floor(v.pos.xy) + v.offset), 0);
+}
 
 fn source(v: V) -> vec4f {
     let c = texel(v);
