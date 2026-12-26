@@ -1,0 +1,64 @@
+name: Try on a Mac
+on:
+  push:
+    branches: [mac-try-never-merged, "claude/**"]
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  try:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-latest-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-latest-
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked -p anima-app -- update quit kept_recovery
+      - run: cargo build --release --locked
+      - name: Run it
+        run: |
+          set -x
+          mkdir -p shots Try/Anima.app/Contents/MacOS
+          cp target/release/anima Try/Anima.app/Contents/MacOS/anima
+          cat > Try/Anima.app/Contents/Info.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict><key>CFBundleName</key><string>Anima</string>
+          <key>CFBundleIdentifier</key><string>app.anima.Anima</string>
+          <key>CFBundleExecutable</key><string>anima</string><key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>0.2.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>
+          PLIST
+          codesign --force --sign - Try/Anima.app
+          export ANIMA_HOME=$PWD/home ANIMA_STATS=1
+          app=$PWD/Try/Anima.app/Contents/MacOS/anima
+          tell() { osascript -e "tell application \"System Events\" to $1" || echo "no: $1"; }
+          shot() { screencapture -x "shots/$1.png" || echo "no picture"; }
+          alive() { if kill -0 $pid 2>/dev/null; then echo "$1: RUNNING"; else echo "$1: ENDED"; fi; }
+          quit_key() { tell 'set frontmost of (first process whose unix id is '$pid') to true'; sleep 1; tell 'keystroke "q" using command down'; sleep 4; }
+          echo "=== nothing unsaved"
+          $app > log1.txt 2>&1 & pid=$!
+          sleep 25; shot start; alive started
+          quit_key; alive "quit with nothing unsaved"; ls -R home || true
+          kill $pid 2>/dev/null || true
+          echo "=== something unsaved"
+          $app > log2.txt 2>&1 & pid=$!
+          sleep 15; tell 'set frontmost of (first process whose unix id is '$pid') to true'; sleep 1
+          tell 'keystroke "n"'; sleep 1; tell 'keystroke "d"'; sleep 2; shot dirty
+          quit_key; shot asked; alive "quit with unsaved work"
+          osascript -e 'ignoring application responses' -e 'tell application id "app.anima.Anima" to quit' -e 'end ignoring' || true
+          sleep 4; shot asked2; alive "quit from outside with unsaved work"; ls -R home || true
+          kill $pid 2>/dev/null || true
+          cat log1.txt log2.txt | grep -v "^canvas" | tail -40
+      - name: Pictures
+        if: always()
+        run: |
+          for f in shots/*.png; do
+            sips -Z 900 "$f" --out small.png >/dev/null; sips -s format jpeg -s formatOptions 45 small.png --out small.jpg >/dev/null
+            echo "PICTURE $(basename "$f")"; base64 -i small.jpg | fold -w 200; echo "END"
+          done
