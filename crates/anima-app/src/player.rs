@@ -88,9 +88,15 @@ impl Player {
     }
 
     /// The next `n` frames, with their shots.
-    pub fn ahead(&self, p: &Project, now: f64, n: usize) -> Vec<(usize, u32)> {
+    pub fn ahead<'a>(&'a self, p: &'a Project, now: f64, n: usize) -> impl Iterator<Item = (usize, u32)> + 'a {
         let (at, total) = (self.offset(p) + self.frames_since(now, p.fps), self.part.total(p));
-        (1..=n as u32).take(total as usize).map(|i| self.part.locate(p, (at + i) % total)).collect()
+        (1..=n as u32).take(total as usize).map(move |i| self.part.locate(p, (at + i) % total))
+    }
+
+    /// Seconds until the next frame.
+    pub fn left(&self, p: &Project, now: f64) -> f64 {
+        let at = (now - self.started) * p.fps as f64;
+        (at.floor() + 1.0 - at) / p.fps.max(1.0) as f64
     }
 
     /// Where the playhead goes when playback is stopped.
@@ -181,7 +187,7 @@ impl App {
         match &self.player {
             Some(p) => {
                 let now = self.files.ctx.input(|i| i.time);
-                p.ahead(&self.project, now, 12).into_iter().for_each(|(s, f)| add(s, f));
+                p.ahead(&self.project, now, 12).for_each(|(s, f)| add(s, f));
             }
             None => {
                 let c = self.cursor;

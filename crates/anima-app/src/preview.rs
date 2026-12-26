@@ -333,7 +333,7 @@ impl App {
             // What is too close to be ready in time gets its turn when the
             // loop comes round again.
             let late = (p.seconds * project.fps) as usize;
-            let ahead = self.player.as_ref().map_or(Vec::new(), |p| p.ahead(&project, now, late + 24));
+            let ahead = self.player.as_ref().map_or(Vec::new(), |p| p.ahead(&project, now, late + 24).collect());
             for (shot, frame) in ahead.into_iter().skip(late) {
                 add(p, shot, frame, moving, false);
             }

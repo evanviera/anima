@@ -16,7 +16,7 @@ impl Rig {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
-        let gpu = CanvasGpu::new(&device, FORMAT, budget);
+        let gpu = CanvasGpu::new(&device, FORMAT, budget, 8 << 20);
         Some(Rig { device, queue, gpu })
     }
 
@@ -100,7 +100,11 @@ fn picture(seed: u32, r: IRect) -> Arc<Image> {
 }
 
 fn job(p: &Project) -> Job {
-    let steps = render::steps(&p.shots[0].layers, 0, &[], &|_| None);
+    job_at(p, 0)
+}
+
+fn job_at(p: &Project, frame: u32) -> Job {
+    let steps = render::steps(&p.shots[0].layers, frame, &[], &|_| None);
     let paper = p.background.map_or([0.0; 4], |b| [b[0], b[1], b[2], 255].map(|c| c as f32 / 255.0));
     Job { paper, ops: steps.iter().map(Op::from).collect(), ..Job::new(p.canvas()) }
 }
@@ -317,7 +321,7 @@ fn the_finished_picture_lies_exactly_on_the_canvas() {
     let px = render::compose(&p, &p.shots[0], 0, true);
     let finished = Some(Arc::new(Finished { id: 1, width: p.width, height: p.height, px: px.clone() }));
     let size = (300, 200);
-    let plain = |view| CanvasCallback { job: job(&p), view, finished: None };
+    let plain = |view| CanvasCallback { job: job(&p), film: None, view, finished: None };
     // One to one, everything arrives as it is.
     let one = view(&p, &Affine::IDENTITY, 1.0, size);
     assert_close(&rig.screen(&plain(one), size), &px, 2, "as it is");
@@ -342,8 +346,12 @@ fn new_paint_shows_on_an_older_finished_picture() {
     let size = (300, 200);
     let v = view(&p, &anima_core::geom::Affine::IDENTITY, 1.0, size);
     let grey = Arc::new(Finished { id: 5, width: 300, height: 200, px: vec![[128, 128, 128, 255]; 60000] });
-    let show =
-        |p: &Project, before| CanvasCallback { job: Job { before, ..job(p) }, view: v, finished: Some(grey.clone()) };
+    let show = |p: &Project, before| CanvasCallback {
+        job: Job { before, ..job(p) },
+        film: None,
+        view: v,
+        finished: Some(grey.clone()),
+    };
     assert_eq!(rig.screen(&show(&p, None), size)[0], [128, 128, 128, 255]);
     let spot = IRect::new(130, 90, 150, 110);
     let red = Image::from_pixels(spot, &vec![[200, 0, 0, 255]; spot.area()]);
@@ -559,4 +567,81 @@ fn what_cannot_be_seen_is_not_drawn() {
     let job = Job { ops, ..job };
     assert_eq!(rig.draw(&job), on_cpu(&job));
     assert_eq!((rig.gpu.stats.uploads, rig.gpu.stats.tiles_drawn), (0, 16));
+}
+
+#[test]
+fn played_frames_are_kept_as_they_are_on_screen() {
+    let mut rig = rig!(64 << 20);
+    let all = project(BlendMode::Multiply, None);
+    let p = |n: u8| {
+        let mut p = all.clone();
+        p.shot_mut(0).layer_mut(1).opacity = n as f32 / 20.0;
+        p
+    };
+    let (size, m) = ((320, 180), anima_core::geom::Affine::translate(-20.0, -30.0));
+    let film = |n: u8, session, later: Option<u8>| {
+        let v = |p: &Project| view(p, &m, 1.0, size);
+        let later = later.map(|n| (job(&p(n)), v(&p(n))));
+        let film = Some(Film { session, origin: (0.0, 0.0), size, later });
+        CanvasCallback { job: job(&p(n)), film, view: v(&p(n)), finished: None }
+    };
+    let still = |n| CanvasCallback { film: None, ..film(n, 0, None) };
+    let want: Vec<_> = (0..6).map(|n| rig.screen(&still(n), size)).collect();
+    // The part of the screen without paper shows what was there before.
+    let same = |a: &[[u8; 4]], b: &[[u8; 4]]| a.iter().zip(b).all(|(a, b)| b[3] == 0 || a == b);
+    let passes = |rig: &Rig| rig.gpu.stats.passes;
+    assert!(same(&rig.screen(&film(0, 1, None), size), &want[0]) && passes(&rig) > 0);
+    // While it is shown again, the next one is made, and then it is there.
+    assert!(same(&rig.screen(&film(0, 1, Some(1)), size), &want[0]) && passes(&rig) > 0);
+    let got = rig.screen(&film(1, 1, None), size);
+    assert_eq!(passes(&rig), 0);
+    assert!(same(&got, &want[1]));
+    // Changes in between do not matter.
+    assert!(rig.screen(&still(4), size) == want[4]);
+    assert!(same(&rig.screen(&film(0, 1, None), size), &want[0]) && passes(&rig) == 0);
+    // There is only room for so many. They stay, and the others are shown all
+    // the same.
+    let small = (8 << 20) / (320 * 180 * 4);
+    rig.gpu.frames = Frames::new(3 * 320 * 180 * 4);
+    assert!(small > 3);
+    for round in 0..2 {
+        for n in 0..6 {
+            assert!(same(&rig.screen(&film(n, 2, None), size), &want[n as usize]), "{n}");
+            assert_eq!(passes(&rig) == 0, round == 1 && n < 3, "{round} {n}");
+        }
+    }
+    assert!(rig.gpu.frames().lock().unwrap().full);
+    // Until something else is played.
+    for n in [5, 5, 4, 4] {
+        assert!(same(&rig.screen(&film(n, 3, None), size), &want[n as usize]), "{n}");
+    }
+    assert_eq!(passes(&rig), 0);
+}
+
+/// What the processor does for each new frame of a large project. To run it:
+/// `ANIMA_HEAVY=file cargo test --release -p anima-app heavy -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn heavy_project() {
+    let mut rig = rig!(1 << 30);
+    let file = std::env::var("ANIMA_HEAVY").expect("the project to measure");
+    let p = anima_core::file::load(file.as_ref()).unwrap();
+    let shot = &p.shots[0];
+    for round in 0..3 {
+        let mut all = Vec::new();
+        for frame in 0..shot.range().end {
+            let job = job_at(&p, frame);
+            let mut enc = rig.device.create_command_encoder(&Default::default());
+            let began = std::time::Instant::now();
+            rig.gpu.compose(&rig.device, &rig.queue, &mut enc, &job);
+            let ms = began.elapsed().as_secs_f32() * 1000.0;
+            rig.queue.submit([enc.finish()]);
+            rig.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            all.push((ms, rig.gpu.stats));
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (ms, s) = all[all.len() / 2];
+        let up = s.uploads * anima_core::image::TILE_LEN * 4 / 1_000_000;
+        println!("round {round}: {ms:.1} ms, worst {:.1}; {up} MB sent, {} passes", all[all.len() - 1].0, s.passes);
+    }
 }

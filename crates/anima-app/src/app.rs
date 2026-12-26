@@ -210,6 +210,8 @@ pub struct App {
     /// For "repeat last action".
     pub last_action: Option<Arc<Action>>,
     pub flip: Option<Flipping>,
+    /// Outlives the canvas, which starts anew with each project.
+    pub reel: crate::canvas::Reel,
     pub pegs: Pegs,
     pub moving: Moving,
     pub graph: Graph,
@@ -262,6 +264,7 @@ impl App {
             hsv: anima_core::color::rgb_to_hsv(prefs.fg),
             prefs,
             canvas: Canvas::default(),
+            reel: Default::default(),
             timeline: Timeline::default(),
             thumbs: Thumbs::new(files.ctx.clone()),
             preview: Preview::default(),

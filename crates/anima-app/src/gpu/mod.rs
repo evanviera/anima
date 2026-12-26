@@ -6,6 +6,7 @@
 //! the same on one layer or fifty, at HD or 4K.
 
 mod atlas;
+mod frames;
 mod plan;
 
 use anima_core::geom::Affine;
@@ -14,9 +15,12 @@ use anima_core::{BlendMode, IRect, Image, Px};
 use atlas::Atlas;
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui_wgpu, wgpu};
+use frames::Frames;
+pub use frames::Kept;
 pub use plan::needed;
 use plan::{Inst, Pipe, Plan, Source, Start};
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -97,6 +101,31 @@ pub struct Job {
     pub prefetch: Vec<Arc<Image>>,
     /// Tile ids that will never be drawn again.
     pub retired: Vec<u64>,
+}
+
+impl Job {
+    /// Tells pictures apart that look different, seen through `view` on
+    /// `size` pixels.
+    pub fn key(&self, view: &ViewUniform, size: (u32, u32)) -> u64 {
+        let mut h = DefaultHasher::new();
+        let corners = |r: IRect| (r.x0, r.y0, r.x1, r.y1);
+        (corners(self.area), corners(self.sheet), size, self.paper.map(f32::to_bits)).hash(&mut h);
+        bytemuck::bytes_of(view).hash(&mut h);
+        for op in &self.ops {
+            match op {
+                Op::Draw(d) => {
+                    (d.image.rev(), d.opacity.to_bits(), d.blend.index(), d.atop).hash(&mut h);
+                    d.tint.map(f32::to_bits).hash(&mut h);
+                }
+                Op::Push { copy, place } => {
+                    let place = place.map(|m| [m.a, m.b, m.c, m.d, m.e, m.f].map(f32::to_bits));
+                    (1, copy, place).hash(&mut h);
+                }
+                Op::Pop { opacity, blend, atop } => (2, opacity.to_bits(), blend.index(), atop).hash(&mut h),
+            }
+        }
+        h.finish()
+    }
 }
 
 /// See the shader.
@@ -225,6 +254,11 @@ pub struct CanvasGpu {
     linear_target: bool,
     target: Option<Target>,
     preview: Preview,
+    show_kept: wgpu::RenderPipeline,
+    frames: Frames,
+    /// The one that is on screen.
+    kept: Option<u64>,
+    screen: wgpu::TextureFormat,
     last: Option<([f32; 4], IRect, Vec<Op>)>,
     /// Drawings that are known to be in the atlas.
     warm: HashSet<u64>,
@@ -268,8 +302,9 @@ fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsag
 }
 
 impl CanvasGpu {
-    pub fn new(device: &wgpu::Device, screen: wgpu::TextureFormat, budget_bytes: usize) -> Self {
-        let atlas = Atlas::new(device, budget_bytes);
+    /// The budgets are in bytes, for drawings and for frames that are played.
+    pub fn new(device: &wgpu::Device, screen: wgpu::TextureFormat, budget: usize, frames: usize) -> Self {
+        let atlas = Atlas::new(device, budget);
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
@@ -378,6 +413,7 @@ impl CanvasGpu {
         let show = pipeline("view", &view, ("vs", "fs"), &[], &[Some(&view_layout)], screen, None);
         let groups = [Some(&view_layout), Some(&final_layout)];
         let show_final = pipeline("finished", &view, ("vs_final", "fs_final"), &[], &groups, screen, None);
+        let show_kept = pipeline("kept", &view, ("vs_kept", "fs_kept"), &[], &groups, screen, None);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -412,6 +448,10 @@ impl CanvasGpu {
             linear_target: screen.is_srgb(),
             target: None,
             preview: Preview { before: None, finished: None, bind: None, nothing: texture(device, "nothing", (1, 1)) },
+            show_kept,
+            frames: Frames::new(frames),
+            kept: None,
+            screen,
             last: None,
             warm: HashSet::new(),
             stats: Stats::default(),
@@ -436,15 +476,7 @@ impl CanvasGpu {
         }
         self.last = None;
         let canvas = self.level(device, area);
-        let view_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("view"),
-            layout: &self.view_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.view_uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&canvas.view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
+        let view_bind = self.view_bind(device, &self.view_uniform, &canvas);
         let size = [area.width() as f32, area.height() as f32, 0.0, 0.0];
         queue.write_buffer(&self.canvas_uniform, 0, bytemuck::bytes_of(&size));
         self.target = Some(Target { area, levels: vec![canvas], backdrops: vec![None], view_bind });
@@ -490,15 +522,7 @@ impl CanvasGpu {
         if let (None, Some((_, finished))) = (&p.bind, &p.finished) {
             let views =
                 [finished, p.before.as_ref().map_or(&p.nothing, |b| &b.2)].map(|t| t.create_view(&Default::default()));
-            let entry = |binding: u32| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::TextureView(&views[binding as usize]),
-            };
-            p.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("finished"),
-                layout: &self.final_layout,
-                entries: &[entry(0), entry(1)],
-            }));
+            p.bind = Some(pair(device, &self.final_layout, &views[0], &views[1]));
         }
     }
 
@@ -528,9 +552,20 @@ impl CanvasGpu {
         let plan = (!dirty.is_empty()).then(|| plan::plan(job, dirty, &mut |t| self.atlas.get(device, t)));
         self.last = Some((job.paper, job.sheet, job.ops.clone()));
 
-        // Warm the cache for upcoming frames with whatever time is left.
+        self.warm_up(device, encoder, &job.prefetch);
+        self.stats.uploads = self.atlas.uploads;
+        self.stats.cache_bytes = self.atlas.bytes();
+        if let Some(plan) = plan {
+            plan.count(&mut self.stats);
+            self.redraw(device, queue, encoder, job, dirty, &plan);
+        }
+    }
+
+    /// Sends what is needed now, and what is needed soon with whatever time is
+    /// left.
+    fn warm_up(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, soon: &[Arc<Image>]) {
         let mut budget = PREFETCH_TILES.saturating_sub(self.atlas.uploads);
-        for image in &job.prefetch {
+        for image in soon {
             if budget == 0 {
                 break;
             }
@@ -546,14 +581,8 @@ impl CanvasGpu {
                 self.warm.insert(image.rev());
             }
         }
-        if self.atlas.upload(device, encoder) || job.prefetch.is_empty() {
+        if self.atlas.upload(device, encoder) || soon.is_empty() {
             self.warm.clear();
-        }
-        self.stats.uploads = self.atlas.uploads;
-        self.stats.cache_bytes = self.atlas.bytes();
-        if let Some(plan) = plan {
-            plan.count(&mut self.stats);
-            self.redraw(device, queue, encoder, job, dirty, &plan);
         }
     }
 
@@ -695,7 +724,14 @@ impl CanvasGpu {
         c: &CanvasCallback,
     ) {
         let began = std::time::Instant::now();
-        self.compose(device, queue, encoder, &c.job);
+        self.kept = None;
+        match &c.film {
+            Some(f) => self.play(device, queue, encoder, c, f),
+            None => {
+                self.frames.rest();
+                self.compose(device, queue, encoder, &c.job);
+            }
+        }
         self.stats.seconds = began.elapsed().as_secs_f32();
         if let Some(r) = &mut self.report {
             r.add(self.stats);
@@ -708,8 +744,140 @@ impl CanvasGpu {
         queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
     }
 
+    /// Shows a frame that is kept, or makes it. Never makes more than one.
+    fn play(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &CanvasCallback,
+        film: &Film,
+    ) {
+        self.frames.begin(film.session);
+        let key = c.job.key(&c.view, film.size);
+        let now = self.frames.touch(key);
+        if !now {
+            self.frames.time();
+            self.compose(device, queue, encoder, &c.job);
+            self.keep(device, encoder, key, &c.view, film);
+        } else if let Some((job, view)) = film.later.as_ref().filter(|(j, v)| !self.frames.has(j.key(v, film.size))) {
+            // What is written to buffers counts for all that is sent together,
+            // so this has to go on its way first.
+            let mut early = device.create_command_encoder(&Default::default());
+            self.frames.time();
+            self.compose(device, queue, &mut early, job);
+            self.keep(device, &mut early, job.key(view, film.size), view, film);
+            queue.submit([early.finish()]);
+        } else {
+            // There is time to send what the next ones need.
+            self.atlas.begin();
+            c.job.retired.iter().for_each(|id| self.atlas.release(*id));
+            self.warm_up(device, encoder, &c.job.prefetch);
+            let (uploads, cache_bytes) = (self.atlas.uploads, self.atlas.bytes());
+            self.stats = Stats { uploads, cache_bytes, ..Default::default() };
+        }
+        self.kept = Some(key).filter(|k| self.frames.has(*k));
+    }
+
+    /// Keeps the canvas as it is on screen, if there is room for it.
+    fn keep(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        key: u64,
+        view: &ViewUniform,
+        film: &Film,
+    ) {
+        let (Some(target), (w, h)) = (&self.target, film.size) else { return };
+        if w == 0 || h == 0 || w.max(h) > device.limits().max_texture_dimension_2d {
+            return;
+        }
+        let new = || {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("kept frame"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.screen,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let bind = pair(device, &self.final_layout, &view, &self.preview.nothing.create_view(&Default::default()));
+            (view, bind)
+        };
+        if !self.frames.add(key, film.size, new) {
+            return;
+        }
+        let mut view = ViewUniform { linear: self.linear_target as u32 as f32, ..*view };
+        (view.row0[3], view.row1[3]) = film.origin;
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view of a kept frame"),
+            size: size_of::<ViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        uniform.slice(..).get_mapped_range_mut().expect("mapped").copy_from_slice(bytemuck::bytes_of(&view));
+        uniform.unmap();
+        let bind = self.view_bind(device, &uniform, &target.levels[0]);
+        let frame = self.frames.get(key).expect("it was just added");
+        // The colour around the paper, as the texture wants it.
+        let [r, g, b, _] = view.around.map(|c| {
+            let c = c as f64;
+            match self.linear_target {
+                true if c > 0.04045 => ((c + 0.055) / 1.055).powf(2.4),
+                true => c / 12.92,
+                false => c,
+            }
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kept frame"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &frame.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.show);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
+    /// What is known about the frames that are kept.
+    pub fn frames(&self) -> Arc<std::sync::Mutex<Kept>> {
+        self.frames.kept.clone()
+    }
+
+    fn view_bind(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, canvas: &Level) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view"),
+            layout: &self.view_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&canvas.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+
     fn show(&self, pass: &mut wgpu::RenderPass, finished: bool) {
         let Some(target) = &self.target else { return };
+        if let Some(frame) = self.kept.and_then(|k| self.frames.get(k)) {
+            pass.set_pipeline(&self.show_kept);
+            pass.set_bind_group(0, &target.view_bind, &[]);
+            pass.set_bind_group(1, &frame.bind, &[]);
+            pass.draw(0..4, 0..1);
+            return;
+        }
         pass.set_pipeline(&self.show);
         pass.set_bind_group(0, &target.view_bind, &[]);
         pass.draw(0..4, 0..1);
@@ -726,6 +894,17 @@ impl CanvasGpu {
     }
 }
 
+fn pair(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    a: &wgpu::TextureView,
+    b: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let entry = |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+    let entries = &[entry(0, a), entry(1, b)];
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("finished"), layout, entries })
+}
+
 fn texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Texture {
     use wgpu::TextureUsages as U;
     device.create_texture(&wgpu::TextureDescriptor {
@@ -740,9 +919,21 @@ fn texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Textur
     })
 }
 
+/// Says that frames are being played, and are worth keeping.
+pub struct Film {
+    /// Frames of an older session have to make room if necessary.
+    pub session: u64,
+    /// Where the canvas is on screen, and how large, in pixels.
+    pub origin: (f32, f32),
+    pub size: (u32, u32),
+    /// A frame that will be needed soon, made if there is nothing else to do.
+    pub later: Option<(Job, ViewUniform)>,
+}
+
 /// The egui paint callback that ties the above into the window.
 pub struct CanvasCallback {
     pub job: Job,
+    pub film: Option<Film>,
     pub view: ViewUniform,
     /// Shown over the canvas, in the frame.
     pub finished: Option<Arc<Finished>>,
