@@ -10,6 +10,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
 - **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
 - **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
+- **Editor:** cut the film right in the app. Every clip is the shot itself, so what you draw is in the film at once. Tracks, trims, dissolves, punch-ins, titles, music, movies and your own voice.
 - **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
 - **Your keys:** every key can be changed. There is a TVPaint layout, and TVPaint keyboard files (`.cfg`) can be imported.
 - Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
@@ -57,6 +58,7 @@ The first build takes a few minutes; after that it is seconds. There are no othe
 | Camera tool / camera key / look through the camera | `Shift+C` / `Shift+D` / `Shift+T` |
 | Compositor | `Shift+G` |
 | Final picture over the drawing | hold `Y`, or tap it to keep it on |
+| Switch between drawing and editing the film | `Shift+Tab` |
 | Look up and change keys | `F1` |
 
 These are the keys of Anima's own layout. For the TVPaint layout press `F1` and choose *TVPaint style*, or drop your TVPaint keyboard file on the window.
@@ -151,6 +153,40 @@ Layers go on past the frame, up to 8192 pixels across. When the camera zooms out
 The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` duplicates, `Ctrl+J` puts a frame around nodes, `Home` shows all. Double-click a link for a bend. The eye on a node, or `Ctrl+Shift` + click, shows the picture at that point. The diamond next to a value sets a key, and keys show up in the timeline.
 
 **The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
+
+## Editing the film
+
+![The editor with four shots, a title and music](docs/editor.png)
+
+Switch between *Draw* and *Edit* at the top right or with `Shift+Tab`. The first time, all shots are laid out in order with their sounds. There is nothing to render: a clip shows its shot as it is right now, with camera and compositor.
+
+- **Double-click a clip** to draw on that shot at that frame. `Shift+Tab` brings you back to the same place. While you draw, you see and hear the sound that the film has there.
+- **A clip that was never trimmed stands for the whole shot.** When the shot gets longer or shorter, so does the clip, and what comes after moves along. Once you trim it, your cut stays. *Whole shot* on the right goes back.
+- **A clip can be longer than its shot:** it holds the last drawing.
+- **Several edits:** the menu at the right of the timeline duplicates, renames and switches between versions of the film.
+
+The tools and keys are those of Premiere, and all of them can be changed under `F1`:
+
+| | |
+|---|---|
+| Select, select all after, ripple, roll, stretch | `V` `A` `B` `N` `R` |
+| Razor, slip, slide, punch in | `C` `Y` `U` `P` |
+| Play backwards, stop, forwards; faster if pressed again | `J` `K` `L` |
+| Mark in and out; lift and take out what is between | `I` `O`; `;` `'` |
+| Insert or overwrite with what is chosen on the left | `,` `.` |
+| Split at the playhead, on all tracks | `Ctrl+K`, `Ctrl+Shift+K` |
+| Trim the start or the end to the playhead, closing the gap | `Q` `W` |
+| Dissolve at the cut, title, marker | `Ctrl+D`, `Ctrl+T`, `M` |
+| New empty shot here | `Ctrl+Shift+N` |
+| Record your voice | `Shift+R` |
+
+Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt` a move makes a copy and a trim takes only one of two linked clips.
+
+**Punch in:** take the tool and draw a frame on the picture. The clip zooms to it; with a frame for the start and one for the end it becomes a slow push. This belongs to the clip and leaves the camera of the shot alone.
+
+**Movies** stay where they are on your disk and need [ffmpeg](https://ffmpeg.org). Sounds, stills and voice recordings are stored in the project.
+
+**Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
 ## Importing
 

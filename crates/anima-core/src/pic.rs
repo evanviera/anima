@@ -5,25 +5,76 @@ use crate::color::to_u8;
 use crate::geom::{Affine, IRect};
 use crate::image::Px;
 use rayon::prelude::*;
+use std::sync::Mutex;
 
 pub type Rgba = [f32; 4];
 pub const CLEAR: Rgba = [0.0; 4];
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Pic {
     pub rect: IRect,
     pub px: Vec<Rgba>,
 }
 
+/// Memory of pictures that are gone, for the ones to come. To get new memory
+/// from the system for each can take longer than all the rest.
+static SPARE: Mutex<Vec<Vec<Rgba>>> = Mutex::new(Vec::new());
+/// Pixels to keep, 128 MB.
+const SPARE_MOST: usize = 8 << 20;
+/// Smaller ones are quick to get.
+const SPARE_LEAST: usize = 16 << 10;
+
+/// Memory for `n` pixels, with anything in it.
+fn buffer(n: usize) -> Vec<Rgba> {
+    let mut found = None;
+    if let (true, Ok(mut spare)) = (n >= SPARE_LEAST, SPARE.lock()) {
+        let fits = |v: &Vec<Rgba>| v.capacity() >= n && v.capacity() / 4 <= n;
+        let best = (0..spare.len()).filter(|i| fits(&spare[*i])).min_by_key(|i| spare[*i].capacity());
+        found = best.map(|i| spare.remove(i));
+    }
+    let mut px = found.unwrap_or_default();
+    if px.capacity() < n {
+        return vec![CLEAR; n];
+    }
+    px.resize(n, CLEAR);
+    px
+}
+
+impl Drop for Pic {
+    fn drop(&mut self) {
+        let px = std::mem::take(&mut self.px);
+        if px.capacity() < SPARE_LEAST || px.capacity() > SPARE_MOST {
+            return;
+        }
+        let Ok(mut spare) = SPARE.lock() else { return };
+        spare.push(px);
+        while spare.iter().map(Vec::capacity).sum::<usize>() > SPARE_MOST {
+            spare.remove(0);
+        }
+    }
+}
+
+impl Clone for Pic {
+    fn clone(&self) -> Pic {
+        let mut px = buffer(self.px.len());
+        px.par_chunks_mut(CHUNK).zip(self.px.par_chunks(CHUNK)).for_each(|(d, s)| d.copy_from_slice(s));
+        Pic { rect: self.rect, px }
+    }
+}
+
 /// Rows handled together by one thread.
 const BAND: usize = 16;
+/// Pixels handled together by one thread.
+const CHUNK: usize = 16 << 10;
 
 impl Pic {
     pub fn new(rect: IRect) -> Pic {
         Pic::filled(rect, CLEAR)
     }
     pub fn filled(rect: IRect, c: Rgba) -> Pic {
-        Pic { rect, px: vec![c; rect.area()] }
+        let mut px = buffer(rect.area());
+        px.par_chunks_mut(CHUNK).for_each(|p| p.fill(c));
+        Pic { rect, px }
     }
     pub fn width(&self) -> usize {
         self.rect.width() as usize
@@ -111,7 +162,9 @@ impl Pic {
 
     pub fn from_px(rect: IRect, px: &[Px]) -> Pic {
         assert_eq!(px.len(), rect.area());
-        Pic { rect, px: px.par_iter().map(|p| p.map(|c| c as f32 / 255.0)).collect() }
+        let mut out = buffer(px.len());
+        out.par_iter_mut().zip(px).for_each(|(d, p)| *d = p.map(|c| c as f32 / 255.0));
+        Pic { rect, px: out }
     }
     pub fn to_px(&self) -> Vec<Px> {
         self.px.par_iter().map(|p| p.map(to_u8)).collect()
@@ -138,7 +191,7 @@ impl Pic {
     fn transposed(&self) -> Pic {
         let r = self.rect;
         let (w, h) = (self.width(), r.height() as usize);
-        let mut px = vec![CLEAR; self.px.len()];
+        let mut px = buffer(self.px.len());
         if w > 0 && h > 0 {
             // In blocks, to stay within the cache.
             px.par_chunks_mut(h * BAND).enumerate().for_each(|(band, rows)| {
@@ -398,9 +451,11 @@ fn warp_straight(src: &Pic, inv: &Affine, rect: IRect, outside: Outside) -> Pic 
                 continue;
             }
             let w = &w[(a - x0) as usize..];
+            let mut sum = CLEAR;
             for (v, w) in line[(a - s.x0) as usize..(b - s.x0) as usize].iter().zip(w) {
-                (0..4).for_each(|c| p[c] += v[c] * w);
+                sum = [sum[0] + v[0] * w, sum[1] + v[1] * w, sum[2] + v[2] * w, sum[3] + v[3] * w];
             }
+            *p = sum;
         }
     });
     let mut out = Pic::new(rect);
@@ -409,8 +464,8 @@ fn warp_straight(src: &Pic, inv: &Affine, rect: IRect, outside: Outside) -> Pic 
         for (j, w) in w[..*n].iter().enumerate() {
             let y = y0 + j as i32;
             if y >= first && y < last {
-                for (d, s) in row.iter_mut().zip(mid.row(y)) {
-                    (0..4).for_each(|c| d[c] += s[c] * w);
+                for (d, s) in row.as_flattened_mut().iter_mut().zip(mid.row(y).as_flattened()) {
+                    *d += s * w;
                 }
             }
         }
@@ -543,6 +598,21 @@ mod tests {
     const R: IRect = IRect::new(-20, -10, 60, 50);
 
     /// A red block on nothing.
+    #[test]
+    fn used_memory_leaves_no_traces() {
+        for i in 0..30 {
+            let r = IRect::from_size(300 + i % 7 * 20, 200);
+            let p = Pic::filled(r, [1.0; 4]);
+            let copy = p.clone();
+            assert!(copy == p && p.px.len() == r.area());
+            drop(p);
+            assert!(Pic::new(r).px.iter().all(|p| *p == CLEAR));
+            let from = Pic::from_px(r, &vec![[0, 255, 0, 255]; r.area()]);
+            assert!(from.px.len() == r.area() && from.px.iter().all(|p| *p == [0.0, 1.0, 0.0, 1.0]));
+        }
+        assert!(SPARE.lock().unwrap().iter().map(Vec::capacity).sum::<usize>() <= SPARE_MOST);
+    }
+
     fn block() -> Pic {
         Pic::from_fn(R, |x, y| if (0..20).contains(&x) && (5..25).contains(&y) { [1.0, 0.0, 0.0, 1.0] } else { CLEAR })
     }

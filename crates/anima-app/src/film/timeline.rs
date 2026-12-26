@@ -564,7 +564,17 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
 
     let time = |x: f32| s.position((x / g.cell) as f64) / fps;
     let loud = |a: f64, b: f64| peak(project, &s.source, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0);
-    if at.video {
+    let title = match &s.source {
+        Source::Title(t) if bar => Some(t),
+        _ => None,
+    };
+    if let Some(t) = title {
+        // Its words say more than small pictures of them.
+        let text: Vec<&str> = t.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let at = pos2(r.left().max(g.rect.left()) + 6.0, picture.center().y - 1.0);
+        let color = Color32::WHITE.gamma_multiply(dim);
+        p.text(at, Align2::LEFT_CENTER, text.join(" / "), FontId::proportional(15.0), color);
+    } else if at.video {
         // One picture next to the other, as many as fit.
         let aspect = project.width as f32 / project.height as f32;
         let area = picture.shrink2(vec2(1.0, 1.0));
@@ -661,7 +671,7 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
             let r = p.text(pos2(x, strip.center().y), Align2::LEFT_CENTER, t, FontId::proportional(10.5), color);
             x = r.right() + 7.0;
         };
-        say(s.title(project), theme::TEXT);
+        say(if title.is_some() { "Title" } else { s.title(project) }, theme::TEXT);
         if r.width() > 60.0 {
             let small = Color32::from_rgb(244, 208, 140);
             match s.speed {
