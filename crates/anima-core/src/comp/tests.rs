@@ -497,6 +497,54 @@ fn a_full_frame_has_no_dark_edges_when_blurred() {
 }
 
 #[test]
+fn a_drawing_that_ends_at_the_frame_goes_on_for_blurs() {
+    let full = || vec![paint("a", &[(BLUE, rect(0, 0, W, H))])];
+    let corners = [(0, 0), (159, 0), (80, 50), (0, 99), (159, 99), (0, 50), (80, 99)];
+    for (kind, key) in [(Kind::Blur, "size"), (Kind::LensBlur, "size"), (Kind::Glow, "size"), (Kind::Distort, "amount")]
+    {
+        let p = run(kind, full(), |n| n.set_number(key, 30.0));
+        corners.iter().for_each(|(x, y)| is(&p, *x, *y, B));
+    }
+    // With white paper in the picture, and one after the other.
+    let mut p = Project::new("p", W as u32, H as u32, 24.0);
+    p.shot_mut(0).layers = full().into_iter().map(Arc::new).collect();
+    let mut look = Look::empty("look");
+    let mut all = Node::layers(Source::Shot, [0.0; 2]);
+    all.set_number("paper", 1.0);
+    let ids =
+        [all, Node::new(Kind::Blur, [0.0; 2]), Node::new(Kind::Glow, [0.0; 2]), Node::new(Kind::Output, [0.0; 2])]
+            .map(|n| look.add(n));
+    ids.windows(2).for_each(|w| assert!(look.connect(w[0], w[1], 0)));
+    look.node_mut(ids[1]).unwrap().set_number("size", 20.0);
+    p.shot_mut(0).look = Some(look.id);
+    p.looks.push(Arc::new(look));
+    for scale in [1.0, 0.5, 0.31] {
+        let pic = picture(&Scene { scale, ..Scene::new(&p, &p.shots[0], 0) }).unwrap();
+        let (w, h) = (pic.rect.x1, pic.rect.y1);
+        for (x, y) in [(0, 0), (w - 1, 0), (w / 2, h / 2), (0, h - 1), (w - 1, h - 1)] {
+            let p = pic.at(x, y);
+            assert!(near(p, B, if scale == 0.31 { 0.04 } else { 0.012 }), "{scale}: {p:?} at {x}, {y}");
+        }
+    }
+    // The paper that the camera does see counts.
+    let pose = crate::camera::Pose { zoom: 0.5, ..Default::default() };
+    p.shot_mut(0).camera.set(0, pose);
+    Arc::make_mut(&mut p.looks[0]).node_mut(ids[2]).unwrap().muted = true;
+    let pic = picture(&Scene::new(&p, &p.shots[0], 0)).unwrap();
+    is(&pic, 0, 0, [1.0; 4]);
+    is(&pic, 80, 50, B);
+    assert!(pic.at(41, 50)[0] > 0.2, "soft at the edge of the drawing");
+}
+
+#[test]
+fn nothing_is_made_up_where_it_can_be_seen() {
+    let p = run(Kind::Transform, vec![paint("a", &[(BLUE, rect(0, 0, W, H))])], |n| n.set_number("x", 60.0));
+    is(&p, 58, 50, [0.0; 4]);
+    is(&p, 62, 50, B);
+    is(&p, 159, 50, B);
+}
+
+#[test]
 fn lens_blur_makes_discs() {
     let dot = || vec![paint("a", &[([0, 0, 0, 255], rect(-200, -200, 400, 400)), (WHITE, rect(79, 49, 81, 51))])];
     for (size, by) in [(20.0, 1), (40.0, 2)] {

@@ -134,6 +134,14 @@ fn far_from_curve(points: [Pos2; 4], p: Pos2) -> f32 {
         .fold(f32::MAX, f32::min)
 }
 
+/// How close to the middle of `zone` a curve comes, if it runs through it. It
+/// may also lie in it altogether.
+fn under(points: [Pos2; 4], zone: Rect) -> Option<f32> {
+    let c = CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, Stroke::NONE);
+    let on = (0..=64).map(|i| c.sample(i as f32 / 64.0)).filter(|p| zone.contains(*p));
+    on.map(|p| p.distance(zone.center())).min_by(f32::total_cmp)
+}
+
 /// Moves a node and all that follows it to the right, if it would lie on the
 /// one before it.
 fn make_room(look: &mut Look, before: u64, node: u64) {
@@ -229,21 +237,15 @@ impl App {
         if !free || node.kind.spec().inputs.is_empty() || node.kind == Kind::Output {
             return None;
         }
-        let rect = places.get(&id)?.rect;
         // The link may run through the title or through the sockets below it.
-        let (x, y) = (rect.center().x, rect.top());
-        let on = if node.folded {
-            vec![pos2(x, y + 14.0)]
-        } else {
-            [10.0, 26.0, 42.0, 58.0].map(|d| pos2(x, y + d)).to_vec()
+        let rect = places.get(&id)?.rect;
+        let zone = rect.with_max_y(rect.bottom().min(rect.top() + 64.0)).expand2(vec2(0.0, 6.0));
+        let near = |l: &Link| {
+            let (a, b) = (places.get(&l.from)?.output?, *places.get(&l.to)?.inputs.get(l.input)?);
+            under(curve(a, b), zone)
         };
-        let far = |l: &Link| {
-            let ends = (places.get(&l.from).and_then(|p| p.output), places.get(&l.to));
-            let (Some(a), Some(b)) = ends else { return f32::MAX };
-            let Some(b) = b.inputs.get(l.input) else { return f32::MAX };
-            on.iter().map(|p| far_from_curve(curve(a, *b), *p)).fold(f32::MAX, f32::min)
-        };
-        look.links.iter().min_by(|a, b| far(a).total_cmp(&far(b))).copied().filter(|l| far(l) < 14.0)
+        let near = look.links.iter().filter_map(|l| Some((near(l)?, *l)));
+        near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, l)| l)
     }
 }
 
@@ -906,5 +908,9 @@ mod tests {
         let c = curve(pos2(0.0, 0.0), pos2(200.0, 100.0));
         assert!(far_from_curve(c, pos2(100.0, 50.0)) < 1.0);
         assert!(far_from_curve(c, pos2(100.0, 90.0)) > 15.0);
+        // A node over the middle, one over all of it, and one that is elsewhere.
+        assert!(under(c, Rect::from_center_size(pos2(100.0, 50.0), vec2(40.0, 20.0))).is_some_and(|d| d < 2.0));
+        assert!(under(c, Rect::from_center_size(pos2(120.0, 50.0), vec2(400.0, 300.0))).is_some());
+        assert!(under(c, Rect::from_center_size(pos2(100.0, 200.0), vec2(40.0, 20.0))).is_none());
     }
 }

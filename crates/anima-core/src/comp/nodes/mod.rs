@@ -10,7 +10,7 @@ mod source;
 
 pub use color::{curve_at, gradient_at};
 
-use super::eval::{hash_affine, Scene};
+use super::eval::{go_on, hash_affine, Scene};
 use super::{jumps, Kind, Node, Value};
 use crate::blend::{over, BlendMode};
 use crate::geom::IRect;
@@ -27,6 +27,8 @@ pub struct Ctx<'a> {
     pub scene: &'a Scene<'a>,
     /// What to work out, in pixels of the result.
     pub rect: IRect,
+    /// The part of that which can end up in the picture.
+    pub seen: IRect,
 }
 
 impl Ctx<'_> {
@@ -135,6 +137,17 @@ pub fn needs(c: &Ctx, input: usize) -> IRect {
     }
 }
 
+/// The part of an input that can end up in the picture, if `c.seen` of the
+/// result can.
+pub fn seen(c: &Ctx, input: usize) -> IRect {
+    match c.node.kind {
+        Kind::Transform if input == 0 => {
+            shape::transform(c).invert().map_or(IRect::new(0, 0, 0, 0), |m| m.map_rect(&c.seen))
+        }
+        _ => c.seen,
+    }
+}
+
 /// Differs from frame to frame if the result does although nobody set
 /// anything.
 pub fn stamp(c: &Ctx) -> u64 {
@@ -172,9 +185,9 @@ pub fn run(c: &Ctx, inputs: Inputs) -> Pic {
     match c.node.kind {
         Kind::Layers => {
             let Some(Value::Source(s)) = c.node.value("source") else { return Pic::new(c.rect) };
-            return c.scene.layers(s, c.is_on("paper"), c.is_on("camera"), c.rect);
+            return c.scene.layers(s, c.is_on("paper"), c.is_on("camera"), c.rect, c.seen);
         }
-        Kind::Picture => return source::picture(c),
+        Kind::Picture => return go_on(source::picture(c), c.seen, None),
         Kind::Colour => return source::colour(c),
         Kind::Noise => return source::clouds(c),
         Kind::Mix => return mix(c, inputs),

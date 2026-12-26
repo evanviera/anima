@@ -42,7 +42,7 @@ pub fn picture(c: &Ctx) -> Pic {
     let m = Affine::scale(k, k).then(&Affine::translate(cx + c.number("x"), cy + c.number("y")));
     let m = match c.is_on("camera") {
         true => m.then(&c.scene.camera(1.0)),
-        false => m.then(&Affine::scale(c.scene.scale, c.scene.scale)),
+        false => m.then(&c.scene.reduce()),
     };
     let pic = Pic::from_px(rect, px);
     let Some(inv) = m.invert() else { return Pic::new(c.rect) };
@@ -139,7 +139,7 @@ pub fn clouds(c: &Ctx) -> Pic {
     let solid = c.is_on("solid");
     let place = match c.is_on("camera") {
         true => c.scene.camera(1.0),
-        false => Affine::scale(c.scene.scale, c.scene.scale),
+        false => c.scene.reduce(),
     };
     let Some(inv) = place.invert() else { return Pic::new(c.rect) };
     Pic::from_fn(c.rect, |x, y| {

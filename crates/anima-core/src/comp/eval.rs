@@ -5,9 +5,9 @@ use super::{stage, Kind, Look, Source};
 use crate::doc::{Project, Shot};
 use crate::geom::{Affine, IRect};
 use crate::image::{Image, Px};
-use crate::pic::{mix, Pic, CLEAR};
+use crate::pic::{mix, Pic, Rgba, CLEAR};
 use crate::regions::{self, Request};
-use crate::render;
+use crate::render::{self, Step};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -42,6 +42,12 @@ impl<'a> Scene<'a> {
         let s = |v: u32| (v as f32 * self.scale).round().max(1.0) as u32;
         (s(self.project.width), s(self.project.height))
     }
+    /// From pixels of the project to those of the result. It fills whole
+    /// pixels, so that the last row is not covered in part only.
+    pub fn reduce(&self) -> Affine {
+        let (w, h) = self.size();
+        Affine::scale(w as f32 / self.project.width as f32, h as f32 / self.project.height as f32)
+    }
     pub fn rect(&self) -> IRect {
         let (w, h) = self.size();
         IRect::from_size(w, h)
@@ -73,7 +79,7 @@ impl<'a> Scene<'a> {
     pub fn camera(&self, depth: f32) -> Affine {
         let canvas = self.project.canvas();
         let pose = self.shot.camera.at(self.frame as i32);
-        pose.to_frame(canvas, depth).then(&Affine::scale(self.scale, self.scale))
+        pose.to_frame(canvas, depth).then(&self.reduce())
     }
 
     /// Whether a layer belongs to what a "Layers" node shows.
@@ -99,21 +105,38 @@ impl<'a> Scene<'a> {
         self.shot.group_of(idx).and_then(|g| self.project.group(g)).map_or(1.0, |g| g.depth)
     }
 
-    /// Layers in place, for `rect` of the result.
-    pub(super) fn layers(&self, source: &Source, paper: bool, camera: bool, rect: IRect) -> Pic {
+    /// Layers in place, for `rect` of the result. Of that `seen` is what can
+    /// end up in the picture.
+    pub(super) fn layers(&self, source: &Source, paper: bool, camera: bool, rect: IRect, seen: IRect) -> Pic {
         let layers = &self.shot.layers;
         let area = self.project.stage(self.shot);
         let colored = |i: usize| -> Option<Arc<Image>> { regions::colored(layers, i, self.frame, area) };
         let steps = render::steps_of(layers, self.frame, None, &colored, &|i| self.keeps(source, i));
         let places: Vec<Affine> = (0..layers.len()).map(|i| self.place(i, camera)).collect();
-        stage::view(&steps, &|i| places[i], rect, if paper { self.paper_rgba() } else { CLEAR })
+        let place = |i: usize| places[i];
+        let paper = if paper { self.paper_rgba() } else { CLEAR };
+        let pic = stage::view(&steps, &place, rect, paper);
+        if paper[3] == 0.0 {
+            return go_on(pic, seen, None);
+        }
+        // Paper is not paint, so look again where there is any.
+        let paint = |strip: IRect| {
+            let near = |s: &Step| match s {
+                Step::Draw { layer, image, .. } => {
+                    !place(*layer).map_rect(&image.tile_bounds()).inflate(4).intersect(&strip).is_empty()
+                }
+                _ => false,
+            };
+            steps.iter().any(near).then(|| stage::view(&steps, &place, strip, CLEAR))
+        };
+        go_on(pic, seen, Some((paper, &paint)))
     }
 
     fn place(&self, idx: usize, camera: bool) -> Affine {
         if camera {
             self.camera(self.depth_of(idx))
         } else {
-            Affine::scale(self.scale, self.scale)
+            self.reduce()
         }
     }
 
@@ -137,6 +160,52 @@ impl<'a> Scene<'a> {
         (paper && self.paper, self.project.background).hash(&mut h);
         h.finish()
     }
+}
+
+/// The colour of the paper, and what is painted on it in a part.
+type Paint<'a> = (Rgba, &'a dyn Fn(IRect) -> Option<Pic>);
+
+/// Lets a picture go on past what is seen of it where nothing is painted there,
+/// with the colours at the edge. Most drawings end where the frame does, and
+/// without this a blur or a glow would bring paper or nothing in from outside.
+/// `paint` is needed if `pic` has paper in it.
+pub(super) fn go_on(mut pic: Pic, seen: IRect, paint: Option<Paint>) -> Pic {
+    let r = pic.rect;
+    let s = seen.intersect(&r);
+    if s == r || s.is_empty() {
+        return pic;
+    }
+    let strips = [
+        IRect::new(r.x0, r.y0, r.x1, s.y0),
+        IRect::new(r.x0, s.y1, r.x1, r.y1),
+        IRect::new(r.x0, s.y0, s.x0, s.y1),
+        IRect::new(s.x1, s.y0, r.x1, s.y1),
+    ];
+    // In reduced pictures the outermost row is mixed with what is outside, so
+    // take the next one.
+    let near = |v: i32, a: i32, b: i32| if b - a > 2 { v.clamp(a + 1, b - 2) } else { v.clamp(a, b - 1) };
+    let on_paper = paint.is_some();
+    for strip in strips.into_iter().filter(|s| !s.is_empty()) {
+        let bare = paint.and_then(|f| f.1(strip));
+        let paper = paint.map_or(CLEAR, |f| f.0);
+        let new = Pic::from_fn(strip, |x, y| {
+            let (p, edge) = (pic.at(x, y), pic.at(near(x, s.x0, s.x1), near(y, s.y0, s.y1)));
+            let a = match &bare {
+                Some(b) => b.at(x, y)[3],
+                None if on_paper => 0.0,
+                None => p[3],
+            };
+            let k = (1.0 - a).clamp(0.0, 1.0);
+            std::array::from_fn(|i| p[i] + (edge[i] - paper[i]) * k)
+        });
+        let (from, w) = ((strip.x0 - r.x0) as usize, strip.width() as usize);
+        pic.rows(|y, row| {
+            if (strip.y0..strip.y1).contains(&y) {
+                row[from..from + w].copy_from_slice(new.row(y));
+            }
+        });
+    }
+    pic
 }
 
 pub(super) fn hash_affine(m: &Affine, h: &mut DefaultHasher) {
@@ -183,9 +252,19 @@ struct Part {
     inputs: Vec<Option<usize>>,
     /// What others need of it.
     rect: IRect,
+    /// What of it can end up in the picture. The rest only has an influence.
+    seen: IRect,
     /// Same number, same result.
     stamp: u64,
 }
+
+impl Part {
+    fn ctx<'a>(&self, scene: &'a Scene<'a>, look: &'a Look) -> Ctx<'a> {
+        Ctx { node: &look.nodes[self.node], scene, rect: self.rect, seen: self.seen }
+    }
+}
+
+const NOTHING: IRect = IRect::new(0, 0, 0, 0);
 
 /// The node whose result arrives over a link from `id`, past muted nodes and
 /// bends.
@@ -227,7 +306,7 @@ fn parts(look: &Look, target: usize) -> Vec<Part> {
         todo.pop();
         let inputs = from.iter().map(|i| done.get(&(*i)?).copied()).collect();
         done.insert(at, out.len());
-        out.push(Part { node: at, inputs, rect: IRect::new(0, 0, 0, 0), stamp: 0 });
+        out.push(Part { node: at, inputs, rect: NOTHING, seen: NOTHING, stamp: 0 });
     }
     out
 }
@@ -235,21 +314,22 @@ fn parts(look: &Look, target: usize) -> Vec<Part> {
 /// Works out what each part has to deliver and gives it its number.
 fn prepare(scene: &Scene, look: &Look, parts: &mut [Part]) {
     if let Some(last) = parts.last_mut() {
-        last.rect = scene.rect();
+        (last.rect, last.seen) = (scene.rect(), scene.rect());
     }
     for i in (0..parts.len()).rev() {
-        let ctx = Ctx { node: &look.nodes[parts[i].node], scene, rect: parts[i].rect };
+        let ctx = parts[i].ctx(scene, look);
         for (socket, from) in parts[i].inputs.clone().into_iter().enumerate() {
             if let Some(from) = from {
                 let need = nodes::needs(&ctx, socket);
                 parts[from].rect = scene.afford(parts[from].rect.union(&need));
+                parts[from].seen = parts[from].seen.union(&nodes::seen(&ctx, socket));
             }
         }
     }
     for i in 0..parts.len() {
-        let ctx = Ctx { node: &look.nodes[parts[i].node], scene, rect: parts[i].rect };
+        let ctx = parts[i].ctx(scene, look);
         let mut h = DefaultHasher::new();
-        (ctx.node.kind, ctx.rect, scene.size()).hash(&mut h);
+        (ctx.node.kind, ctx.rect, ctx.seen.intersect(&ctx.rect), scene.size()).hash(&mut h);
         ctx.hash_values(&mut h);
         nodes::stamp(&ctx).hash(&mut h);
         for from in &parts[i].inputs {
@@ -291,7 +371,7 @@ pub fn stamp(scene: &Scene) -> u64 {
 /// The finished picture. None if it was cancelled.
 pub fn picture(scene: &Scene) -> Option<Pic> {
     let Some((look, at)) = target(scene) else {
-        return (!scene.cancelled()).then(|| scene.layers(&Source::Shot, true, true, scene.rect()));
+        return (!scene.cancelled()).then(|| scene.layers(&Source::Shot, true, true, scene.rect(), scene.rect()));
     };
     let mut parts = parts(look, at);
     prepare(scene, look, &mut parts);
@@ -324,7 +404,7 @@ pub fn picture(scene: &Scene) -> Option<Pic> {
                 ready[*f] = None;
             }
         }
-        let ctx = Ctx { node: &look.nodes[part.node], scene, rect: part.rect };
+        let ctx = part.ctx(scene, look);
         let pic = Arc::new(run(&ctx, inputs));
         if let Some(m) = scene.memo {
             m.lock().unwrap().put(part.stamp, pic.clone());

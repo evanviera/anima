@@ -271,6 +271,7 @@ impl App {
             (true, None) => {
                 self.preview.pressed = Some(now);
                 self.preview.asked = Some(Instant::now());
+                ctx.request_repaint();
                 if self.final_is_plain() && !self.preview.kept {
                     self.toast("This shot has no look and its camera was not moved: it already looks like the result");
                 }

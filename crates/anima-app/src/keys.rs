@@ -318,12 +318,24 @@ impl Keymap {
         spent.retain(|k| i.key_down(*k));
     }
 
-    /// Whether a key of the command is held down right now.
+    /// Whether a key of the command is held down right now, or was pressed and
+    /// let go again since the last frame.
     pub fn held(&self, i: &egui::InputState, cmd: Cmd) -> bool {
-        let m = tidy(Key::A, i.modifiers).modifiers;
         let spent = self.spent.lock().unwrap();
-        let down = |k: Key| i.key_down(k) && !spent.contains(&k);
-        self.of(cmd).iter().any(|s| down(s.logical_key) && (s.modifiers == m || symbol(s.logical_key)))
+        let is = |s: &KeyboardShortcut, m: Modifiers| s.modifiers == tidy(Key::A, m).modifiers || symbol(s.logical_key);
+        self.of(cmd).iter().any(|s| {
+            let k = s.logical_key;
+            let tapped = |e: &egui::Event| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                    *key == k && is(s, *modifiers) && self.find(k, *modifiers).is_none_or(|c| c == cmd)
+                }
+                _ => false,
+            };
+            match i.key_down(k) {
+                true => !spent.contains(&k) && is(s, i.modifiers),
+                false => i.events.iter().any(tapped),
+            }
+        })
     }
 }
 
@@ -494,6 +506,10 @@ mod tests {
         assert!(step(&[(true, Modifiers::NONE)], Modifiers::NONE));
         assert!(step(&[], Modifiers::NONE));
         assert!(!step(&[(false, Modifiers::NONE)], Modifiers::NONE));
+        // Down and up again between two frames.
+        assert!(!step(&[(true, ctrl), (false, ctrl)], Modifiers::NONE));
+        assert!(step(&[(true, Modifiers::NONE), (false, Modifiers::NONE)], Modifiers::NONE));
+        assert!(!step(&[], Modifiers::NONE));
     }
 
     #[test]
