@@ -153,9 +153,7 @@ fn label(ui: &Ui, rect: Rect, param: &Param) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     p.text(rect.left_center(), Align2::LEFT_CENTER, param.label, FontId::proportional(11.5), theme::TEXT);
     if !param.tip.is_empty() {
-        if !param.tip.is_empty() {
-            ui.interact(rect, ui.scope_id().with("label"), Sense::hover()).on_hover_text(param.tip);
-        }
+        ui.interact(rect, ui.scope_id().with("label"), Sense::hover()).on_hover_text(param.tip);
     }
 }
 

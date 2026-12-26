@@ -142,7 +142,9 @@ impl App {
     pub fn toggle_camera_key(&mut self) {
         let frame = self.cursor.frame as i32;
         if self.shot().camera.key_at(frame).is_some() {
-            self.edit_shot("Remove camera key", |s, _| drop(s.camera.remove_key(frame)));
+            self.edit_shot("Remove camera key", |s, _| {
+                s.camera.remove_key(frame);
+            });
         } else {
             let pose = self.pose();
             self.edit_shot("Camera key", |s, _| s.camera.add_key(frame, pose));

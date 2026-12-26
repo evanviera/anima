@@ -467,7 +467,7 @@ mod tests {
         p.assign(Cmd::Flip, vec![from_text("Z").unwrap()]);
         let map = Keymap::new(&p);
         let ctx = egui::Context::default();
-        let mut step = |keys: &[(bool, Modifiers)], now: Modifiers| {
+        let step = |keys: &[(bool, Modifiers)], now: Modifiers| {
             let key = |(pressed, modifiers): &(bool, Modifiers)| egui::Event::Key {
                 key: Key::Z,
                 physical_key: None,
