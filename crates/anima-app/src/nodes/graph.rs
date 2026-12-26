@@ -327,6 +327,43 @@ pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
     if let (Some(g), Some(at)) = (app.nodes.gesture.clone(), at) {
         gesture(app, ui, &look, &places, g, at, into);
     }
+    // The widgets know the layer by its scale. What they painted moves to the
+    // surface below, where text can be set in the size it has on screen.
+    let painted = ctx.graphics_mut(|g| std::mem::take(g.entry(layer)));
+    for s in painted.all_entries() {
+        let clip = painter.clip_rect().intersect(t * s.clip_rect);
+        painter.with_clip_rect(clip).add(scaled(&painter, s.shape.clone(), t));
+    }
+}
+
+/// Like `Shape::transform`, but with text that stays sharp.
+fn scaled(p: &egui::Painter, shape: Shape, t: TSTransform) -> Shape {
+    match shape {
+        Shape::Vec(v) => Shape::Vec(v.into_iter().map(|s| scaled(p, s, t)).collect()),
+        Shape::Text(mut s) => {
+            let z = t.scaling;
+            let mut job = (*s.galley.job).clone();
+            for part in &mut job.sections {
+                part.leading_space *= z;
+                // In steps, or a slow zoom would fill the memory with letters.
+                part.format.font_id.size = (part.format.font_id.size * z * 4.0).round().max(1.0) / 4.0;
+                part.format.extra_letter_spacing *= z;
+                part.format.line_height = part.format.line_height.map(|h| h * z);
+            }
+            job.first_row_min_height *= z;
+            // What fitted has to fit again.
+            let one = s.galley.rows.len() <= 1 && !s.galley.elided;
+            job.wrap.max_width = if one { f32::INFINITY } else { job.wrap.max_width * z };
+            s.galley = p.layout_job(job);
+            s.pos = t * s.pos;
+            s.underline.width *= z;
+            Shape::Text(s)
+        }
+        mut other => {
+            other.transform(t);
+            other
+        }
+    }
 }
 
 fn dots(ui: &Ui, seen: Rect, zoom: f32) {

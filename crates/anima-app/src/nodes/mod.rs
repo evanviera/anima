@@ -123,9 +123,7 @@ impl App {
             self.nodes.view = Some(self.canvas.view);
             self.canvas.fit = true;
         } else {
-            if let Some(v) = self.nodes.view.take() {
-                self.canvas.view = v;
-            }
+            self.canvas.next_view = self.nodes.view.take();
             self.preview.kept = self.nodes.kept;
             self.preview.node = None;
         }

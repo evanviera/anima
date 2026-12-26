@@ -158,6 +158,8 @@ pub struct Canvas {
     /// How the paper is shown while looking through the camera, and the other
     /// way round.
     other_view: Option<View>,
+    /// To be shown as soon as the panels are in place.
+    pub next_view: Option<View>,
     /// From the paper to what `view` shows.
     through: Affine,
     /// The part of the paper that is on the graphics card, and what it was
@@ -183,6 +185,7 @@ impl Default for Canvas {
             float: None,
             look_through: false,
             other_view: None,
+            next_view: None,
             through: Affine::IDENTITY,
             area: (IRect::new(0, 0, 0, 0), None),
             show_brush_until: 0.0,
@@ -867,6 +870,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         let room = rect.size() * ppp - Vec2::splat(48.0 * ppp);
         app.canvas.view = View { center, rot: 0.0, zoom: 1.0, flip: app.canvas.view.flip };
         app.canvas.zoom_to((room.x / w).min(room.y / h));
+    } else if let Some(v) = app.canvas.next_view.take() {
+        app.canvas.view = v;
     } else if old != rect && !app.canvas.busy() {
         // Panels appearing or being resized should not move the picture.
         app.canvas.pan_by(old.center() - rect.center(), ppp);

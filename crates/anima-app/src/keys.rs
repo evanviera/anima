@@ -6,8 +6,8 @@ use crate::commands::{Cmd, TABLE};
 use anima_core::{Mark, StrokeMode};
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Layout {
@@ -247,6 +247,8 @@ pub fn shown(s: &KeyboardShortcut, ctx: &egui::Context) -> String {
 #[derive(Default)]
 pub struct Keymap {
     keys: HashMap<Cmd, Vec<KeyboardShortcut>>,
+    /// Keys that are down and have given a command already.
+    spent: Mutex<HashSet<Key>>,
 }
 
 impl Keymap {
@@ -257,6 +259,7 @@ impl Keymap {
                 .clone()
                 .map(|(c, _, k)| (*c, k.iter().map(|k| tidy(k.logical_key, k.modifiers)).collect()))
                 .collect(),
+            spent: Mutex::default(),
         };
         if p.layout == Layout::TVPaint {
             let parse = |t: &str| t.split(' ').filter_map(from_text).collect::<Vec<_>>();
@@ -298,10 +301,29 @@ impl Keymap {
         self.keys.iter().find(|(_, list)| list.contains(&pressed)).map(|e| *e.0)
     }
 
+    /// To be called once a frame, before anything asks what is held.
+    ///
+    /// Whoever lets go of Ctrl before Z after Ctrl+Z is not holding Z.
+    pub fn note(&self, i: &egui::InputState) {
+        let mut spent = self.spent.lock().unwrap();
+        for e in &i.events {
+            let egui::Event::Key { key, pressed, modifiers, repeat: false, .. } = e else { continue };
+            if *pressed && self.find(*key, *modifiers).is_some_and(|c| !c.is_held()) {
+                spent.insert(*key);
+            } else {
+                spent.remove(key);
+            }
+        }
+        // Another window may have got the release.
+        spent.retain(|k| i.key_down(*k));
+    }
+
     /// Whether a key of the command is held down right now.
     pub fn held(&self, i: &egui::InputState, cmd: Cmd) -> bool {
         let m = tidy(Key::A, i.modifiers).modifiers;
-        self.of(cmd).iter().any(|s| i.key_down(s.logical_key) && (s.modifiers == m || symbol(s.logical_key)))
+        let spent = self.spent.lock().unwrap();
+        let down = |k: Key| i.key_down(k) && !spent.contains(&k);
+        self.of(cmd).iter().any(|s| down(s.logical_key) && (s.modifiers == m || symbol(s.logical_key)))
     }
 }
 
@@ -437,6 +459,41 @@ mod tests {
             }
         }
         map
+    }
+
+    #[test]
+    fn letting_go_of_ctrl_first_holds_nothing() {
+        let mut p = KeyPrefs { layout: Layout::TVPaint, ..Default::default() };
+        p.assign(Cmd::Flip, vec![from_text("Z").unwrap()]);
+        let map = Keymap::new(&p);
+        let ctx = egui::Context::default();
+        let mut step = |keys: &[(bool, Modifiers)], now: Modifiers| {
+            let key = |(pressed, modifiers): &(bool, Modifiers)| egui::Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: *pressed,
+                repeat: false,
+                modifiers: *modifiers,
+            };
+            let mut input = egui::RawInput { events: keys.iter().map(key).collect(), ..Default::default() };
+            input.events.push(egui::Event::ModifiersChanged(now));
+            let mut held = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.input(|i| {
+                    map.note(i);
+                    held = map.held(i, Cmd::Flip);
+                })
+            });
+            out.textures_delta.clear();
+            held
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        assert!(!step(&[(true, ctrl)], ctrl));
+        assert!(!step(&[], Modifiers::NONE), "Ctrl is up again, Z is not");
+        assert!(!step(&[(false, Modifiers::NONE)], Modifiers::NONE));
+        assert!(step(&[(true, Modifiers::NONE)], Modifiers::NONE));
+        assert!(step(&[], Modifiers::NONE));
+        assert!(!step(&[(false, Modifiers::NONE)], Modifiers::NONE));
     }
 
     #[test]

@@ -603,6 +603,8 @@ impl App {
     }
 
     pub fn run(&mut self, cmd: Cmd, ctx: &egui::Context) {
+        // The roll after a tap does not hold anything up.
+        self.finish_flip();
         if self.canvas.busy() || self.flip.is_some() || !self.can(cmd) {
             return;
         }
@@ -1250,6 +1252,8 @@ impl eframe::App for App {
         self.thumbs.begin_frame(&ctx);
         self.library.poll(&ctx);
 
+        let keys = Keymap::get(&ctx);
+        ctx.input(|i| keys.note(i));
         if self.dialog.is_none() {
             self.node_keys(&ctx);
             for cmd in commands::pressed(&ctx) {

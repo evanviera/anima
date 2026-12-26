@@ -103,6 +103,13 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Ends the short roll that a tap of the key starts.
+    pub fn finish_flip(&mut self) {
+        if self.flip.as_ref().is_some_and(|f| f.tapped.is_some()) {
+            self.end_flip();
+        }
+    }
+
     fn end_flip(&mut self) {
         let Some(f) = self.flip.take() else { return };
         if !f.scrubbed || self.prefs.flip.back {
