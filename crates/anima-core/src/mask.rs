@@ -52,18 +52,27 @@ impl Mask {
     }
 
     /// Rasterises a closed polygon (even-odd), anti-aliased, clipped to `clip`.
+    /// The mask is no larger than the polygon.
     pub fn polygon(clip: IRect, pts: &[(f32, f32)]) -> Self {
         const SUB: i32 = 4;
+        let span = |of: fn(&(f32, f32)) -> f32| {
+            let v = pts.iter().map(of).filter(|v| v.is_finite());
+            v.fold((f32::MAX, f32::MIN), |r, v| (r.0.min(v), r.1.max(v)))
+        };
+        let ((x0, x1), (y0, y1)) = (span(|p| p.0), span(|p| p.1));
+        if pts.len() < 3 || x0 > x1 || y0 > y1 {
+            return Mask::new(IRect::new(0, 0, 0, 0));
+        }
+        let around = IRect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32);
+        let clip = clip.intersect(&around);
         let mut m = Mask::new(clip);
-        if pts.len() < 3 || clip.is_empty() {
+        if clip.is_empty() {
             return m;
         }
         let w = clip.width() as usize;
         let mut cover = vec![0f32; w];
         let mut xs: Vec<f32> = Vec::new();
-        let ymin = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i32;
-        let ymax = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i32;
-        for y in ymin.max(clip.y0)..ymax.min(clip.y1) {
+        for y in clip.y0..clip.y1 {
             cover.fill(0.0);
             for s in 0..SUB {
                 let sy = y as f32 + (s as f32 + 0.5) / SUB as f32;
@@ -120,6 +129,7 @@ mod tests {
         assert_eq!(m.bounds(), IRect::new(2, 2, 6, 5));
         assert_eq!(m.get(3, 3), 255);
         assert_eq!(m.get(6, 3), 0);
+        assert_eq!(m.rect, m.bounds(), "no larger than needed");
         let half = Mask::polygon(IRect::from_size(4, 4), &[(0.5, 0.0), (3.0, 0.0), (3.0, 4.0), (0.5, 4.0)]);
         assert_eq!(half.get(0, 1), 128);
     }

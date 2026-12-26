@@ -50,6 +50,26 @@ pub struct Import {
     pub project: Project,
     /// What could not be carried over, in plain words.
     pub notes: Vec<String>,
+    /// The sound is not in the file, only where it was.
+    pub sounds: Vec<SoundFile>,
+}
+
+/// A sound of the whole project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundFile {
+    /// On the computer the project was last saved on.
+    pub path: String,
+    /// Seconds from the start of the project.
+    pub offset: f64,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl SoundFile {
+    /// The file name without folders, whichever system they are from.
+    pub fn name(&self) -> &str {
+        self.path.rsplit(['/', '\\']).next().unwrap_or_default()
+    }
 }
 
 // The first four bytes tell chunk types apart; the rest varies by version.
@@ -160,7 +180,11 @@ pub fn import(data: &[u8], name: &str, progress: &Progress) -> Result<Import, Tv
         }
         // Only worth a mention if the paper can be seen.
         if c.paper != project.background {
-            let px = render::flatten(&render::steps(&shot.layers, shot.range().start, None), project.canvas(), None);
+            let px = render::flatten(
+                &render::steps(&shot.layers, shot.range().start, &[], &|_| None),
+                project.canvas(),
+                None,
+            );
             if px.iter().any(|p| p[3] < 255) {
                 notes.about("These shots had a different background", [c.name.clone()]);
             }
@@ -175,10 +199,7 @@ pub fn import(data: &[u8], name: &str, progress: &Progress) -> Result<Import, Tv
     if !texts.is_empty() {
         notes.about("The dialogue, action and note texts of these shots were left out", texts);
     }
-    if !sounds.is_empty() {
-        notes.about("Sound is not supported yet. The project uses", sounds);
-    }
-    Ok(Import { project, notes: notes.finish() })
+    Ok(Import { project, notes: notes.finish(), sounds })
 }
 
 /// Collects names under a common explanation.
@@ -273,9 +294,22 @@ fn ini(data: &[u8]) -> Vec<(String, String, String)> {
     out
 }
 
-fn sound_files(data: &[u8]) -> Vec<String> {
-    let files = ini(data).into_iter().filter(|(_, k, v)| k == "filepath" && !v.is_empty());
-    files.map(|(_, _, v)| v.rsplit(['/', '\\']).next().unwrap_or_default().to_owned()).collect()
+fn sound_files(data: &[u8]) -> Vec<SoundFile> {
+    let list = ini(data);
+    let value = |section: &str, key: &str| list.iter().find(|l| l.0 == section && l.1 == key).map(|l| l.2.as_str());
+    let number = |section: &str, key: &str, usual: f64| {
+        value(section, key).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(usual)
+    };
+    let on = |section: &str, key: &str| value(section, key).is_some_and(|v| v.trim() == "1");
+    let files = list.iter().filter(|(_, k, v)| k == "filepath" && !v.is_empty());
+    files
+        .map(|(track, _, path)| SoundFile {
+            path: path.clone(),
+            offset: number(track, "offset", 0.0),
+            volume: (number(track, "volume", 1.0) * number("sound", "volume", 1.0)) as f32,
+            muted: on(track, "mute") || on("sound", "mute"),
+        })
+        .collect()
 }
 
 /// Our label colour for each of TVPaint's colour groups.
@@ -876,7 +910,8 @@ mod tests {
     }
     fn project(clips: &[Vec<u8>]) -> Vec<u8> {
         let ini = "\u{feff}[guigroup]\r\ncolor00=80 80 80 255\r\ncolor01=62 62 255 255\r\n";
-        let sound = "[sound+0]\nfilepath=C:\\music\\song.wav\n";
+        let sound =
+            "[sound]\nmute=0\nvolume=0.5\n[sound+0]\nfilepath=C:\\music\\song.wav\nmute=1\noffset=1.5\nvolume=0.5\n";
         let info = settings(&[("Width", "150"), ("Height", "70"), ("FrameRate", "12.500000")]);
         chunk(
             PROJECT,
@@ -933,7 +968,8 @@ mod tests {
         let bg = &s.layers[0];
         assert!(!bg.visible && bg.len() == 12 && bg.resolve(900) == Some(0));
         let has = |a: &str, b: &str| assert!(p.notes.iter().any(|n| n.contains(a) && n.contains(b)), "{a} {b}");
-        has("song.wav", "Sound");
+        let song = &p.sounds[0];
+        assert_eq!((song.name(), song.offset, song.volume, song.muted), ("song.wav", 1.5, 0.25, true));
         has("Overlay2", "0010 / bg");
         has("not part of the project", "0010 / Línea");
         has("hidden", "0020");

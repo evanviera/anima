@@ -1,0 +1,246 @@
+//! Values that change over time: keys and the easing between them. Used by the
+//! camera and by every number and colour of the compositor.
+
+use serde::{Deserialize, Serialize};
+
+/// How a value gets from one key to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Ease {
+    Linear,
+    #[default]
+    Smooth,
+    In,
+    Out,
+    Hold,
+}
+
+impl Ease {
+    pub const ALL: [Ease; 5] = [Ease::Smooth, Ease::In, Ease::Out, Ease::Linear, Ease::Hold];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ease::Linear => "Even speed",
+            Ease::Smooth => "Slow start and end",
+            Ease::In => "Slow start",
+            Ease::Out => "Slow end",
+            Ease::Hold => "Hold, then jump",
+        }
+    }
+
+    /// Eased position for a position in time, both 0..=1.
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Ease::Linear => t,
+            Ease::Smooth => t * t * (3.0 - 2.0 * t),
+            Ease::In => t * t,
+            Ease::Out => t * (2.0 - t),
+            Ease::Hold if t < 1.0 => 0.0,
+            Ease::Hold => 1.0,
+        }
+    }
+}
+
+/// Something that can be worked out between two keys.
+pub trait Between: Clone + PartialEq {
+    fn between(a: &Self, b: &Self, t: f32) -> Self;
+}
+
+impl Between for f32 {
+    fn between(a: &f32, b: &f32, t: f32) -> f32 {
+        a + (b - a) * t
+    }
+}
+
+impl<const N: usize> Between for [f32; N] {
+    fn between(a: &Self, b: &Self, t: f32) -> Self {
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+    }
+}
+
+/// Keys may lie before the first frame, which happens when a shot is cut in
+/// two in the middle of a move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key<T> {
+    pub frame: i32,
+    pub value: T,
+    /// Used on the way to the next key.
+    pub ease: Ease,
+}
+
+/// A value with or without keys.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyed<T> {
+    /// Counts as long as there are no keys.
+    pub value: T,
+    /// In order of time, one per frame at most.
+    keys: Vec<Key<T>>,
+}
+
+impl<T: Default> Default for Keyed<T> {
+    fn default() -> Self {
+        Keyed { value: T::default(), keys: Vec::new() }
+    }
+}
+
+impl<T: Between> Keyed<T> {
+    pub fn new(value: T) -> Self {
+        Keyed { value, keys: Vec::new() }
+    }
+
+    /// From stored keys in any order; of several on one frame the last counts.
+    pub fn with_keys(value: T, keys: Vec<Key<T>>) -> Self {
+        let mut out = Keyed::new(value);
+        keys.into_iter().for_each(|k| out.insert(k));
+        out
+    }
+
+    pub fn keys(&self) -> &[Key<T>] {
+        &self.keys
+    }
+    pub fn is_keyed(&self) -> bool {
+        !self.keys.is_empty()
+    }
+    fn find(&self, frame: i32) -> Result<usize, usize> {
+        self.keys.binary_search_by_key(&frame, |k| k.frame)
+    }
+    pub fn key_at(&self, frame: i32) -> Option<&Key<T>> {
+        self.find(frame).ok().map(|i| &self.keys[i])
+    }
+
+    pub fn at(&self, frame: i32) -> T {
+        let i = match self.find(frame) {
+            Ok(i) => return self.keys[i].value.clone(),
+            Err(i) => i,
+        };
+        match (i.checked_sub(1).map(|i| &self.keys[i]), self.keys.get(i)) {
+            (Some(a), Some(b)) => {
+                let t = (frame as f32 - a.frame as f32) / (b.frame as f32 - a.frame as f32);
+                T::between(&a.value, &b.value, a.ease.apply(t))
+            }
+            (Some(k), None) | (None, Some(k)) => k.value.clone(),
+            (None, None) => self.value.clone(),
+        }
+    }
+
+    /// Changes the value: for all time without keys, otherwise with a key at
+    /// `frame`.
+    pub fn set(&mut self, frame: i32, value: T) {
+        if self.keys.is_empty() {
+            self.value = value;
+        } else {
+            self.add_key(frame, value);
+        }
+    }
+
+    /// Puts a key at `frame`. A new one eases the way the key before it does.
+    pub fn add_key(&mut self, frame: i32, value: T) {
+        match self.find(frame) {
+            Ok(i) => self.keys[i].value = value,
+            Err(i) => {
+                let ease = i.checked_sub(1).or((!self.keys.is_empty()).then_some(0)).map(|i| self.keys[i].ease);
+                self.keys.insert(i, Key { frame, value, ease: ease.unwrap_or_default() });
+            }
+        }
+    }
+
+    pub fn insert(&mut self, key: Key<T>) {
+        match self.find(key.frame) {
+            Ok(i) => self.keys[i] = key,
+            Err(i) => self.keys.insert(i, key),
+        }
+    }
+
+    /// Takes a key away. After the last one its value stays.
+    pub fn remove_key(&mut self, frame: i32) -> Option<Key<T>> {
+        let key = self.keys.remove(self.find(frame).ok()?);
+        if self.keys.is_empty() {
+            self.value = key.value.clone();
+        }
+        Some(key)
+    }
+
+    /// Takes all keys away, keeping what is there at `frame`.
+    pub fn clear_keys(&mut self, frame: i32) {
+        self.value = self.at(frame);
+        self.keys.clear();
+    }
+
+    /// Moves a key in time, replacing one that is already there.
+    pub fn move_key(&mut self, from: i32, to: i32) {
+        if from != to {
+            if let Some(k) = self.remove_key(from) {
+                self.insert(Key { frame: to, ..k });
+            }
+        }
+    }
+
+    pub fn set_ease(&mut self, frame: i32, ease: Ease) {
+        if let Ok(i) = self.find(frame) {
+            self.keys[i].ease = ease;
+        }
+    }
+
+    /// The keys before / after a frame.
+    pub fn prev_key(&self, frame: i32) -> Option<i32> {
+        self.keys.iter().rev().map(|k| k.frame).find(|f| *f < frame)
+    }
+    pub fn next_key(&self, frame: i32) -> Option<i32> {
+        self.keys.iter().map(|k| k.frame).find(|f| *f > frame)
+    }
+
+    pub fn shift(&mut self, by: i32) {
+        self.keys.iter_mut().for_each(|k| k.frame = k.frame.saturating_add(by));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_ease_between_keys_and_stay_outside() {
+        let mut v = Keyed::new(5.0f32);
+        assert_eq!(v.at(100), 5.0);
+        v.set(3, 7.0);
+        assert_eq!((v.at(0), v.is_keyed()), (7.0, false));
+        v.add_key(10, 0.0);
+        v.set(20, 100.0);
+        assert_eq!((v.at(-5), v.at(10), v.at(15), v.at(20), v.at(99)), (0.0, 0.0, 50.0, 100.0, 100.0));
+        assert!(v.at(12) < 20.0, "slow start");
+        v.set_ease(10, Ease::Linear);
+        assert_eq!(v.at(12), 20.0);
+        v.set_ease(10, Ease::Hold);
+        assert_eq!((v.at(19), v.at(20)), (0.0, 100.0));
+        assert_eq!((v.prev_key(15), v.next_key(15), v.next_key(20)), (Some(10), Some(20), None));
+        for e in Ease::ALL {
+            assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
+            assert!((0..100).all(|i| e.apply(i as f32 / 100.0) <= e.apply((i + 1) as f32 / 100.0)));
+        }
+    }
+
+    #[test]
+    fn keys_are_moved_replaced_and_removed() {
+        let mut v = Keyed::new([0.0f32; 2]);
+        v.add_key(0, [1.0, 0.0]);
+        v.add_key(8, [2.0, 0.0]);
+        v.add_key(16, [3.0, 0.0]);
+        v.move_key(16, 8);
+        assert_eq!(v.keys().iter().map(|k| (k.frame, k.value[0])).collect::<Vec<_>>(), [(0, 1.0), (8, 3.0)]);
+        v.shift(-4);
+        assert_eq!(v.at(0), [2.0, 0.0], "half way");
+        v.remove_key(-4);
+        assert_eq!(v.remove_key(99), None);
+        v.remove_key(4);
+        assert_eq!((v.is_keyed(), v.value), (false, [3.0, 0.0]));
+        let v = Keyed::with_keys(
+            0.0,
+            vec![
+                Key { frame: 9, value: 1.0, ease: Ease::Hold },
+                Key { frame: 2, value: 2.0, ease: Ease::In },
+                Key { frame: 9, value: 3.0, ease: Ease::Out },
+            ],
+        );
+        assert_eq!(v.keys().iter().map(|k| (k.frame, k.value)).collect::<Vec<_>>(), [(2, 2.0), (9, 3.0)]);
+    }
+}

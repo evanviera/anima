@@ -1,6 +1,6 @@
 //! Rasterises a single brush dab into a coverage buffer.
 
-use super::tip::TipBitmap;
+use super::tip::{Picture, TipBitmap};
 use super::Tip;
 use crate::geom::IRect;
 use rayon::prelude::*;
@@ -161,6 +161,61 @@ fn sampled(p: &Placement, tip: &TipBitmap) -> Stamp {
             ty += sy;
         }
     })
+}
+
+/// The picture as placed on the canvas: its area there, and premultiplied
+/// colours.
+pub(crate) fn sample_picture(pic: &Picture, p: &Placement) -> (IRect, Vec<[f32; 4]>) {
+    let (tw, th) = (pic.width() as f32, pic.height() as f32);
+    let scale = p.size.max(0.5) / tw.max(th);
+    let ratio = p.roundness.clamp(0.02, 1.0);
+    let ((lw, lh, px), step) = pic.level(scale * ratio.max(0.25));
+    let (sin, cos) = p.angle.sin_cos();
+    let (mut cx, mut cy) = (p.cx, p.cy);
+    if scale == 1.0 && ratio == 1.0 && sin == 0.0 {
+        // At its own size it stays as sharp as it was.
+        cx = (cx - tw * 0.5).round() + tw * 0.5;
+        cy = (cy - th * 0.5).round() + th * 0.5;
+    }
+    let (hw, hh) = (tw * scale * 0.5, th * scale * 0.5 * ratio);
+    let rect = bounds(cx, cy, (hw * cos).abs() + (hh * sin).abs() + 1.0, (hw * sin).abs() + (hh * cos).abs() + 1.0);
+    let kx = if p.flip_x { -1.0 } else { 1.0 } / (scale * step);
+    let ky = if p.flip_y { -1.0 } else { 1.0 } / (scale * ratio * step);
+    let (ox, oy) = (tw / step * 0.5 - 0.5, th / step * 0.5 - 0.5);
+    let (w, h) = (*lw as i32, *lh as i32);
+    let at = |x: i32, y: i32| -> [f32; 4] {
+        if x >= 0 && y >= 0 && x < w && y < h {
+            px[(y * w + x) as usize].map(|c| c as f32 * (1.0 / 255.0))
+        } else {
+            [0.0; 4]
+        }
+    };
+    let rw = rect.width() as usize;
+    let mut out = vec![[0f32; 4]; rect.area()];
+    let row = |i: usize, row: &mut [[f32; 4]]| {
+        let dy = (rect.y0 + i as i32) as f32 + 0.5 - cy;
+        for (j, v) in row.iter_mut().enumerate() {
+            let dx = (rect.x0 + j as i32) as f32 + 0.5 - cx;
+            let (tx, ty) = ((dx * cos + dy * sin) * kx + ox, (dy * cos - dx * sin) * ky + oy);
+            let (fx, fy) = (tx.floor(), ty.floor());
+            let (ix, iy) = (fx as i32, fy as i32);
+            if ix < -1 || iy < -1 || ix >= w || iy >= h {
+                continue;
+            }
+            let (ax, ay) = (tx - fx, ty - fy);
+            let (a, b, c, d) = (at(ix, iy), at(ix + 1, iy), at(ix, iy + 1), at(ix + 1, iy + 1));
+            *v = std::array::from_fn(|k| {
+                let (top, low) = (a[k] + (b[k] - a[k]) * ax, c[k] + (d[k] - c[k]) * ax);
+                top + (low - top) * ay
+            });
+        }
+    };
+    if out.len() > 40_000 {
+        out.par_chunks_mut(rw).with_min_len(16).enumerate().for_each(|(i, r)| row(i, r));
+    } else {
+        out.chunks_mut(rw).enumerate().for_each(|(i, r)| row(i, r));
+    }
+    (rect, out)
 }
 
 #[cfg(test)]

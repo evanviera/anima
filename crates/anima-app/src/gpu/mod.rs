@@ -7,9 +7,9 @@
 
 mod atlas;
 
-use anima_core::image::{tile_rect, TileKey, TILE};
+use anima_core::image::{tile_rect, TileKey};
 use anima_core::render::Step;
-use anima_core::{BlendMode, IRect, Image};
+use anima_core::{BlendMode, IRect, Image, Px};
 use atlas::{Atlas, Slot};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui_wgpu, wgpu};
@@ -38,10 +38,26 @@ pub enum Op {
     Pop { opacity: f32, blend: BlendMode, atop: bool },
 }
 
-impl From<&Step<'_>> for Op {
+#[cfg(test)]
+impl Job {
+    /// An empty canvas without paper.
+    pub fn new(area: IRect) -> Job {
+        Job {
+            area,
+            sheet: area,
+            paper: [0.0; 4],
+            before: None,
+            ops: Vec::new(),
+            prefetch: Vec::new(),
+            retired: Vec::new(),
+        }
+    }
+}
+
+impl From<&Step> for Op {
     fn from(s: &Step) -> Op {
         match *s {
-            Step::Draw { image, opacity, blend, atop, .. } => {
+            Step::Draw { ref image, opacity, blend, atop, .. } => {
                 Op::Draw(DrawItem { image: image.clone(), opacity, blend, atop, tint: [0.0; 4] })
             }
             Step::Push { copy } => Op::Push { copy },
@@ -50,13 +66,28 @@ impl From<&Step<'_>> for Op {
     }
 }
 
-/// Everything needed to produce a canvas picture.
-#[derive(Clone, Default)]
-pub struct Job {
+/// A finished picture, worked out by the compositor.
+pub struct Finished {
+    pub id: u64,
     pub width: u32,
     pub height: u32,
+    pub px: Vec<Px>,
+}
+
+/// Everything needed to produce a canvas picture.
+#[derive(Clone)]
+pub struct Job {
+    /// The part of the paper that is worked on: the canvas, and more if there
+    /// is paint outside of it.
+    pub area: IRect,
+    /// Where the paper has a colour.
+    pub sheet: IRect,
     /// Premultiplied paper colour.
     pub paper: [f32; 4],
+    /// To see later what has changed: the canvas is copied before the first
+    /// job that has a new number here, and the copy is kept as long as the
+    /// number stays.
+    pub before: Option<u64>,
     pub ops: Vec<Op>,
     /// Drawings that will be needed soon.
     pub prefetch: Vec<Arc<Image>>,
@@ -64,14 +95,32 @@ pub struct Job {
     pub retired: Vec<u64>,
 }
 
+/// See the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct ViewUniform {
     pub row0: [f32; 4],
     pub row1: [f32; 4],
-    pub size: [f32; 2],
+    pub frame0: [f32; 4],
+    pub frame1: [f32; 4],
+    pub paper0: [f32; 4],
+    pub paper1: [f32; 4],
+    pub quad: [f32; 4],
+    pub area: [f32; 4],
+    pub inner: [f32; 4],
+    pub before: [f32; 4],
+    pub paper: [f32; 4],
+    pub around: [f32; 4],
     pub zoom: f32,
     pub linear: f32,
+    pub frame_size: [f32; 2],
+    pub final_size: [f32; 2],
+    pub final_zoom: f32,
+    pub changes: f32,
+}
+
+pub fn corners(r: IRect) -> [f32; 4] {
+    [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32)
 }
 
 #[repr(C)]
@@ -107,14 +156,25 @@ struct Level {
 }
 
 struct Target {
-    size: (u32, u32),
+    area: IRect,
     /// The canvas itself, then one more per open folder.
     levels: Vec<Level>,
-    /// A copy of each level for blend modes to read. One would be enough if
-    /// all drivers kept the order of copies and draws; Mesa 23's software
-    /// renderer only does where one depends on the result of the other.
-    backdrops: Vec<Level>,
+    /// A copy of each level for blend modes to read, once one needs it. One
+    /// would be enough if all drivers kept the order of copies and draws;
+    /// Mesa 23's software renderer only does where one depends on the result
+    /// of the other.
+    backdrops: Vec<Option<Level>>,
     view_bind: wgpu::BindGroup,
+}
+
+/// The canvas as it was, and the finished picture.
+struct Preview {
+    before: Option<(u64, IRect, wgpu::Texture)>,
+    finished: Option<(u64, wgpu::Texture)>,
+    /// Joins the two with the shader. None if one has changed.
+    bind: Option<wgpu::BindGroup>,
+    /// Stands in for the one that is not there.
+    nothing: wgpu::Texture,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +238,7 @@ pub struct CanvasGpu {
     canvas_bind: wgpu::BindGroup,
     paper_uniform: wgpu::Buffer,
     paper_bind: wgpu::BindGroup,
+    clear_bind: wgpu::BindGroup,
     view_uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     instances: wgpu::Buffer,
@@ -187,9 +248,12 @@ pub struct CanvasGpu {
     blend: wgpu::RenderPipeline,
     fill: wgpu::RenderPipeline,
     show: wgpu::RenderPipeline,
+    show_final: wgpu::RenderPipeline,
+    final_layout: wgpu::BindGroupLayout,
     linear_target: bool,
     target: Option<Target>,
-    last: Option<([f32; 4], Vec<Done>)>,
+    preview: Preview,
+    last: Option<([f32; 4], IRect, Vec<Done>)>,
     pub stats: Stats,
 }
 
@@ -243,6 +307,7 @@ impl CanvasGpu {
             count: None,
         };
         let view_layout = layout("view", &[uniform_entry(0), texture_entry(1, true), sampler_entry]);
+        let final_layout = layout("finished", &[texture_entry(0, true), texture_entry(1, true)]);
 
         let uniform = wgpu::BufferUsages::UNIFORM;
         let canvas_uniform = buffer(device, "canvas", 16, uniform);
@@ -256,6 +321,8 @@ impl CanvasGpu {
             })
         };
         let (canvas_bind, paper_bind) = (bind(&canvas_uniform), bind(&paper_uniform));
+        // New buffers are full of zeros.
+        let clear_bind = bind(&buffer(device, "clear", 16, uniform));
 
         let composite = device.create_shader_module(wgpu::include_wgsl!("composite.wgsl"));
         let view = device.create_shader_module(wgpu::include_wgsl!("view.wgsl"));
@@ -325,6 +392,8 @@ impl CanvasGpu {
         let groups = [Some(&canvas_layout), Some(&canvas_layout)];
         let fill = pipeline("paper", &composite, ("vs_fill", "fs_fill"), &[], &groups, FORMAT, None);
         let show = pipeline("view", &view, ("vs", "fs"), &[], &[Some(&view_layout)], screen, None);
+        let groups = [Some(&view_layout), Some(&final_layout)];
+        let show_final = pipeline("finished", &view, ("vs_final", "fs_final"), &[], &groups, screen, None);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -339,6 +408,7 @@ impl CanvasGpu {
             canvas_bind,
             paper_uniform,
             paper_bind,
+            clear_bind,
             view_uniform,
             sampler,
             normal,
@@ -347,25 +417,18 @@ impl CanvasGpu {
             blend,
             fill,
             show,
+            show_final,
+            final_layout,
             linear_target: screen.is_srgb(),
             target: None,
+            preview: Preview { before: None, finished: None, bind: None, nothing: texture(device, "nothing", (1, 1)) },
             last: None,
             stats: Stats::default(),
         }
     }
 
-    fn level(&self, device: &wgpu::Device, size: (u32, u32)) -> Level {
-        use wgpu::TextureUsages as U;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("canvas"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
-            view_formats: &[],
-        });
+    fn level(&self, device: &wgpu::Device, area: IRect) -> Level {
+        let texture = texture(device, "canvas", (area.width() as u32, area.height() as u32));
         let view = texture.create_view(&Default::default());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("canvas"),
@@ -375,13 +438,12 @@ impl CanvasGpu {
         Level { texture, view, bind }
     }
 
-    fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
-        if self.target.as_ref().is_some_and(|t| t.size == size) {
+    fn resize(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, area: IRect) {
+        if self.target.as_ref().is_some_and(|t| t.area == area) {
             return;
         }
         self.last = None;
-        let canvas = self.level(device, size);
-        let backdrop = self.level(device, size);
+        let canvas = self.level(device, area);
         let view_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("view"),
             layout: &self.view_layout,
@@ -391,8 +453,61 @@ impl CanvasGpu {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        queue.write_buffer(&self.canvas_uniform, 0, bytemuck::bytes_of(&[size.0 as f32, size.1 as f32, 0.0, 0.0]));
-        self.target = Some(Target { size, levels: vec![canvas], backdrops: vec![backdrop], view_bind });
+        let size = [area.width() as f32, area.height() as f32, 0.0, 0.0];
+        queue.write_buffer(&self.canvas_uniform, 0, bytemuck::bytes_of(&size));
+        self.target = Some(Target { area, levels: vec![canvas], backdrops: vec![None], view_bind });
+    }
+
+    /// Keeps the canvas as it is before the changes of this job.
+    fn remember(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, id: Option<u64>) {
+        let p = &mut self.preview;
+        if p.before.as_ref().map(|b| b.0) == id {
+            return;
+        }
+        p.bind = None;
+        let old = p.before.take();
+        let (Some(id), Some(t)) = (id, &self.target) else { return };
+        let from = &t.levels[0].texture;
+        let copy = match old {
+            Some((_, area, copy)) if area == t.area => copy,
+            _ => texture(device, "before", (from.width(), from.height())),
+        };
+        encoder.copy_texture_to_texture(from.as_image_copy(), copy.as_image_copy(), from.size());
+        p.before = Some((id, t.area, copy));
+    }
+
+    /// Sends a finished picture to the graphics card, if it is not there yet.
+    fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, picture: Option<&Finished>) {
+        let p = &mut self.preview;
+        if p.finished.as_ref().map(|f| f.0) != picture.map(|f| f.id) {
+            p.bind = None;
+            let old = p.finished.take();
+            if let Some(f) = picture {
+                let fits = |t: &wgpu::Texture| (t.width(), t.height()) == (f.width, f.height);
+                let to =
+                    old.map(|o| o.1).filter(fits).unwrap_or_else(|| texture(device, "finished", (f.width, f.height)));
+                queue.write_texture(
+                    to.as_image_copy(),
+                    f.px.as_flattened(),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(f.width * 4), rows_per_image: None },
+                    to.size(),
+                );
+                p.finished = Some((f.id, to));
+            }
+        }
+        if let (None, Some((_, finished))) = (&p.bind, &p.finished) {
+            let views =
+                [finished, p.before.as_ref().map_or(&p.nothing, |b| &b.2)].map(|t| t.create_view(&Default::default()));
+            let entry = |binding: u32| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(&views[binding as usize]),
+            };
+            p.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("finished"),
+                layout: &self.final_layout,
+                entries: &[entry(0), entry(1)],
+            }));
+        }
     }
 
     /// Brings the canvas texture up to date with `job`.
@@ -403,14 +518,15 @@ impl CanvasGpu {
         encoder: &mut wgpu::CommandEncoder,
         job: &Job,
     ) {
-        if job.width == 0 || job.height == 0 {
+        if job.area.is_empty() {
             return;
         }
-        self.resize(device, queue, (job.width, job.height));
+        self.remember(device, encoder, job.before);
+        self.resize(device, queue, job.area);
         self.atlas.begin();
         job.retired.iter().for_each(|id| self.atlas.release(*id));
 
-        let canvas = IRect::from_size(job.width, job.height);
+        let canvas = job.area;
         let now: Vec<Done> = job
             .ops
             .iter()
@@ -431,14 +547,16 @@ impl CanvasGpu {
             })
             .collect();
         let dirty = match &self.last {
-            Some((paper, last)) if *paper == job.paper => changed_area(last, &now, canvas).intersect(&canvas),
+            Some((paper, sheet, last)) if *paper == job.paper && *sheet == job.sheet => {
+                changed_area(last, &now, canvas).intersect(&canvas)
+            }
             _ => canvas,
         };
         self.stats = Stats { dirty: dirty.area(), ..Default::default() };
         if !dirty.is_empty() {
             self.redraw(device, queue, encoder, job, dirty);
         }
-        self.last = Some((job.paper, now));
+        self.last = Some((job.paper, job.sheet, now));
 
         // Warm the cache for upcoming frames with whatever time is left.
         let mut budget = PREFETCH_TILES.saturating_sub(self.atlas.uploads);
@@ -465,8 +583,11 @@ impl CanvasGpu {
     ) {
         let mut inst: Vec<Inst> = Vec::new();
         let mut passes = vec![Pass { start: Start::Paper, level: 0, draws: Vec::new() }];
-        // What erasing reveals on each open canvas.
+        // What erasing reveals on each open canvas, where there is paper.
         let mut floor = vec![job.paper];
+        let origin = (job.area.x0, job.area.y0);
+        let place =
+            |r: IRect| ([(r.x0 - origin.0) as f32, (r.y0 - origin.1) as f32], [r.width() as f32, r.height() as f32]);
         for op in &job.ops {
             let level = floor.len() - 1;
             match op {
@@ -480,15 +601,19 @@ impl CanvasGpu {
                     let pipe = pipe_for(*blend, *atop);
                     let start = if pipe == Pipe::Blend { Start::CopyBackdrop } else { Start::Load };
                     let at = inst.len() as u32;
-                    inst.push(Inst {
-                        dst: [0.0; 2],
-                        src: [0.0; 2],
-                        size: [job.width as f32, job.height as f32],
-                        tint: if *blend == BlendMode::Erase { floor[level - 1] } else { [0.0; 4] },
-                        opacity: *opacity,
-                        mode: blend.index() | if *atop { ATOP } else { 0 },
-                    });
-                    let draw = Draw { pipe, source: Source::Level(level), range: at..at + 1, fade: *opacity };
+                    for (r, bare) in parts(job.area, job.sheet, *blend) {
+                        let (dst, size) = place(r);
+                        inst.push(Inst {
+                            dst,
+                            src: dst,
+                            size,
+                            tint: if *blend == BlendMode::Erase && !bare { floor[level - 1] } else { [0.0; 4] },
+                            opacity: *opacity,
+                            mode: blend.index() | if *atop { ATOP } else { 0 },
+                        });
+                    }
+                    let range = at..inst.len() as u32;
+                    let draw = Draw { pipe, source: Source::Level(level), range, fade: *opacity };
                     passes.push(Pass { start, level: level - 1, draws: vec![draw] });
                 }
                 Op::Draw(item) => {
@@ -508,20 +633,28 @@ impl CanvasGpu {
                     }
                     let draws = &mut passes.last_mut().unwrap().draws;
                     for (slot, key) in tiles {
-                        let at = inst.len() as u32;
-                        let source = Source::Page(slot.page);
-                        match draws.last_mut() {
-                            Some(d) if d.source == source && d.pipe == pipe => d.range.end = at + 1,
-                            _ => draws.push(Draw { pipe, source, range: at..at + 1, fade: 1.0 }),
+                        let tile = tile_rect(key);
+                        for (r, bare) in parts(tile, job.sheet, item.blend) {
+                            let at = inst.len() as u32;
+                            let source = Source::Page(slot.page);
+                            match draws.last_mut() {
+                                Some(d) if d.source == source && d.pipe == pipe => d.range.end = at + 1,
+                                _ => draws.push(Draw { pipe, source, range: at..at + 1, fade: 1.0 }),
+                            }
+                            let ((dst, size), src) = (place(r), slot.origin());
+                            inst.push(Inst {
+                                dst,
+                                src: [src[0] + (r.x0 - tile.x0) as f32, src[1] + (r.y0 - tile.y0) as f32],
+                                size,
+                                tint: match item.blend {
+                                    BlendMode::Erase if bare => [0.0; 4],
+                                    BlendMode::Erase => floor[level],
+                                    _ => item.tint,
+                                },
+                                opacity: item.opacity,
+                                mode: item.blend.index() | if item.atop { ATOP } else { 0 },
+                            });
                         }
-                        inst.push(Inst {
-                            dst: [(key.0 * TILE) as f32, (key.1 * TILE) as f32],
-                            src: slot.origin(),
-                            size: [TILE as f32; 2],
-                            tint: if item.blend == BlendMode::Erase { floor[level] } else { item.tint },
-                            opacity: item.opacity,
-                            mode: item.blend.index() | if item.atop { ATOP } else { 0 },
-                        });
                     }
                 }
             }
@@ -537,17 +670,25 @@ impl CanvasGpu {
         }
         queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&job.paper));
 
-        let size = (job.width, job.height);
         while self.target.as_ref().unwrap().levels.len() <= passes.iter().map(|p| p.level).max().unwrap_or(0) {
-            let (level, backdrop) = (self.level(device, size), self.level(device, size));
+            let level = self.level(device, job.area);
             let target = self.target.as_mut().unwrap();
             target.levels.push(level);
-            target.backdrops.push(backdrop);
+            target.backdrops.push(None);
+        }
+        for p in passes.iter().filter(|p| p.start == Start::CopyBackdrop) {
+            if self.target.as_ref().unwrap().backdrops[p.level].is_none() {
+                let backdrop = self.level(device, job.area);
+                self.target.as_mut().unwrap().backdrops[p.level] = Some(backdrop);
+            }
         }
 
         let target = self.target.as_ref().unwrap();
-        let (x, y) = (dirty.x0 as u32, dirty.y0 as u32);
-        let (w, h) = (dirty.width() as u32, dirty.height() as u32);
+        let backdrop = |level: usize| target.backdrops[level].as_ref().expect("it was made above");
+        let scissor = |r: IRect| {
+            ((r.x0 - origin.0) as u32, (r.y0 - origin.1) as u32, r.width().max(0) as u32, r.height().max(0) as u32)
+        };
+        let (x, y, w, h) = scissor(dirty);
         let copy = |encoder: &mut wgpu::CommandEncoder, from: &Level, to: &Level| {
             let info = |texture| wgpu::TexelCopyTextureInfo {
                 texture,
@@ -565,7 +706,7 @@ impl CanvasGpu {
             let level = &target.levels[p.level];
             match p.start {
                 Start::CopyParent => copy(encoder, &target.levels[p.level - 1], level),
-                Start::CopyBackdrop => copy(encoder, level, &target.backdrops[p.level]),
+                Start::CopyBackdrop => copy(encoder, level, backdrop(p.level)),
                 _ => {}
             }
             let load = match p.start {
@@ -589,8 +730,18 @@ impl CanvasGpu {
             pass.set_bind_group(0, &self.canvas_bind, &[]);
             if p.start == Start::Paper {
                 pass.set_pipeline(&self.fill);
-                pass.set_bind_group(1, &self.paper_bind, &[]);
-                pass.draw(0..4, 0..1);
+                let paper = dirty.intersect(&job.sheet);
+                if paper != dirty {
+                    pass.set_bind_group(1, &self.clear_bind, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+                if !paper.is_empty() {
+                    let (x, y, w, h) = scissor(paper);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.set_bind_group(1, &self.paper_bind, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+                pass.set_scissor_rect(x, y, w, h);
             }
             pass.set_vertex_buffer(0, self.instances.slice(..));
             for d in &p.draws {
@@ -609,7 +760,7 @@ impl CanvasGpu {
                     &[],
                 );
                 match d.pipe {
-                    Pipe::Blend => pass.set_bind_group(2, &target.backdrops[p.level].bind, &[]),
+                    Pipe::Blend => pass.set_bind_group(2, &backdrop(p.level).bind, &[]),
                     Pipe::Fade => {
                         let k = d.fade as f64;
                         pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
@@ -621,10 +772,74 @@ impl CanvasGpu {
         }
     }
 
+    /// Gets everything ready for [`CanvasGpu::show`].
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &CanvasCallback,
+    ) {
+        self.compose(device, queue, encoder, &c.job);
+        self.finish(device, queue, c.finished.as_deref());
+        let mut view = ViewUniform { linear: self.linear_target as u32 as f32, ..c.view };
+        if let Some((_, area, _)) = &self.preview.before {
+            (view.before, view.changes) = (corners(*area), 1.0);
+        }
+        queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
+    }
+
+    fn show(&self, pass: &mut wgpu::RenderPass, finished: bool) {
+        let Some(target) = &self.target else { return };
+        pass.set_pipeline(&self.show);
+        pass.set_bind_group(0, &target.view_bind, &[]);
+        pass.draw(0..4, 0..1);
+        if let (true, Some(bind)) = (finished, &self.preview.bind) {
+            pass.set_pipeline(&self.show_final);
+            pass.set_bind_group(1, bind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
     #[cfg(test)]
     pub fn canvas_texture(&self) -> Option<&wgpu::Texture> {
         self.target.as_ref().map(|t| &t.levels[0].texture)
     }
+}
+
+fn texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Texture {
+    use wgpu::TextureUsages as U;
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+/// Splits what is erased where the paper ends, as something else shows on the
+/// other side. True for parts without paper.
+fn parts(r: IRect, sheet: IRect, blend: BlendMode) -> Vec<(IRect, bool)> {
+    let paper = r.intersect(&sheet);
+    if blend != BlendMode::Erase || paper == r {
+        return vec![(r, false)];
+    }
+    if paper.is_empty() {
+        return vec![(r, true)];
+    }
+    let around = [
+        IRect::new(r.x0, r.y0, r.x1, paper.y0),
+        IRect::new(r.x0, paper.y1, r.x1, r.y1),
+        IRect::new(r.x0, paper.y0, paper.x0, paper.y1),
+        IRect::new(paper.x1, paper.y0, r.x1, paper.y1),
+    ];
+    let mut out: Vec<_> = around.into_iter().filter(|r| !r.is_empty()).map(|r| (r, true)).collect();
+    out.push((paper, false));
+    out
 }
 
 /// Must match the constant in the shader.
@@ -679,6 +894,8 @@ fn changed_area(a: &[Done], b: &[Done], canvas: IRect) -> IRect {
 pub struct CanvasCallback {
     pub job: Job,
     pub view: ViewUniform,
+    /// Shown over the canvas, in the frame.
+    pub finished: Option<Arc<Finished>>,
 }
 
 impl egui_wgpu::CallbackTrait for CanvasCallback {
@@ -691,9 +908,7 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(gpu) = resources.get_mut::<CanvasGpu>() {
-            gpu.compose(device, queue, encoder, &self.job);
-            let view = ViewUniform { linear: gpu.linear_target as u32 as f32, ..self.view };
-            queue.write_buffer(&gpu.view_uniform, 0, bytemuck::bytes_of(&view));
+            gpu.prepare(device, queue, encoder, self);
         }
         Vec::new()
     }
@@ -704,13 +919,9 @@ impl egui_wgpu::CallbackTrait for CanvasCallback {
         pass: &mut wgpu::RenderPass<'static>,
         resources: &egui_wgpu::CallbackResources,
     ) {
-        let Some(gpu) = resources.get::<CanvasGpu>() else {
-            return;
-        };
-        let Some(target) = &gpu.target else { return };
-        pass.set_pipeline(&gpu.show);
-        pass.set_bind_group(0, &target.view_bind, &[]);
-        pass.draw(0..4, 0..1);
+        if let Some(gpu) = resources.get::<CanvasGpu>() {
+            gpu.show(pass, self.finished.is_some());
+        }
     }
 }
 

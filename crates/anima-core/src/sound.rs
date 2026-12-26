@@ -1,0 +1,629 @@
+//! Sound: files kept inside the project, and mixing them for playback and
+//! movies.
+//!
+//! A [`Clip`] is a sound file, a [`Sound`] is a clip placed on the timeline.
+//! The file is stored as it was imported and decoded when it is first needed.
+
+use crate::doc::{Project, MAX_FRAME};
+use crate::film::{Cut, Source, Strip, Track};
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::errors::Error;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::TrackType;
+use symphonia::core::io::MediaSourceStream;
+
+/// File name endings that can be imported.
+pub const EXTENSIONS: [&str; 12] =
+    ["wav", "mp3", "m4a", "aac", "flac", "ogg", "oga", "aif", "aiff", "mp4", "mov", "wave"];
+
+/// Decoded sound, always stereo.
+#[derive(Debug, Default)]
+pub struct Audio {
+    pub rate: u32,
+    pub frames: Vec<[i16; 2]>,
+    /// Lowest and highest value of every [`PEAK`] frames, for drawing.
+    peaks: Vec<(i16, i16)>,
+}
+
+const PEAK: usize = 256;
+/// Four hours at 48 kHz. Longer files are cut off.
+const MAX_FRAMES: usize = 4 * 3600 * 48_000;
+
+impl Audio {
+    pub fn new(rate: u32, frames: Vec<[i16; 2]>) -> Audio {
+        let peaks = frames
+            .chunks(PEAK)
+            .map(|c| c.iter().flatten().fold((i16::MAX, i16::MIN), |r, v| (r.0.min(*v), r.1.max(*v))))
+            .collect();
+        Audio { rate: rate.max(1), frames, peaks }
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.frames.len() as f64 / self.rate.max(1) as f64
+    }
+
+    /// Lowest and highest value (-1..=1) between two times.
+    pub fn peak(&self, from: f64, to: f64) -> Option<(f32, f32)> {
+        let at = |t: f64| (t * self.rate as f64).max(0.0) as usize;
+        let (a, b) = (at(from), at(to).max(at(from) + 1));
+        let range = |v: (i16, i16)| (v.0 as f32 / 32768.0, v.1 as f32 / 32768.0);
+        let widest = |r: (i16, i16), v: (i16, i16)| (r.0.min(v.0), r.1.max(v.1));
+        if b <= a + 2 * PEAK {
+            let part = self.frames.get(a..b.min(self.frames.len()))?;
+            let part = part.iter().map(|f| (f[0].min(f[1]), f[0].max(f[1])));
+            return part.reduce(widest).map(range);
+        }
+        let part = self.peaks.get(a / PEAK..(b / PEAK).min(self.peaks.len()))?;
+        part.iter().copied().reduce(widest).map(range)
+    }
+}
+
+/// A sound file.
+pub struct Clip {
+    pub id: u64,
+    pub name: String,
+    file: Vec<u8>,
+    audio: OnceLock<Audio>,
+}
+
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Clip({}, {} bytes)", self.name, self.file.len())
+    }
+}
+
+fn new_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Clip {
+    /// Keeps the file without looking into it.
+    pub fn new(name: impl Into<String>, file: Vec<u8>) -> Clip {
+        Clip { id: new_id(), name: name.into(), file, audio: OnceLock::new() }
+    }
+
+    /// One that is decoded already, without a file.
+    #[cfg(test)]
+    pub(crate) fn from_audio(name: &str, audio: Audio) -> Clip {
+        let clip = Clip::new(name, Vec::new());
+        let _ = clip.audio.set(audio);
+        clip
+    }
+
+    /// Reads a sound file and makes sure that it can be played.
+    pub fn read(path: &Path) -> Result<Clip, String> {
+        let file = std::fs::read(path).map_err(|e| e.to_string())?;
+        let audio = decode(&file, path.extension().and_then(|e| e.to_str()))?;
+        let clip = Clip::new(path.file_name().unwrap_or_default().to_string_lossy(), file);
+        let _ = clip.audio.set(audio);
+        Ok(clip)
+    }
+
+    pub fn file(&self) -> &[u8] {
+        &self.file
+    }
+
+    /// The decoded sound. Slow the first time; silent if it cannot be read.
+    pub fn audio(&self) -> &Audio {
+        self.audio.get_or_init(|| {
+            let ending = Path::new(&self.name).extension().and_then(|e| e.to_str());
+            decode(&self.file, ending).unwrap_or_else(|_| Audio::new(48_000, Vec::new()))
+        })
+    }
+
+    /// The decoded sound if it is there already.
+    pub fn ready(&self) -> Option<&Audio> {
+        self.audio.get()
+    }
+}
+
+fn decode(file: &[u8], ending: Option<&str>) -> Result<Audio, String> {
+    // Damaged files must never take the program down with them.
+    let result = std::panic::catch_unwind(|| decode_inner(file, ending));
+    result.unwrap_or_else(|_| Err("the sound file is damaged".into()))
+}
+
+fn decode_inner(file: &[u8], ending: Option<&str>) -> Result<Audio, String> {
+    let mut hint = Hint::new();
+    if let Some(e) = ending {
+        hint.with_extension(e);
+    }
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(file.to_vec())), Default::default());
+    let unknown = |e: Error| match e {
+        Error::Unsupported(_) | Error::IoError(_) => "this kind of sound file is not supported".to_owned(),
+        e => e.to_string(),
+    };
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, stream, Default::default(), Default::default())
+        .map_err(unknown)?;
+    let track = format.default_track(TrackType::Audio).ok_or("there is no sound in this file")?;
+    let id = track.id;
+    let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or("there is no sound in this file")?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
+        .map_err(unknown)?;
+    let (mut rate, mut out, mut part) = (0, Vec::new(), Vec::<i16>::new());
+    // What was read before an error is still good.
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(buffer) => {
+                rate = buffer.spec().rate();
+                let n = buffer.num_planes().max(1);
+                buffer.copy_to_vec_interleaved(&mut part);
+                out.extend(part.chunks_exact(n).map(|f| [f[0], f[n.min(2) - 1]]));
+            }
+            Err(Error::DecodeError(_)) => {}
+            Err(_) => break,
+        }
+        if out.len() > MAX_FRAMES {
+            break;
+        }
+    }
+    if rate == 0 || out.is_empty() {
+        return Err("there is no sound in this file".into());
+    }
+    Ok(Audio::new(rate, out))
+}
+
+/// A clip on the timeline.
+#[derive(Clone, Debug)]
+pub struct Sound {
+    pub id: u64,
+    pub clip: Arc<Clip>,
+    /// Frame at which the file begins. May be negative.
+    pub start: i64,
+    /// 1 is as recorded.
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Sound {
+    pub const MAX_VOLUME: f32 = 4.0;
+
+    pub fn new(clip: Arc<Clip>, start: i64) -> Sound {
+        let limit = MAX_FRAME as i64;
+        Sound { id: new_id(), clip, start: start.clamp(-limit, limit), volume: 1.0, muted: false }
+    }
+    /// The same with an id of its own.
+    pub fn copy(&self) -> Sound {
+        Sound { id: new_id(), ..self.clone() }
+    }
+}
+
+/// One clip in a [`Mix`]. All times are in seconds on the clock of the mix.
+#[derive(Clone)]
+struct Part {
+    clip: Arc<Clip>,
+    /// When its position in the file is `begin`.
+    at: f64,
+    begin: f64,
+    /// Below 0 it runs backwards. Never 0.
+    speed: f64,
+    /// It is only heard between these.
+    from: f64,
+    to: f64,
+    gain: f32,
+    curve: Option<Curve>,
+}
+
+/// How loud a part is over time.
+#[derive(Clone)]
+struct Curve {
+    /// Points per second. The first is at the `from` of the part.
+    rate: f64,
+    points: Arc<[f32]>,
+}
+
+impl Curve {
+    fn at(&self, seconds: f64) -> f32 {
+        let pos = (seconds * self.rate).clamp(0.0, (self.points.len() - 1) as f64);
+        let i = pos as usize;
+        let (a, b) = (self.points[i], self.points[(i + 1).min(self.points.len() - 1)]);
+        a + (b - a) * (pos - i as f64) as f32
+    }
+}
+
+/// How loud a strip is at the start of a frame of the film. `into` and `out`
+/// are the dissolves at its ends.
+fn level(s: &Strip, frame: u32, into: Option<(u32, u32)>, out: Option<(u32, u32)>) -> f32 {
+    let n = frame as i64 - s.start as i64;
+    let mut v = s.volume.at(n as i32).clamp(0.0, Track::MAX_VOLUME);
+    let part = |a: i64, len: u32| if len == 0 { 1.0 } else { (a as f32 / len as f32).clamp(0.0, 1.0) };
+    if (0..=s.len as i64).contains(&n) {
+        v *= part(n, s.fade[0]) * part(s.len as i64 - n, s.fade[1]);
+    }
+    // Two sounds are as loud as one while they change over like this.
+    let turn = |k: f32| (k * std::f32::consts::FRAC_PI_2).sin();
+    if let Some((from, len)) = into {
+        v *= turn(part(frame as i64 - from as i64, len));
+    }
+    if let Some((from, len)) = out {
+        v *= turn(1.0 - part(frame as i64 - from as i64, len));
+    }
+    v
+}
+
+/// All sounds of a shot or project, ready to be played.
+#[derive(Clone, Default)]
+pub struct Mix {
+    parts: Vec<Part>,
+}
+
+impl Mix {
+    fn add(&mut self, sounds: &[Sound], fps: f64, offset: i64, from: f64, to: f64) {
+        for s in sounds.iter().filter(|s| !s.muted && s.volume > 0.0) {
+            let at = (s.start + offset) as f64 / fps;
+            let clip = s.clip.clone();
+            self.parts.push(Part { clip, at, begin: 0.0, speed: 1.0, from, to, gain: s.volume, curve: None });
+        }
+    }
+
+    /// A strip of the film: the `i`th of a track.
+    fn add_strip(&mut self, p: &Project, t: &Track, i: usize, gain: f32) {
+        let (s, fps) = (&t.strips[i], p.fps.max(1.0) as f64);
+        if !s.on || s.speed == 0.0 {
+            return;
+        }
+        // Dissolves begin before the strip and end after it.
+        let (into, out) = (t.dissolve(i), (i + 1 < t.strips.len()).then(|| t.dissolve(i + 1)).flatten());
+        let from = into.map_or(s.start, |d| d.0);
+        let to = out.map_or(s.end(), |d| d.0 + d.1);
+        let curve = (s.volume.is_keyed() || s.fade != [0; 2] || into.is_some() || out.is_some()).then(|| {
+            let points = (from..=to).map(|f| level(s, f, into, out)).collect();
+            Curve { rate: fps, points }
+        });
+        let gain = gain * if curve.is_some() { 1.0 } else { s.volume.value };
+        let mut add = |clip: &Arc<Clip>, begin: f64, gain: f32| {
+            let (at, from, to) = (s.start as f64 / fps, from as f64 / fps, to as f64 / fps);
+            let part = Part { clip: clip.clone(), at, begin, speed: s.speed, from, to, gain, curve: curve.clone() };
+            if gain > 0.0 {
+                self.parts.push(part);
+            }
+        };
+        match &s.source {
+            Source::Sound(c) => add(c, s.from / fps, gain),
+            Source::Movie(m) => m.sound.iter().for_each(|c| add(c, s.from / fps, gain)),
+            Source::Shot(id) => {
+                let sounds = p.shot_by_id(*id).map(|s| &s.sounds[..]).unwrap_or(&[]);
+                for o in sounds.iter().filter(|o| !o.muted) {
+                    add(&o.clip, (s.from - o.start as f64) / fps, gain * o.volume);
+                }
+            }
+            Source::Picture(_) | Source::Title(_) => {}
+        }
+    }
+
+    /// The film. Its frame 0 is at 0 seconds.
+    pub fn film(p: &Project, cut: &Cut) -> Mix {
+        let mut m = Mix::default();
+        for t in cut.active(true) {
+            (0..t.strips.len()).filter(|i| !t.strips[*i].silent).for_each(|i| m.add_strip(p, t, i, 1.0));
+        }
+        for t in cut.active(false) {
+            (0..t.strips.len()).for_each(|i| m.add_strip(p, t, i, t.volume));
+        }
+        m
+    }
+
+    /// One strip on its own, as it is in the film, for looking at its sound.
+    pub fn source(p: &Project, source: &Source) -> Mix {
+        let mut t = Track::new("");
+        t.strips.push(Arc::new(Strip::new(source.clone(), 0, MAX_FRAME)));
+        let mut m = Mix::default();
+        m.add_strip(p, &t, 0, 1.0);
+        m
+    }
+
+    /// What the sound tracks of the film have to say while a shot is drawn
+    /// that `place` shows.
+    fn add_film(&mut self, p: &Project, cut: &Cut, place: &Strip) {
+        let mut m = Mix::default();
+        for t in cut.active(false) {
+            // The sounds of the shot itself are there already.
+            let own = |i: &usize| t.strips[*i].source == place.source;
+            (0..t.strips.len()).filter(|i| !own(i)).for_each(|i| m.add_strip(p, t, i, t.volume));
+        }
+        let Some(shift) = place.shift() else { return };
+        let shift = shift / p.fps.max(1.0) as f64;
+        for mut part in m.parts {
+            (part.at, part.from, part.to) = (part.at + shift, part.from + shift, part.to + shift);
+            self.parts.push(part);
+        }
+    }
+
+    /// What is heard in one shot. Its frame 0 is at 0 seconds. With a strip of
+    /// the film that shows it, the sound tracks are heard as well.
+    pub fn shot(p: &Project, shot: usize, place: Option<&Strip>) -> Mix {
+        let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
+        let s = &p.shots[shot];
+        m.add(&s.sounds, fps, 0, f64::MIN, f64::MAX);
+        let offset = s.range().start as i64 - p.shot_start(shot) as i64;
+        m.add(&p.sounds, fps, offset, f64::MIN, f64::MAX);
+        if let (Some(cut), Some(place)) = (p.cut(), place) {
+            m.add_film(p, cut, place);
+        }
+        m
+    }
+
+    /// The whole project as it plays. The first frame that plays is at 0
+    /// seconds.
+    pub fn project(p: &Project) -> Mix {
+        let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
+        let mut start = 0;
+        for s in &p.shots {
+            let r = s.range();
+            let end = start + r.len() as i64;
+            m.add(&s.sounds, fps, start - r.start as i64, start as f64 / fps, end as f64 / fps);
+            start = end;
+        }
+        m.add(&p.sounds, fps, 0, 0.0, start as f64 / fps);
+        m
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Decodes everything, so that [`Mix::render`] never has to wait.
+    pub fn prepare(&self) {
+        self.parts.iter().for_each(|p| {
+            p.clip.audio();
+        });
+    }
+
+    /// Fills `out` with what is heard from `time` on. Clips that are not
+    /// decoded yet are left out.
+    pub fn render(&self, time: f64, rate: u32, out: &mut [[f32; 2]]) {
+        out.fill([0.0; 2]);
+        let step = 1.0 / rate.max(1) as f64;
+        for p in &self.parts {
+            let Some(audio) = p.clip.ready() else { continue };
+            let n = audio.frames.len() as i64;
+            // The samples during which this part is heard.
+            let ends = [0.0, audio.seconds()].map(|s| p.at + (s - p.begin) / p.speed);
+            let (start, end) = (ends[0].min(ends[1]).max(p.from), ends[0].max(ends[1]).min(p.to));
+            let first = (((start - time) / step).ceil().max(0.0) as usize).min(out.len());
+            let last = (((end - time) / step).ceil().max(0.0) as usize).min(out.len());
+            let at = |i: i64| audio.frames[i.clamp(0, n - 1) as usize];
+            let gain = p.gain / 32768.0;
+            for i in first..last {
+                let now = time + i as f64 * step;
+                let pos = (p.begin + (now - p.at) * p.speed) * audio.rate as f64;
+                let gain = p.curve.as_ref().map_or(gain, |c| gain * c.at(now - p.from));
+                let base = pos.floor();
+                let (t, i0) = ((pos - base) as f32, base as i64);
+                let near = [at(i0 - 1), at(i0), at(i0 + 1), at(i0 + 2)];
+                for c in 0..2 {
+                    let [a, b, d, e] = near.map(|f| f[c] as f32);
+                    // Catmull-Rom.
+                    let v = b + 0.5 * t * (d - a + t * (2.0 * a - 5.0 * b + 4.0 * d - e + t * (3.0 * (b - d) + e - a)));
+                    out[i][c] += v * gain;
+                }
+            }
+        }
+        out.iter_mut().flatten().for_each(|v| *v = v.clamp(-1.0, 1.0));
+    }
+
+    /// Writes `seconds` of sound from `time` on as a 16 bit wave file.
+    pub fn write_wav(&self, path: &Path, time: f64, seconds: f64) -> std::io::Result<()> {
+        const RATE: u32 = 48_000;
+        self.prepare();
+        let total = (seconds * RATE as f64).round() as usize;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let bytes = u32::try_from(total * 4).map_err(std::io::Error::other)?;
+        f.write_all(b"RIFF")?;
+        f.write_all(&(36 + bytes).to_le_bytes())?;
+        f.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x02\0")?;
+        f.write_all(&RATE.to_le_bytes())?;
+        f.write_all(&(RATE * 4).to_le_bytes())?;
+        f.write_all(b"\x04\0\x10\0data")?;
+        f.write_all(&bytes.to_le_bytes())?;
+        let mut done = 0;
+        let mut buffer = vec![[0f32; 2]; 1 << 14];
+        while done < total {
+            let n = buffer.len().min(total - done);
+            self.render(time + done as f64 / RATE as f64, RATE, &mut buffer[..n]);
+            for v in buffer[..n].iter().flatten() {
+                f.write_all(&((v * 32767.0).round() as i16).to_le_bytes())?;
+            }
+            done += n;
+        }
+        f.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{Layer, Shot};
+
+    /// A tone as a clip that is already decoded.
+    fn tone(rate: u32, seconds: f64, hz: f64) -> Arc<Clip> {
+        let n = (rate as f64 * seconds) as usize;
+        let v = |i: usize| ((i as f64 / rate as f64 * hz * std::f64::consts::TAU).sin() * 16000.0) as i16;
+        let clip = Clip::new("tone.wav", Vec::new());
+        clip.audio.set(Audio::new(rate, (0..n).map(|i| [v(i), -v(i)]).collect())).unwrap();
+        Arc::new(clip)
+    }
+    fn loud(m: &Mix, time: f64) -> bool {
+        let mut out = [[0f32; 2]; 480];
+        m.render(time, 48_000, &mut out);
+        out.iter().any(|v| v[0].abs() > 0.1)
+    }
+
+    #[test]
+    fn resampling_keeps_the_pitch_and_level() {
+        let m = Mix {
+            parts: vec![Part {
+                clip: tone(22_050, 1.0, 440.0),
+                at: 0.0,
+                begin: 0.0,
+                speed: 1.0,
+                from: 0.0,
+                to: 9.0,
+                gain: 1.0,
+                curve: None,
+            }],
+        };
+        let mut out = vec![[0f32; 2]; 48_000];
+        m.render(0.0, 48_000, &mut out);
+        for (i, v) in out.iter().enumerate().take(47_000) {
+            let want = (i as f64 / 48_000.0 * 440.0 * std::f64::consts::TAU).sin() as f32 * 16000.0 / 32768.0;
+            assert!((v[0] - want).abs() < 0.005 && (v[1] + want).abs() < 0.005, "{i}: {v:?} {want}");
+        }
+        m.render(1.0, 48_000, &mut out);
+        assert!(out.iter().all(|v| *v == [0.0; 2]), "silent after the end");
+    }
+
+    #[test]
+    fn sounds_stay_with_their_shot_or_run_through() {
+        let mut p = Project::new("p", 10, 10, 24.0);
+        let layer = |n| Arc::new(Layer::with_instances("a", 0, vec![crate::doc::Instance::blank(n)]));
+        p.shot_mut(0).layers = vec![layer(48)];
+        let mut two = Shot::new("two");
+        two.layers = vec![layer(100)];
+        two.marks = Some((12, 59));
+        // Heard from frame 24 of the second shot on, for half a second.
+        two.sounds = vec![Sound::new(tone(48_000, 0.5, 300.0), 24)];
+        p.shots.push(Arc::new(two));
+        assert_eq!(p.shot_start(1), 48);
+        let own = Mix::shot(&p, 1, None);
+        assert!(!loud(&own, 0.9) && loud(&own, 1.1) && !loud(&own, 1.6));
+        // In the project that is 2 s + (24 - 12) frames.
+        let all = Mix::project(&p);
+        assert!(!loud(&all, 2.4) && loud(&all, 2.6) && !loud(&all, 3.1));
+        // A sound of the project that starts 1.5 s in and lasts for 1 s.
+        p.shot_mut(1).sounds.clear();
+        p.sounds = vec![Sound::new(tone(48_000, 1.0, 300.0), 36)];
+        let first = Mix::shot(&p, 0, None);
+        assert!(!loud(&first, 1.4) && loud(&first, 1.6));
+        let second = Mix::shot(&p, 1, None);
+        assert!(loud(&second, 0.6) && loud(&second, 0.9) && !loud(&second, 1.1), "2.0 s is frame 12 of the shot");
+        p.sounds[0].muted = true;
+        assert!(Mix::project(&p).is_empty());
+    }
+
+    /// The highest value in a short moment of a mix.
+    fn level_at(m: &Mix, time: f64) -> f32 {
+        let mut out = [[0f32; 2]; 480];
+        m.render(time, 48_000, &mut out);
+        out.iter().map(|v| v[0].abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_film_sounds_as_it_was_cut() {
+        let full = 16000.0 / 32768.0;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        let mut p = Project::new("p", 10, 10, 24.0);
+        // One second of silence, then one of sound.
+        let quiet = |v: usize| if v < 48_000 { [0; 2] } else { [if v % 100 < 50 { 16000 } else { -16000 }; 2] };
+        let clip = Arc::new(Clip::from_audio("c", Audio::new(48_000, (0..96_000).map(quiet).collect())));
+        let layer = Arc::new(Layer::with_instances("a", 0, vec![crate::doc::Instance::blank(48)]));
+        p.shot_mut(0).layers = vec![layer];
+        p.shot_mut(0).sounds = vec![Sound { volume: 0.5, ..Sound::new(clip.clone(), 0) }];
+        let mut cut = Cut::from_shots(&p);
+        let shot = cut.video[0].strips[0].id;
+        let at = |cut: &Cut, t: f64| level_at(&Mix::film(&p, cut), t);
+        assert!(near(at(&cut, 0.5), 0.0) && near(at(&cut, 1.5), full * 0.5), "sounds of the shot");
+        cut.strip_mut(shot).unwrap().silent = true;
+        assert!(Mix::film(&p, &cut).is_empty());
+        // From the middle of the file on, so that it is silent for half a second.
+        let mut s = Strip::new(Source::Sound(clip.clone()), 24, 36);
+        s.from = 12.0;
+        let id = s.id;
+        cut.place(vec![(crate::film::Place::audio(0), s)], false);
+        assert!(near(at(&cut, 1.4), 0.0) && near(at(&cut, 1.6), full) && near(at(&cut, 2.6), 0.0));
+        cut.audio[0].volume = 0.5;
+        assert!(near(at(&cut, 1.6), full * 0.5));
+        cut.audio[0].volume = 1.0;
+        // Louder and quieter over time.
+        let s = cut.strip_mut(id).unwrap();
+        s.volume.add_key(12, 1.0);
+        s.volume.add_key(36, 0.0);
+        assert!(near(at(&cut, 1.5), full) && near(at(&cut, 1.995), full * 0.5) && at(&cut, 2.45) < 0.03);
+        let s = cut.strip_mut(id).unwrap();
+        (s.volume, s.fade) = (crate::keyed::Keyed::new(1.0), [0, 12]);
+        assert!(near(at(&cut, 1.95), full) && near(at(&cut, 2.245), full * 0.5));
+        // Backwards, the sound comes first.
+        let s = cut.strip_mut(id).unwrap();
+        (s.fade, s.from, s.speed) = ([0; 2], 48.0, -1.0);
+        assert!(near(at(&cut, 1.1), full) && near(at(&cut, 1.9), full) && near(at(&cut, 2.1), 0.0));
+        // Twice as fast there is twice as much of it.
+        let s = cut.strip_mut(id).unwrap();
+        (s.from, s.speed) = (0.0, 2.0);
+        assert!(near(at(&cut, 1.4), 0.0) && near(at(&cut, 1.6), full) && near(at(&cut, 2.1), 0.0));
+        cut.audio[0].on = false;
+        assert!(Mix::film(&p, &cut).is_empty());
+    }
+
+    #[test]
+    fn a_shot_is_drawn_to_the_sound_of_the_film() {
+        let mut p = Project::new("p", 10, 10, 24.0);
+        let layer = |n| Arc::new(Layer::with_instances("a", 0, vec![crate::doc::Instance::blank(n)]));
+        p.shot_mut(0).layers = vec![layer(24)];
+        let mut two = Shot::new("two");
+        two.layers = vec![layer(48)];
+        p.shots.push(Arc::new(two));
+        let cut = p.film_mut();
+        let second = cut.video[0].strips[1].id;
+        // Music under the film from 1.5 s to 2 s. The second shot begins at 1 s,
+        // with its frame 12 after a trim.
+        let mut s = Strip::new(Source::Sound(tone(48_000, 0.5, 300.0)), 36, 12);
+        s.tag = 1;
+        cut.place(vec![(crate::film::Place::audio(0), s)], false);
+        let film = |p: &Project, i: usize| Mix::shot(p, i, p.film().first_of(p.shots[i].id).map(|s| &**s));
+        assert!(!loud(&Mix::shot(&p, 1, None), 0.6));
+        let own = film(&p, 1);
+        assert!(!loud(&own, 0.4) && loud(&own, 0.6) && !loud(&own, 1.1));
+        let all = p.clone();
+        p.film_mut().trim(&all, second, crate::film::Edge::Start, 12, crate::film::Trim::Plain);
+        let start = p.film().strip(second).unwrap().start;
+        assert_eq!(start, 36);
+        let own = film(&p, 1);
+        assert!(!loud(&own, 0.4) && loud(&own, 0.6) && !loud(&own, 1.1), "the drawings are where they were");
+        assert!(!loud(&film(&p, 0), 0.5));
+    }
+
+    #[test]
+    fn wave_files_round_trip() {
+        let m = Mix {
+            parts: vec![Part {
+                clip: tone(48_000, 1.0, 440.0),
+                at: 0.5,
+                begin: 0.0,
+                speed: 1.0,
+                from: 0.0,
+                to: 9.0,
+                gain: 0.5,
+                curve: None,
+            }],
+        };
+        let path = std::env::temp_dir().join(format!("anima-sound-{}.wav", std::process::id()));
+        m.write_wav(&path, 0.25, 1.0).unwrap();
+        let clip = Clip::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let a = clip.audio();
+        assert_eq!((a.rate, a.frames.len()), (48_000, 48_000));
+        assert!(a.frames[..12_000].iter().all(|f| *f == [0; 2]));
+        let (low, high) = a.peak(0.3, 0.9).unwrap();
+        assert!((high - 0.244).abs() < 0.01 && (low + 0.244).abs() < 0.01, "{low} {high}");
+        assert_eq!(a.peak(2.0, 2.1), None);
+        // Whatever happens to a file, it is refused or cut short, not crashed on.
+        assert!(Clip::read(Path::new("/nowhere.wav")).is_err());
+        assert!(decode(b"not a sound", Some("wav")).is_err());
+        let file = clip.file();
+        for i in 0..60 {
+            let mut bad = file[..file.len() / 40].to_vec();
+            bad[i] ^= 0xA5;
+            let _ = decode(&bad, Some("wav"));
+        }
+    }
+}

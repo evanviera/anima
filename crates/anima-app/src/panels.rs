@@ -1,13 +1,13 @@
 //! Menu bar, tool options, tool strip, colours and brushes.
 
-use crate::app::{App, Tool};
-use crate::commands::{self, Cmd, TABLE};
+use crate::app::{App, Form, Tool};
+use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::library::{OWN, PREVIEW};
-use crate::theme;
+use crate::{camera, light_table, presets, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
-use anima_core::{Brush, StrokeMode};
+use anima_core::{Brush, Mark, StrokeMode};
 use egui::{pos2, vec2, Align2, Color32, FontId, Mesh, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
 
@@ -15,12 +15,23 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6, 2));
     egui::Panel::top("menu").frame(frame).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            for (section, list) in TABLE {
+            let other = if app.film.on { Place::Draw } else { Place::Edit };
+            for (section, list) in TABLE.iter().filter(|s| ![HELD, PAINT].contains(&s.0)) {
+                if list.iter().all(|c| c.0.place() == other) {
+                    continue;
+                }
                 ui.menu_button(*section, |ui| {
-                    for (cmd, ..) in *list {
+                    for (cmd, ..) in list.iter().filter(|c| c.0.place() != other) {
+                        // These two are in a menu of their own.
+                        if matches!(cmd, Cmd::LayerPresets | Cmd::SavePreset) {
+                            continue;
+                        }
                         commands::item(app, ui, *cmd);
                         if *cmd == Cmd::Open {
                             recent_menu(app, ui);
+                        }
+                        if *cmd == Cmd::NewLayer {
+                            ui.menu_button("New layer from a preset", |ui| presets::menu(app, ui));
                         }
                         let last = matches!(
                             cmd,
@@ -28,24 +39,36 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                                 | Cmd::Export
                                 | Cmd::ImportBrushes
                                 | Cmd::ProjectSettings
-                                | Cmd::Redo
-                                | Cmd::Clear
+                                | Cmd::Repeat
+                                | Cmd::CopyToLayer
+                                | Cmd::ReplaceColors
                                 | Cmd::InvertSelection
+                                | Cmd::SwapSpare
                                 | Cmd::Use(Tool::Hand)
                                 | Cmd::RemoveDrawing
-                                | Cmd::Shorter
+                                | Cmd::SetExposure
+                                | Cmd::SelectDrawings
+                                | Cmd::MarkAs(Mark::Fix)
+                                | Cmd::SelectForward
                                 | Cmd::LastFrame
-                                | Cmd::OnionSkin
-                                | Cmd::DeleteLayer
-                                | Cmd::ToggleLayer
+                                | Cmd::PreviewAround
+                                | Cmd::MovePegs
+                                | Cmd::CarryColors
+                                | Cmd::LockTiming
+                                | Cmd::SplitLayer
+                                | Cmd::ClipLayer
+                                | Cmd::LayerLight
                                 | Cmd::SplitShot
+                                | Cmd::NextShot
+                                | Cmd::ResetCamera
                                 | Cmd::ResetRotation
+                                | Cmd::LookThrough
                         );
                         if last {
                             ui.separator();
                         }
                     }
-                    if *section == "View" {
+                    if *section == "View" && !app.film.on {
                         let changed = ui.checkbox(&mut app.prefs.pen_pressure, "Use pen pressure").changed();
                         if changed {
                             ui.close();
@@ -53,7 +76,36 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                     }
                 });
             }
+            modes(app, ui);
         });
+    });
+}
+
+/// The switch between drawing and editing.
+fn modes(app: &mut App, ui: &mut Ui) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (name, on, tip) in
+            [("Edit", true, "Cut the film together from the shots"), ("Draw", false, "Draw and animate the shots")]
+        {
+            let (r, b) = ui.allocate_exact_size(vec2(64.0, 22.0), Sense::click());
+            let is = app.film.on == on;
+            let fill = match (is, b.hovered()) {
+                (true, _) => theme::ACCENT,
+                (_, true) => theme::HOVER,
+                _ => theme::RAISED,
+            };
+            let corner = |on: bool| if on { 5 } else { 0 };
+            let (west, east) = (corner(!on), corner(on));
+            let round = egui::CornerRadius { nw: west, sw: west, ne: east, se: east };
+            ui.painter().rect_filled(r, round, fill);
+            let color = if is { Color32::BLACK } else { theme::TEXT };
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(12.5), color);
+            let key = Cmd::EditMode.shortcut(ui.ctx());
+            if b.on_hover_text(format!("{tip} ({key})")).clicked() {
+                app.set_editing(on);
+            }
+        }
     });
 }
 
@@ -139,7 +191,10 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().slider_width = 90.0;
             match app.tool {
-                Tool::Brush | Tool::Eraser | Tool::Line => brush_options(app, ui),
+                Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line => brush_options(app, ui),
+                Tool::Shape => shape_options(app, ui),
+                Tool::Pegs => light_table::pegs_options(app, ui),
+                Tool::Camera => camera::options(app, ui),
                 Tool::Fill => fill_options(app, ui),
                 Tool::Transform => transform_options(app, ui),
                 Tool::Rect | Tool::Lasso => {
@@ -149,13 +204,17 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     ui.add_space(8.0);
-                    ui.weak("Shift adds, Alt subtracts. V moves what is selected.");
+                    let key = Cmd::Use(Tool::Transform).shortcut(ui.ctx());
+                    ui.weak(format!("Shift adds, Alt subtracts. {key} moves what is selected."));
                 }
                 Tool::Picker => {
                     ui.weak("Click to pick a colour from the picture. Hold Alt to do this from any painting tool.");
                 }
                 Tool::Hand => {
-                    ui.weak("Drag to pan. From any tool: Space pans, Ctrl + Space zooms, R rotates, the wheel zooms.");
+                    let [pan, zoom, turn] = [Cmd::Pan, Cmd::Zoom, Cmd::Rotate].map(|c| c.shortcut(ui.ctx()));
+                    ui.weak(format!(
+                        "Drag to pan. With any tool: hold {pan} to pan, {zoom} to zoom, {turn} to rotate."
+                    ));
                 }
             }
         });
@@ -163,35 +222,104 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
 }
 
 fn brush_options(app: &mut App, ui: &mut Ui) {
-    let eraser = app.tool == Tool::Eraser;
-    let name = if eraser { "Eraser".to_owned() } else { app.brush.name.clone() };
+    let name = match app.tool {
+        Tool::Eraser => "Eraser".to_owned(),
+        Tool::Smudge => "Smudge".to_owned(),
+        _ => app.brush.name.clone(),
+    };
     ui.allocate_ui_with_layout(egui::vec2(104.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(104.0);
         ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
     });
+    let (tool, colouring) = (app.tool, app.layer().coloring.is_some());
     let b = app.active_brush_mut();
     let mut size = b.shape.size;
     if bar_slider(ui, "Size", &mut size, 1.0..=1000.0, true, " px") {
         b.set_size(size);
     }
+    if tool == Tool::Smudge {
+        bar_slider(ui, "Strength", &mut b.flow, 0.05..=1.0, false, "%");
+        bar_slider(ui, "Smoothing", &mut b.smoothing, 0.0..=1.0, false, "%");
+        return;
+    }
+    if colouring {
+        return colouring_options(app, ui);
+    }
     bar_slider(ui, "Opacity", &mut b.opacity, 0.01..=1.0, false, "%");
     bar_slider(ui, "Flow", &mut b.flow, 0.01..=1.0, false, "%");
     bar_slider(ui, "Smoothing", &mut b.smoothing, 0.0..=1.0, false, "%");
-    if !eraser {
-        ui.label(egui::RichText::new("Mode").color(theme::DIM));
-        egui::ComboBox::from_id_salt("mode").width(84.0).selected_text(app.mode.label()).show_ui(ui, |ui| {
-            for m in StrokeMode::ALL {
-                ui.selectable_value(&mut app.mode, m, m.label()).on_hover_text(match m {
-                    StrokeMode::Color => "Paint normally",
-                    StrokeMode::Behind => "Paint under what is already on the layer",
-                    StrokeMode::Erase => "Remove paint",
-                    StrokeMode::Recolor => "Change the colour of existing paint",
-                    StrokeMode::Shade => "Darken existing paint",
-                    StrokeMode::Light => "Lighten existing paint",
-                });
-            }
+    if tool != Tool::Eraser {
+        return mode_menu(app, ui);
+    }
+    let on = app.prefs.rough.erase;
+    let text = if on { "Only rough lines" } else { "Rough lines" };
+    let text = egui::RichText::new(text).color(if on { theme::ACCENT } else { theme::TEXT });
+    let config =
+        egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    egui::containers::menu::MenuButton::new(text).config(config).ui(ui, |ui| rough::menu(app, ui));
+}
+
+fn mode_menu(app: &mut App, ui: &mut Ui) {
+    ui.label(egui::RichText::new("Mode").color(theme::DIM));
+    egui::ComboBox::from_id_salt("mode").width(84.0).selected_text(app.mode.label()).show_ui(ui, |ui| {
+        for m in StrokeMode::ALL {
+            let what = match m {
+                StrokeMode::Color => "Paint normally",
+                StrokeMode::Behind => "Paint under what is already on the layer",
+                StrokeMode::Erase => "Remove paint",
+                StrokeMode::Recolor => "Change the colour of existing paint",
+                StrokeMode::Shade => "Darken existing paint",
+                StrokeMode::Light => "Lighten existing paint",
+                StrokeMode::Smudge => "Drag existing paint along, with the shape of this brush",
+            };
+            let key = Cmd::Mode(m).shortcut(ui.ctx());
+            ui.selectable_value(&mut app.mode, m, m.label()).on_hover_text(format!("{what}  ({key})"));
+        }
+    });
+}
+
+fn shape_options(app: &mut App, ui: &mut Ui) {
+    for (form, name) in [(Form::Free, "Freehand"), (Form::Rect, "Rectangle"), (Form::Ellipse, "Ellipse")] {
+        ui.selectable_value(&mut app.shape.0, form, name);
+    }
+    ui.add_space(6.0);
+    for (filled, name) in [(true, "Filled"), (false, "Outline")] {
+        ui.selectable_value(&mut app.shape.1, filled, name);
+    }
+    ui.add_space(6.0);
+    if !app.shape.1 {
+        let mut size = app.brush.shape.size;
+        if bar_slider(ui, "Size", &mut size, 1.0..=1000.0, true, " px") {
+            app.brush.set_size(size);
+        }
+    }
+    mode_menu(app, ui);
+    ui.add_space(6.0);
+    ui.weak(match app.shape.0 {
+        Form::Free => "Draw around an area. The right button cuts it out.",
+        _ => "Shift keeps it even, Alt draws from the middle. The right button cuts it out.",
+    });
+}
+
+/// How the current colour layer finds its areas.
+fn colouring_options(app: &mut App, ui: &mut Ui) {
+    let (layer, l) = (app.cursor.layer, app.layer());
+    let (id, Some(old)) = (l.id, l.coloring.clone()) else { return };
+    let mut c = old.clone();
+    ui.label(egui::RichText::new("Close gaps").color(theme::DIM));
+    ui.add(egui::DragValue::new(&mut c.gaps).range(0..=60).suffix(" px"))
+        .on_hover_text("Do not leak through openings in the lines up to this wide");
+    ui.add_space(6.0);
+    bar_slider(ui, "Lines from", &mut c.threshold, 0.02..=1.0, false, "%");
+    if c != old {
+        app.edit_keyed("Colouring", 0xC0_0000_0000 + id, |p, at| {
+            p.shot_mut(at.shot).layer_mut(layer).coloring = Some(c);
         });
     }
+    if ui.button("Carry to the next drawings").on_hover_text(Cmd::CarryColors.label()).clicked() {
+        app.run(Cmd::CarryColors, ui.ctx());
+    }
+    ui.weak("Dab a colour on each area; the right button takes it away. White is a colour, too.");
 }
 
 fn fill_options(app: &mut App, ui: &mut Ui) {
@@ -228,7 +356,10 @@ fn transform_options(app: &mut App, ui: &mut Ui) {
             app.flip_float(false);
         }
     }
-    ui.checkbox(&mut app.transform_all, "Every drawing of the layer");
+    let reach = app.transform_reach();
+    ui.label(reach);
+    let all = if app.several() { "Every drawing of these layers" } else { "Every drawing of the layer" };
+    ui.checkbox(&mut app.transform_all, all);
     ui.add_space(6.0);
     let on = app.canvas.touched();
     let apply = egui::Button::new("Apply").fill(if on { theme::ACCENT_DIM } else { theme::RAISED });
@@ -238,7 +369,7 @@ fn transform_options(app: &mut App, ui: &mut Ui) {
     if ui.add_enabled(on, egui::Button::new("Cancel")).on_hover_text("Esc").clicked() {
         app.cancel_float();
     }
-    ui.weak("Shift keeps proportions, Alt scales from the middle.");
+    ui.weak("Shift keeps proportions, Alt scales from the middle. Selected drawings are changed together.");
 }
 
 // ---- Colour and brushes ----------------------------------------------------------
@@ -384,12 +515,17 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
 }
 
 fn brush_list(app: &mut App, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        let field = egui::TextEdit::singleline(&mut app.library.search).hint_text("Search brushes");
-        ui.add(field.desired_width(ui.available_width() - 62.0));
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    // From the right, so that the field takes what the buttons leave.
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui.button("Import").on_hover_text("Import Photoshop brushes (.abr)").clicked() {
             app.pick_brushes();
         }
+        if ui.button("From art").on_hover_text(Cmd::BrushFromDrawing.tip(ui.ctx())).clicked() {
+            app.run(Cmd::BrushFromDrawing, ui.ctx());
+        }
+        let field = egui::TextEdit::singleline(&mut app.library.search).hint_text("Search brushes");
+        ui.add(field.desired_width(ui.available_width()));
     });
     let search = app.library.search.trim().to_lowercase();
     egui::ScrollArea::vertical().id_salt("brushes").auto_shrink([false, false]).show(ui, |ui| {
@@ -507,7 +643,7 @@ fn percent(ui: &mut Ui, label: &str, v: &mut f32, max: f32) {
 
 fn brush_settings(app: &mut App, ui: &mut Ui) {
     let grid = |id: &str| egui::Grid::new(id.to_owned()).num_columns(2).spacing([8.0, 5.0]);
-    let eraser = app.tool == Tool::Eraser;
+    let tool = app.tool;
     ui.horizontal(|ui| {
         let b = app.active_brush_mut();
         let field = egui::TextEdit::singleline(&mut b.name).desired_width(ui.available_width() - 106.0);
@@ -518,8 +654,10 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
             app.toast(format!("Saved “{}” under {OWN}", b.name));
         }
     });
-    if eraser {
-        ui.weak("These are the settings of the eraser.");
+    match tool {
+        Tool::Eraser => drop(ui.weak("These are the settings of the eraser.")),
+        Tool::Smudge => drop(ui.weak("These are the settings of the smudge tool.")),
+        _ => {}
     }
     let b = app.active_brush_mut();
     ui.add_space(4.0);
@@ -555,6 +693,9 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
         b.buildup = if accumulate { Buildup::Accumulate } else { Buildup::Max };
     }
     ui.checkbox(&mut b.antialias, "Smooth edges").on_hover_text("Off gives hard pixel edges");
+    if b.picture.is_some() {
+        ui.checkbox(&mut b.own_colors, "Own colours").on_hover_text("Stamp the drawing as it is instead of tinting it");
+    }
     ui.checkbox(&mut b.airbrush, "Keep spraying while resting");
     ui.checkbox(&mut b.wet_edges, "Wet edges");
     ui.checkbox(&mut b.noise, "Noise");

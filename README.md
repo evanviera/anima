@@ -5,15 +5,25 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 ![Anima](docs/screenshot.png)
 
 - **Pixel brushes** with pressure, tilt, texture, dual brushes and scattering. **Photoshop `.abr` brushes** import directly.
-- **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy.
-- **Light table**, folders, clipping, all the Photoshop blend modes, selections, transform, and a fill that closes gaps in the line.
+- **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
+- **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
+- **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
+- **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
+- **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
+- **Editor:** cut the film right in the app. Every clip is the shot itself, so what you draw is in the film at once. Tracks, trims, dissolves, punch-ins, titles, music, movies and your own voice.
+- **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
+- **Your keys:** every key can be changed. There is a TVPaint layout, and TVPaint keyboard files (`.cfg`) can be imported.
+- Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
 - **Imports** TVPaint projects and Photoshop files as real layers.
 - **Exports** PNG sequences and GIF, and MP4 and ProRes 4444 if [ffmpeg](https://ffmpeg.org) is installed.
+- **AI apps** such as Claude can help with everything around the drawing, if you turn that on: setting up shots, finding what is left to do, laying out an animatic.
 - One program file for Windows, macOS and Linux. Nothing to install besides it.
 
 ## Get it running
 
-**Ready-made builds:** open the latest run of the *Build* workflow under *Actions* and download the one for your system at the bottom of the page (you have to be signed in to GitHub). The builds are not signed, so the system asks before the first start:
+**macOS releases** (Intel and Apple Silicon) are signed and checked by Apple: download the disk image from *Releases*, open it and drag Anima to *Applications*.
+
+**Newest builds for every system:** open the latest run of the *Build* workflow under *Actions* and download the one for your system at the bottom of the page (you have to be signed in to GitHub). These are not signed, so the system asks before the first start:
 
 - **macOS** (Intel and Apple Silicon): unzip, move Anima to *Applications* and open it. When macOS refuses, click *Done*, then go to *System Settings › Privacy & Security*, scroll down and click *Open Anyway*.
 - **Windows:** click *More info*, then *Run anyway*.
@@ -27,26 +37,176 @@ cargo run --release
 
 The first build takes a few minutes; after that it is seconds. There are no other dependencies on Windows and macOS. On Linux you need a C compiler (`build-essential` or your system's equivalent), working Vulkan or OpenGL drivers, and a desktop portal or `zenity` for the file dialogs.
 
+**Making a macOS release:** raise `version` in `Cargo.toml`, then run the workflow *Release for macOS* under *Actions*. It builds, signs and notarizes Anima and puts the disk image into a draft release, for you to look at and publish. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of a *Developer ID Application* certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text).
+
 ## The basics
 
 | | |
 |---|---|
 | Draw / erase | `B` / `E`, or erase with the right mouse button |
+| Size of the brush | `[` `]`, `Shift` + wheel, or hold `C` and drag |
 | New drawing, duplicate, split | `N` `D` `K` |
 | Hold longer / shorter | `=` / `-`, or drag the edge of a drawing |
-| Step through frames / drawings | `←` `→` / `,` `.` |
-| Play | `Enter` |
-| Light table | `O` |
+| Step through frames / drawings / keys | `←` `→` / `,` `.` / `Shift+,` `Shift+.` |
+| Flip | tap `Z`, or hold it and move the pen |
+| Play the shot / the drawings around this one | `P` / `W` |
+| Repeat the last action, also on several selected drawings | `Enter` |
+| Clear the drawing, the selected area or the selected drawings | `Delete` |
+| Mark as key, breakdown, in-between, to fix | `1` `2` `3` `4` |
+| Light table, shift and trace | `O`, `Q` |
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
-| Everything else | `F1` |
+| Camera tool / camera key / look through the camera | `Shift+C` / `Shift+D` / `Shift+T` |
+| Compositor | `Shift+G` |
+| Final picture over the drawing | hold `Y`, or tap it to keep it on |
+| Switch between drawing and editing the film | `Shift+Tab` |
+| Look up and change keys | `F1` |
+
+These are the keys of Anima's own layout. For the TVPaint layout press `F1` and choose *TVPaint style*, or drop your TVPaint keyboard file on the window.
 
 - **Auto new** adds a drawing when you paint on an empty frame.
 - **Auto split** splits a hold when you paint in the middle of it, so the frames before stay as they were. With it off you change the drawing for as long as it is held.
 - What a layer does **before its first and after its last drawing** (nothing, hold, repeat, ping-pong) is in the layer's right-click menu.
+- **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
+- **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
+- A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.
+
+## Timing
+
+| | |
+|---|---|
+| Type the exposure of the drawing or the selected ones | `Shift+E` |
+| Select all drawings of the layer | `Ctrl+Shift+A` |
+| Repeat drawings: loop, back and forth or random | `Ctrl+Shift+R` |
+| Stretch drawings to a length | `Ctrl+Shift+T` |
+| Duplicate the structure of a layer | `Ctrl+Shift+D` |
+| Paste over what is there | `Ctrl+Shift+V` |
+| Cut / copy the selection to a new layer | `Ctrl+Shift+X` / `Ctrl+Shift+C` |
+
+- **Duplicate structure** makes an empty layer with the same timing, for shadows, colour or clean-up. It *follows* the original: whatever you do to the timing there happens here as well, and each drawing stays with its counterpart. A chain by the name shows this; a click on it lets go. *Timing* in the layer's right-click menu has the other choices: a locked timing, or one that can be changed freely.
+- **Match timing** and **Follow timing**, in the same menu, are for layers that exist already.
+- While a layer is locked or follows, painting on it never splits or adds drawings. Pasted drawings go into the ones that are there.
+- **Dragging drawings** moves later ones along. Hold `Shift` while you drag to drop them over what is there instead. *Timing › Paste and drop over what is there* makes that the usual way.
+- **Join identical neighbours** makes one long drawing of several that look the same.
+
+## Layer presets
+
+New layers can arrive with their name, colour label, group, blend mode and the rest already set. `Layer > New layer from a preset` or a right-click on the **+** above the layers lists them; `Edit layer presets…` opens the window to change them, and `Save this layer as a preset…` starts from a layer you have.
+
+* In a name, `#` counts up: `Rough #` gives Rough 1, Rough 2; `CU_##_line` gives CU_01_line, CU_02_line.
+* A preset can be a layer for drawings, a colour layer for the lines of the current layer, or a folder.
+* Each one can have a key. One of them can be what every new layer is made with.
+
+## Several commands on one key
+
+Under `View > Keyboard shortcuts`, **New set of commands** puts several commands on one key. They run in order and are undone in one step. For example *New layer: Rough*, *New layer: Clean*, *New layer: Colour*, *Layer below* sets up a character with a single key. TVPaint keyboard files with several functions on a key are read the same way.
+
+## Rough lines
+
+Sketch in blue or red, ink in black, all on one layer if you like. The eraser has a **Rough lines** button that says which lines are rough: everything but black, or one colour.
+
+| | |
+|---|---|
+| Hold or tap `0` | Look at the drawing without its rough lines |
+| `Shift+B` | An eraser that only takes rough lines |
+| `Ctrl+Alt+B` | Clear the rough lines of this drawing or of all selected ones, inside the selection if there is one |
+
+Black lines stay whole where a rough line ran underneath, without a coloured fringe.
+
+## Replacing colours
+
+`Edit > Replace colours…` (`Ctrl+Alt+R`) lists the colours of a drawing, a layer or a whole shot. Give any number of them a new colour or remove them, see it on the canvas right away, then press **Replace**. This also works on the marks of colour layers. `Enter` does the same again on other drawings.
+
+## Several layers at once
+
+`Ctrl` + click on a layer adds it to the selection, `Shift` + click selects all up to it, and so do `Shift+Up` and `Shift+Down`. `Ctrl+Alt+A` selects all layers. The brighter outline marks the current one, which you paint on.
+
+From then on commands go for all of them: new, duplicated, split and deleted drawings, exposures and everything else about timing, marks, clearing, moving and transforming, copy and paste, opacity, blend mode, visibility, locks, labels, groups, folders and merging. Locked layers are left alone.
+
+- `Shift` + click on a drawing of another layer selects the block in between, over all layers from here to there. Drag the block to move it in time, with `Alt` for a copy.
+- Edges of drawings that lie at the same frame are dragged together.
+- With a folder selected, the transform tool moves everything in it.
+- What was copied from several layers goes back onto as many selected layers, or onto new ones if only one is selected.
+
+## Camera
+
+Every shot has a camera. Until you move it, it shows the whole paper, and nothing is different.
+
+With the camera tool, drag inside the frame to pan, a corner to zoom and just outside a corner to turn. The first key is set with `Shift+D` or in the camera row of the timeline; from then on every change sets one. Drag the keys in that row to move them; easing and the rest are in their right-click menu.
+
+Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is dimmed, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
+
+## Compositor
+
+![The compositor beside the canvas](docs/compositor.png)
+
+1. **Put layers into groups** in the layer's right-click menu: BG, Mid, FG, Character or your own. Groups belong to the project. *Layer › Groups* has their names, colours and how much they **follow the camera**: below 100 % a group slides slower, as if it were far away.
+2. **Open the compositor** and make a **look** for the shot. It starts with one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. A shot can also take a copy of its own.
+3. **Add nodes** with `Shift+A` and type to search. Drop one on a link to put it in between.
+
+| In and out | Combine | Colour | Light | Blur and lens | Shape and finish |
+|---|---|---|---|---|---|
+| Layers, Picture, Colour, Noise, Output | Mix, Mask | Adjust, Curves, Colour balance, Gradient map, Flat colour, Select colour, Replace colour | Tone and highlight, Rim light, Cast shadow, Glow, Light wrap | Blur, Lens blur, Lens | Transform, Grow / shrink, Distort, Grain |
+
+The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` duplicates, `Ctrl+J` puts a frame around nodes, `Home` shows all. Double-click a link for a bend. The eye on a node, or `Ctrl+Shift` + click, shows the picture at that point. The diamond next to a value sets a key, and keys show up in the timeline.
+
+**The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
+
+## Editing the film
+
+![The editor with four shots, a title and music](docs/editor.png)
+
+Switch between *Draw* and *Edit* at the top right or with `Shift+Tab`. The first time, all shots are laid out in order with their sounds. There is nothing to render: a clip shows its shot as it is right now, with camera and compositor.
+
+- **Double-click a clip** to draw on that shot at that frame. `Shift+Tab` brings you back to the same place. While you draw, you see and hear the sound that the film has there.
+- **A clip that was never trimmed stands for the whole shot.** When the shot gets longer or shorter, so does the clip, and what comes after moves along. Once you trim it, your cut stays. *Whole shot* on the right goes back.
+- **A clip can be longer than its shot:** it holds the last drawing.
+- **Several edits:** the menu at the right of the timeline duplicates, renames and switches between versions of the film.
+
+The tools and keys are those of Premiere, and all of them can be changed under `F1`:
+
+| | |
+|---|---|
+| Select, select all after, ripple, roll, stretch | `V` `A` `B` `N` `R` |
+| Razor, slip, slide, punch in | `C` `Y` `U` `P` |
+| Play backwards, stop, forwards; faster if pressed again | `J` `K` `L` |
+| Mark in and out; lift and take out what is between | `I` `O`; `;` `'` |
+| Insert or overwrite with what is chosen on the left | `,` `.` |
+| Split at the playhead, on all tracks | `Ctrl+K`, `Ctrl+Shift+K` |
+| Trim the start or the end to the playhead, closing the gap | `Q` `W` |
+| Dissolve at the cut, title, marker | `Ctrl+D`, `Ctrl+T`, `M` |
+| New empty shot here | `Ctrl+Shift+N` |
+| Record your voice | `Shift+R` |
+
+Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt` a move makes a copy and a trim takes only one of two linked clips.
+
+**Punch in:** take the tool and draw a frame on the picture. The clip zooms to it; with a frame for the start and one for the end it becomes a slow push. This belongs to the clip and leaves the camera of the shot alone.
+
+**Movies** stay where they are on your disk and need [ffmpeg](https://ffmpeg.org). Sounds, stills and voice recordings are stored in the project.
+
+**Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
+
+## AI apps
+
+Anima has a built-in [MCP](https://modelcontextprotocol.io) server. With it an AI app such as Claude can work in the project you have open. It is off until you turn it on under *View*, *Connect AI apps…*. The dialog then adds Anima to the Claude app, and has the command for Claude Code and the settings for other apps.
+
+Things to ask for:
+
+- "Set up twelve shots from this list, each with Ink, Colour and BG layers."
+- "Which drawings are still marked *To fix*?"
+- "Lay out the storyboard in this folder as an animatic to the music, two seconds a panel, with a dissolve at the end."
+- "Look at shot 4. Does the timing of the jump feel right?"
+- "Export the film, and every shot as a PNG sequence."
+
+It can look at frames, set up and change shots, layers, timing and marks, work on the edit, import, export and save. **It cannot draw or paint.**
+
+- You see at the bottom of the picture what it does, and **each change is one step that you can undo**. It can only undo its own last one.
+- Nothing changes while your pen is down. You can go on drawing in the meantime.
+- It cannot close a project with unsaved work. It replaces a file only when it says so explicitly, and it is told to ask you before that.
+- It reaches Anima on this computer only. But an AI app gets to see what it asks for, pictures of your frames too, and usually sends that to the company that runs it.
 
 ## Importing
 
@@ -56,13 +216,21 @@ Open files with *File › Open*, drop them on the window, or name them on the co
 
 Clips become shots, with their layers, drawings, exposures, pre and post behaviours, blend modes, opacity, visibility, colour groups and in/out marks.
 
-The format is not published. This importer was worked out from one TVPaint project, so files from other versions may hold surprises. Not imported yet: sound, camera moves, layer locks and stencils, and pictures or movies that the project only links to.
+The format is not published. This importer was worked out from one TVPaint project, so files from other versions may hold surprises. The sound track is not part of these files; Anima takes it from where it was, or from next to the project. Not imported yet: camera moves, layer locks and stencils, and pictures or movies that the project only links to.
 
 ### Photoshop (`.psd`, `.psb`)
 
 Layers, folders, clipping, blend modes, opacity, locks, masks and solid colour layers, in 8, 16 and 32 bit; RGB, grey, indexed, CMYK and Lab. Opened on its own, a file becomes a new project. Into an open project it comes as a folder in the current shot.
 
 Everything is converted to 8-bit RGB and masks are applied to the paint. Text and shapes come in as pixels. Adjustment layers and layer effects are left out.
+
+### TVPaint keys (`.cfg`)
+
+The keys of functions that Anima has take over; a list shows the ones it does not have.
+
+### Sound
+
+WAV, AIFF, FLAC, MP3, OGG and AAC, also from MP4 and MOV files. The file is stored in the project.
 
 ### Photoshop brushes (`.abr`)
 
@@ -71,8 +239,8 @@ Sampled and round tips, with size, spacing, angle, scattering, texture, dual bru
 ## For developers
 
 ```
-crates/anima-core   documents, brush engine, compositing, file formats. No UI, no GPU.
-crates/anima-app    the program: canvas, timeline, GPU compositor, tablet input
+crates/anima-core   documents, brush engine, compositing, camera and nodes, file formats. No UI, no GPU.
+crates/anima-app    the program: canvas, timeline, GPU compositor, tablet input, sound output
 ```
 
 Paint lives in 128-pixel tiles that are shared until they change. Undo steps, held drawings and saved files therefore only cost what is different, and only tiles that changed are sent to the graphics card.
@@ -80,6 +248,8 @@ Paint lives in 128-pixel tiles that are shared until they change. Undo steps, he
 ```bash
 cargo test --workspace
 ```
+
+`anima mcp` is what AI apps start. It speaks MCP over its input and output and passes each action on to the open window, over a connection on this computer with a password that changes every time. What the actions do is in `anima-core/src/api`, the rest in `anima-app/src/ai`.
 
 `ANIMA_STATS=1` prints how long frames take, `RUST_LOG=info` prints more about everything, and `ANIMA_HOME` moves the settings folder.
 

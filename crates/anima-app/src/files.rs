@@ -1,10 +1,14 @@
 //! Everything that touches the disk, always off the UI thread.
 
 use crate::app::App;
+use crate::commands::Cmd;
 use crate::dialogs::{After, Dialog};
-use crate::prefs;
+use crate::{film, keys, prefs};
 use anima_core::export::Progress;
+use anima_core::film::movie;
+use anima_core::geom::IRect;
 use anima_core::history::Cursor;
+use anima_core::sound::{self, Clip, Sound};
 use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -62,14 +66,31 @@ pub fn workers() -> &'static rayon::ThreadPool {
 }
 
 pub const PICTURES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-const PHOTOSHOP: [&str; 2] = ["psd", "psb"];
-const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
+pub const PHOTOSHOP: [&str; 2] = ["psd", "psb"];
+pub const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
 
 /// A project made from another program's file, and what got lost on the way.
 fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if TVPAINT.contains(&extension(path).as_str()) {
-        let i = tvpaint::import(&data, &stem(path), progress).map_err(|e| e.to_string())?;
+        let mut i = tvpaint::import(&data, &stem(path), progress).map_err(|e| e.to_string())?;
+        for s in &i.sounds {
+            // Where it was, or next to the project.
+            let near = path.with_file_name(s.name());
+            let clip = Clip::read(Path::new(&s.path)).or_else(|_| Clip::read(&near));
+            match clip {
+                Ok(clip) => {
+                    let start = (s.offset * i.project.fps as f64).round() as i64;
+                    let sound = Sound::new(Arc::new(clip), start);
+                    i.project.sounds.push(Sound { volume: s.volume, muted: s.muted, ..sound });
+                }
+                Err(_) => i.notes.push(format!(
+                    "The sound “{}” is not part of the TVPaint file. Put it next to the project and import again, \
+                     or drop it on the window to add it to a shot.",
+                    s.name()
+                )),
+            }
+        }
         return Ok((i.project, i.notes));
     }
     let i = psd::import(&data).map_err(|e| e.to_string())?;
@@ -77,6 +98,45 @@ fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), S
     p.background = None;
     p.shot_mut(0).set_layers(i.layers.into_iter().map(Arc::new).collect());
     Ok((p, i.notes))
+}
+
+/// Layers of a Photoshop file for a canvas of another size, in a folder if
+/// there are several.
+pub fn read_photoshop(path: &Path, canvas: IRect) -> Result<(Vec<Layer>, Vec<String>), String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let i = psd::import(&data).map_err(|e| e.to_string())?;
+    let (dx, dy) = ((canvas.width() - i.width as i32) / 2, (canvas.height() - i.height as i32) / 2);
+    let mut layers = i.layers;
+    if (dx, dy) != (0, 0) {
+        for inst in layers.iter_mut().flat_map(|l| &mut l.instances) {
+            inst.image = Arc::new(inst.image.translated(dx, dy));
+        }
+    }
+    if layers.len() > 1 {
+        layers.iter_mut().for_each(|l| l.depth = l.depth.saturating_add(1));
+        layers.push(Layer::folder(stem(path)));
+    }
+    Ok((layers, i.notes))
+}
+
+/// A file that was read as a project.
+pub struct Opened {
+    pub project: Project,
+    /// It came from another program: what got lost on the way.
+    pub converted: Option<Vec<String>>,
+}
+
+pub fn read_project(path: &Path, progress: &Progress) -> Result<Opened, String> {
+    if is_foreign(path) {
+        return convert(path, progress).map(|(project, notes)| Opened { project, converted: Some(notes) });
+    }
+    file::load(path).map(|project| Opened { project, converted: None }).map_err(|e| e.to_string())
+}
+
+/// A project of another program.
+fn is_foreign(path: &Path) -> bool {
+    let ext = extension(path);
+    TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str())
 }
 
 impl Files {
@@ -134,7 +194,7 @@ pub fn extension(path: &Path) -> String {
     path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
-fn stem(path: &Path) -> String {
+pub fn stem(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -242,8 +302,7 @@ impl App {
 
     /// Opens a file as the project; `others` are imported once it is there.
     pub fn open_project(&mut self, path: PathBuf, others: Vec<PathBuf>) {
-        let ext = extension(&path);
-        if TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str()) {
+        if is_foreign(&path) {
             return self.open_converted(path, others);
         }
         self.files.task(format!("Opening {}", stem(&path)), None, move || {
@@ -282,7 +341,7 @@ impl App {
     }
 
     /// Makes a project that came from elsewhere count as unsaved.
-    fn needs_saving(&mut self) {
+    pub fn needs_saving(&mut self) {
         self.saved = Arc::new(Project::clone(&self.project));
     }
 
@@ -334,14 +393,7 @@ impl App {
             let r = file::save(&project, &path);
             Box::new(move |app| match r {
                 Ok(()) => {
-                    app.toast(format!("Saved {}", stem(&path)));
-                    app.prefs.add_recent(&path);
-                    app.path = Some(path);
-                    app.saved = project;
-                    app.files.recovery = None;
-                    if let Some(old) = app.files.recovered.take() {
-                        Recovery::delete(&old);
-                    }
+                    app.was_saved(path, project);
                     if let Some(after) = after {
                         app.ask_then(after);
                     }
@@ -349,6 +401,17 @@ impl App {
                 Err(e) => app.error(format!("Could not save {}: {e}", path.display())),
             })
         });
+    }
+
+    pub fn was_saved(&mut self, path: PathBuf, project: Arc<Project>) {
+        self.toast(format!("Saved {}", stem(&path)));
+        self.prefs.add_recent(&path);
+        self.path = Some(path);
+        self.saved = project;
+        self.files.recovery = None;
+        if let Some(old) = self.files.recovered.take() {
+            Recovery::delete(&old);
+        }
     }
 
     // ---- Import -------------------------------------------------------------
@@ -363,9 +426,10 @@ impl App {
     }
 
     pub fn import_pictures(&mut self, paths: Vec<PathBuf>) {
-        let (canvas, start, shot) = (self.project.canvas(), self.cursor.frame, self.project.shots[self.cursor.shot].id);
+        let (canvas, sheet) = (self.project.canvas(), self.project.sheet());
+        let (start, shot) = (self.cursor.frame, self.project.shots[self.cursor.shot].id);
         self.files.task(format!("Importing {} pictures", paths.len()), None, move || {
-            let r = export::import_sequence(&paths, canvas, start);
+            let r = export::import_sequence(&paths, canvas, sheet, start);
             Box::new(move |app| match r {
                 Ok(layer) => {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
@@ -400,23 +464,7 @@ impl App {
     pub fn import_photoshop(&mut self, path: PathBuf) {
         let (canvas, shot) = (self.project.canvas(), self.project.shots[self.cursor.shot].id);
         self.files.task(format!("Importing {}", stem(&path)), None, move || {
-            let r = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|data| psd::import(&data).map_err(|e| e.to_string()))
-                .map(|i| {
-                    let (dx, dy) = ((canvas.width() - i.width as i32) / 2, (canvas.height() - i.height as i32) / 2);
-                    let mut layers = i.layers;
-                    if (dx, dy) != (0, 0) {
-                        for inst in layers.iter_mut().flat_map(|l| &mut l.instances) {
-                            inst.image = Arc::new(inst.image.translated(dx, dy));
-                        }
-                    }
-                    if layers.len() > 1 {
-                        layers.iter_mut().for_each(|l| l.depth = l.depth.saturating_add(1));
-                        layers.push(Layer::folder(stem(&path)));
-                    }
-                    (layers, i.notes)
-                });
+            let r = read_photoshop(&path, canvas);
             Box::new(move |app| match r {
                 Ok((layers, notes)) => {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
@@ -428,6 +476,70 @@ impl App {
                 Err(e) => app.error(format!("Could not import {}: {e}", path.display())),
             })
         });
+    }
+
+    pub fn pick_sound(&mut self) {
+        self.pick(Pick {
+            title: "Import sound".into(),
+            kind: PickKind::OpenMany,
+            filters: vec![("Sound", sound::EXTENSIONS.to_vec())],
+            then: Box::new(|app, paths| paths.into_iter().for_each(|p| app.import_sound(p))),
+        });
+    }
+
+    pub fn import_sound(&mut self, path: PathBuf) {
+        let shot = self.shot().id;
+        self.files.task(format!("Importing {}", stem(&path)), None, move || {
+            let r = Clip::read(&path);
+            Box::new(move |app| match r {
+                Ok(clip) => {
+                    let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
+                    app.go_to_shot(s);
+                    app.add_sound(clip);
+                }
+                Err(e) => app.error(format!("Could not import {}: {e}", path.display())),
+            })
+        });
+    }
+
+    pub fn pick_keys(&mut self) {
+        self.pick(Pick {
+            title: "Import TVPaint keys".into(),
+            kind: PickKind::Open,
+            filters: vec![("TVPaint keyboard files", vec!["cfg"])],
+            then: Box::new(|app, mut paths| app.import_keys(paths.remove(0))),
+        });
+    }
+
+    pub fn import_keys(&mut self, path: PathBuf) {
+        let r = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|data| keys::read_tvpaint(&data, &self.prefs.keys));
+        match r {
+            Ok(k) => {
+                self.set_keys(k.keys);
+                self.prefs.wheel_resizes |= k.wheel_resizes;
+                self.prefs.save();
+                let mut lines = vec![format!("{} keys from the file work in Anima now.", k.known)];
+                if k.wheel_resizes {
+                    lines.push(
+                        "The mouse wheel changes the size of the brush, as in TVPaint. Ctrl + wheel zooms.".into(),
+                    );
+                }
+                if !k.unknown.is_empty() {
+                    lines.push(
+                        "Anima has nothing like these yet. Their keys do what else the file or Anima’s TVPaint layout gives them:"
+                            .into(),
+                    );
+                    let list: Vec<String> = k.unknown.iter().map(|(f, k)| format!("{f} ({k})")).collect();
+                    lines.push(list.join(", "));
+                }
+                let key = Cmd::Shortcuts.shortcut(&self.files.ctx);
+                lines.push(format!("Every key can be changed under View, Keyboard shortcuts ({key})."));
+                self.dialog = Some(Dialog::Notes { title: "TVPaint keys".into(), lines });
+            }
+            Err(e) => self.error(format!("Could not import {}: {e}", path.display())),
+        }
     }
 
     pub fn pick_brushes(&mut self) {
@@ -467,15 +579,28 @@ impl App {
 
     pub fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+        if self.film.on && !paths.is_empty() {
+            // Those for the film go where they are dropped.
+            let (media, rest) = paths.into_iter().partition(|p| film::is_media(&extension(p)));
+            self.film.dropped(media, ctx.input(|i| i.time));
+            return self.open_paths(rest);
+        }
         self.open_paths(paths);
     }
 
     /// Files dropped on the window or given on the command line.
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
-        let (mut projects, mut layers) = (Vec::new(), Vec::new());
+        let (mut projects, mut layers, mut sounds) = (Vec::new(), Vec::new(), Vec::new());
+        let (movies, paths): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|p| movie::EXTENSIONS.contains(&extension(p).as_str()));
+        if !movies.is_empty() {
+            self.import_media(movies, None);
+        }
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),
+                "cfg" => self.import_keys(path),
+                e if sound::EXTENSIONS.contains(&e) => sounds.push(path),
                 e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),
                 e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),
                 _ => self.error(format!("Anima cannot open {}", path.display())),
@@ -488,8 +613,10 @@ impl App {
         if !projects.is_empty() {
             projects.truncate(1);
             projects.append(&mut layers);
+            projects.append(&mut sounds);
             return self.ask_then(After::Open(projects));
         }
+        sounds.into_iter().for_each(|p| self.import_sound(p));
         if self.path.is_none() && !self.dirty() {
             // In place of an untouched new project, with a size of its own.
             if let Some(i) = layers.iter().position(is_photoshop) {

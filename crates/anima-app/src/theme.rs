@@ -27,7 +27,7 @@ pub const TAGS: [Color32; 9] = [
     Color32::from_rgb(134, 104, 196),
     Color32::from_rgb(190, 96, 152),
 ];
-pub const TAG_NAMES: [&str; 9] = ["None", "Red", "Orange", "Yellow", "Green", "Teal", "Blue", "Violet", "Pink"];
+pub use anima_core::doc::TAG_NAMES;
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -96,12 +96,15 @@ fn visuals() -> egui::Visuals {
 pub enum Icon {
     Brush,
     Eraser,
+    Smudge,
     Line,
+    Shape,
     Fill,
     Picker,
     Rect,
     Lasso,
     Move,
+    Pegs,
     Hand,
     Eye,
     EyeOff,
@@ -123,6 +126,35 @@ pub enum Icon {
     FolderOpen,
     Clip,
     Alpha,
+    Sound,
+    Mute,
+    Camera,
+    Final,
+    Key,
+    Nodes,
+    Clock,
+    Link,
+    Arrow,
+    After,
+    Ripple,
+    Roll,
+    Stretch,
+    Razor,
+    Slip,
+    Slide,
+    Punch,
+    Magnifier,
+    MarkIn,
+    MarkOut,
+    Insert,
+    Overwrite,
+    Magnet,
+    Dissolve,
+    Marker,
+    Text,
+    Mic,
+    Fit,
+    Minus,
 }
 
 impl Icon {
@@ -130,6 +162,38 @@ impl Icon {
         match self {
             Icon::Brush => "M 20 3 C 16 5 11 10 9.5 13 L 12 15.5 C 15 14 19 8.5 20 3 M 9 14 C 6.5 14 5.5 16 5.5 18 C 5.5 19.5 4.5 20.5 3 20.5 C 7 22 12 20.5 11.5 16.3",
             Icon::Eraser => "M 13 4 L 20 11 L 11 20 L 7.5 20 L 3.5 16 L 3.5 13.5 Z M 8.5 8.5 L 15.5 15.5 M 11 20 L 20 20",
+            Icon::Smudge => "M 9.5 15 L 9.5 5 C 9.5 3 12.5 3 12.5 5 L 12.5 10.5 L 17 11.6 C 18.5 12 19 13 18.8 14.4 L 18.2 18 M 9.5 11.5 L 7.4 13 C 6.4 13.8 6.6 15 7.2 16 L 8.5 18 M 3 21 C 6 18.5 8 23 11 21 C 14 19 16 23 21 20.5",
+            Icon::Shape => "M 4 4 L 15 4 L 15 11 M 4 4 L 4 15 L 9 15 O 15 15.5 5.5",
+            Icon::Pegs => "M 3 19.5 L 21 19.5 M 8 19.5 L 8 16.5 L 5 16.5 L 5 19.5 M 19 19.5 L 19 16.5 L 16 16.5 L 16 19.5 O 12 18 1.4 M 5 13.5 L 8 3.5 L 20 6.5 L 18 13.5",
+            Icon::Sound => "F M 3.5 9.5 L 7 9.5 L 12 5 L 12 19 L 7 14.5 L 3.5 14.5 Z M 15 9 C 17 11 17 13 15 15 M 17.5 6.5 C 21 10 21 14 17.5 17.5",
+            Icon::Mute => "F M 3.5 9.5 L 7 9.5 L 12 5 L 12 19 L 7 14.5 L 3.5 14.5 Z M 15.5 9.5 L 20.5 14.5 M 20.5 9.5 L 15.5 14.5",
+            Icon::Camera => "M 3 8 L 15 8 L 15 18 L 3 18 Z M 15 11.5 L 21 8.5 L 21 17.5 L 15 14.5 M 5.5 5.2 L 8.5 5.2",
+            Icon::Final => "M 3 6 L 21 6 L 21 18 L 3 18 Z M 6.5 6 L 6.5 18 M 17.5 6 L 17.5 18 M 3 10 L 6.5 10 M 3 14 L 6.5 14 M 17.5 10 L 21 10 M 17.5 14 L 21 14",
+            Icon::Key => "M 12 4.5 L 19.5 12 L 12 19.5 L 4.5 12 Z",
+            Icon::Nodes => "M 3 4 L 10 4 L 10 10 L 3 10 Z M 14 14 L 21 14 L 21 20 L 14 20 Z M 10 7 C 16 7 8 17 14 17",
+            Icon::Clock => "O 12 12 8.5 M 12 7 L 12 12 L 15.5 14",
+            Icon::Link => "M 11 7.5 L 13.6 4.9 C 17.5 1 23 6.5 19.1 10.4 L 16.5 13 M 13 16.5 L 10.4 19.1 C 6.5 23 1 17.5 4.9 13.6 L 7.5 11 M 9 15 L 15 9",
+            Icon::Arrow => "F M 6 3 L 6 18.5 L 9.8 15 L 17.5 14.2 Z M 10.5 14.5 L 13.5 21",
+            Icon::After => "M 4 6.5 L 16 6.5 M 13 3.5 L 16 6.5 L 13 9.5 M 4 17.5 L 16 17.5 M 13 14.5 L 16 17.5 L 13 20.5 M 20.5 4 L 20.5 20",
+            Icon::Ripple => "M 14 4 L 18 4 L 18 20 L 14 20 M 13 12 L 4 12 M 7.5 8.5 L 4 12 L 7.5 15.5",
+            Icon::Roll => "M 12 4 L 12 20 M 9 12 L 2.5 12 M 5.5 9 L 2.5 12 L 5.5 15 M 15 12 L 21.5 12 M 18.5 9 L 21.5 12 L 18.5 15",
+            Icon::Stretch => "M 3.5 4 L 3.5 20 M 20.5 4 L 20.5 20 M 6 12 L 18 12 M 9 9 L 6 12 L 9 15 M 15 9 L 18 12 L 15 15",
+            Icon::Razor => "M 5 13 L 15 3.5 L 20 8.5 L 10 18 Z M 8.5 14.5 L 16.5 7 M 3 21 L 21 21",
+            Icon::Slip => "M 8 5 L 5 5 L 5 19 L 8 19 M 16 5 L 19 5 L 19 19 L 16 19 M 8 12 L 16 12 M 10 9.5 L 7.5 12 L 10 14.5 M 14 9.5 L 16.5 12 L 14 14.5",
+            Icon::Slide => "M 8.5 6 L 15.5 6 L 15.5 18 L 8.5 18 Z M 5.5 9 L 2.5 12 L 5.5 15 M 18.5 9 L 21.5 12 L 18.5 15",
+            Icon::Punch => "M 3 5 L 21 5 L 21 19 L 3 19 Z M 10.5 9.5 L 17.5 9.5 L 17.5 15 L 10.5 15 Z",
+            Icon::Magnifier => "O 10.5 10.5 6 M 15 15 L 20.5 20.5",
+            Icon::MarkIn => "M 14.5 4 C 10 4 11.5 11 8 12 C 11.5 13 10 20 14.5 20",
+            Icon::MarkOut => "M 9.5 4 C 14 4 12.5 11 16 12 C 12.5 13 14 20 9.5 20",
+            Icon::Insert => "M 4 15 L 9 15 L 9 20 L 4 20 Z M 15 15 L 20 15 L 20 20 L 15 20 Z M 12 3 L 12 17 M 8.5 13.5 L 12 17 L 15.5 13.5",
+            Icon::Overwrite => "M 3.5 15.5 L 20.5 15.5 L 20.5 20.5 L 3.5 20.5 Z M 12 3 L 12 12.5 M 8.5 9 L 12 12.5 L 15.5 9",
+            Icon::Magnet => "M 5 4 L 9 4 L 9 12.5 C 9 16.8 15 16.8 15 12.5 L 15 4 L 19 4 L 19 12.5 C 19 22.5 5 22.5 5 12.5 Z M 5 8 L 9 8 M 15 8 L 19 8",
+            Icon::Dissolve => "M 3 6 L 21 6 L 21 18 L 3 18 Z M 3 18 L 21 6 M 3 6 L 21 18",
+            Icon::Marker => "F M 7 4 L 17 4 L 17 13 L 12 20 L 7 13 Z",
+            Icon::Text => "M 5 7.5 L 5 5 L 19 5 L 19 7.5 M 12 5 L 12 19.5 M 9 19.5 L 15 19.5",
+            Icon::Mic => "M 9 6 C 9 2.3 15 2.3 15 6 L 15 11.5 C 15 15.2 9 15.2 9 11.5 Z M 5.5 11 C 5.5 19.5 18.5 19.5 18.5 11 M 12 17.5 L 12 21 M 8.5 21 L 15.5 21",
+            Icon::Fit => "M 3.5 5 L 3.5 19 M 20.5 5 L 20.5 19 M 7 12 L 17 12 M 9.5 9.5 L 7 12 L 9.5 14.5 M 14.5 9.5 L 17 12 L 14.5 14.5",
+            Icon::Minus => "M 5 12 L 19 12",
             Icon::Line => "M 5 19 L 19 5 O 5 19 1.6 O 19 5 1.6",
             Icon::Fill => "M 10 3 L 19 12 L 11 20 C 10.5 20.5 9.5 20.5 9 20 L 3.5 14.5 C 3 14 3 13 3.5 12.5 L 11.5 4.5 M 4 13 L 18 13 M 20.5 15.5 C 22 18 22.2 20.5 20.5 20.5 C 18.8 20.5 19 18 20.5 15.5",
             Icon::Picker => "M 14 6 L 18 10 M 12 6.5 L 17.5 12 M 15 7 L 17 5 C 18.5 3.5 20.5 5.5 19 7 L 17 9 M 13.5 8 L 5.5 16 L 4.5 19.5 L 8 18.5 L 16 10.5",
@@ -209,6 +273,15 @@ impl Icon {
         }
         flush(&mut points, false, false);
     }
+}
+
+/// Selects the text of a field that was just opened, so that typing replaces
+/// it.
+pub fn select_all(ctx: &egui::Context, field: egui::Id, len: usize) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+    state.store(ctx, field);
 }
 
 /// Flat square icon button. `on` marks an active toggle or tool.

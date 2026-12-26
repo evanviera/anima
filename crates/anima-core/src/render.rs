@@ -3,9 +3,12 @@
 
 use crate::blend::{over, over_row, BlendMode};
 use crate::color::to_u8;
+use crate::comp;
 use crate::doc::{Layer, Project, Shot};
 use crate::geom::IRect;
 use crate::image::{tile_rect, tiles_in, Image, Px, TileKey, TILE, TILE_LEN, TILE_US};
+use crate::pic::Pic;
+use crate::regions;
 use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,11 +16,11 @@ use std::sync::Arc;
 /// One instruction of the compositing program for a frame. Folders and
 /// clipping are expressed with `Push` / `Pop`, so that the compositors (this
 /// one and the GPU one) only need a stack of canvases.
-#[derive(Clone, Copy, Debug)]
-pub enum Step<'a> {
+#[derive(Clone, Debug)]
+pub enum Step {
     Draw {
         layer: usize,
-        image: &'a Arc<Image>,
+        image: Arc<Image>,
         opacity: f32,
         blend: BlendMode,
         atop: bool,
@@ -35,20 +38,45 @@ pub enum Step<'a> {
     },
 }
 
-/// The compositing program for `frame`. `live` replaces the drawing of one
-/// layer, for a stroke in progress.
-pub fn steps<'a>(layers: &'a [Arc<Layer>], frame: u32, live: Option<(usize, &'a Arc<Image>)>) -> Vec<Step<'a>> {
+/// The compositing program for `frame`. `live` replaces the drawings of some
+/// layers, for a stroke in progress. `colored` is asked for the picture of
+/// layers that colour in lines; see [`colors`].
+pub fn steps(
+    layers: &[Arc<Layer>],
+    frame: u32,
+    live: &[(usize, &Arc<Image>)],
+    colored: &dyn Fn(usize) -> Option<Arc<Image>>,
+) -> Vec<Step> {
+    steps_of(layers, frame, live, colored, &|_| true)
+}
+
+/// The same with only the layers that `keep` lets through. What they are
+/// blended with inside their folders is left out with the others.
+pub fn steps_of(
+    layers: &[Arc<Layer>],
+    frame: u32,
+    live: &[(usize, &Arc<Image>)],
+    colored: &dyn Fn(usize) -> Option<Arc<Image>>,
+    keep: &dyn Fn(usize) -> bool,
+) -> Vec<Step> {
     let depth = layers.iter().map(|l| l.depth).min().unwrap_or(0);
-    let mut p = Program { layers, frame, live, out: Vec::new() };
+    let mut p = Program { layers, frame, live, colored, keep, out: Vec::new() };
     p.run(0..layers.len(), depth);
     p.out
+}
+
+/// Works out coloured in layers on the spot, for [`steps`].
+pub fn colors(layers: &[Arc<Layer>], frame: u32, canvas: IRect) -> impl Fn(usize) -> Option<Arc<Image>> + '_ {
+    move |idx| regions::colored(layers, idx, frame, canvas)
 }
 
 struct Program<'a> {
     layers: &'a [Arc<Layer>],
     frame: u32,
-    live: Option<(usize, &'a Arc<Image>)>,
-    out: Vec<Step<'a>>,
+    live: &'a [(usize, &'a Arc<Image>)],
+    colored: &'a dyn Fn(usize) -> Option<Arc<Image>>,
+    keep: &'a dyn Fn(usize) -> bool,
+    out: Vec<Step>,
 }
 
 impl Program<'_> {
@@ -101,13 +129,15 @@ impl Program<'_> {
         let l = &self.layers[idx];
         let top = self.out.len();
         if !l.folder {
-            let image = match self.live {
-                Some((i, image)) if i == idx => image,
-                _ => match l.resolve(self.frame) {
-                    Some(i) => &l.instances[i].image,
-                    None => return false,
-                },
+            if !(self.keep)(idx) {
+                return false;
+            }
+            let image = match self.live.iter().find(|(i, _)| *i == idx) {
+                _ if l.coloring.is_some() => (self.colored)(idx),
+                Some((_, image)) => Some((*image).clone()),
+                None => l.resolve(self.frame).map(|i| l.instances[i].image.clone()),
             };
+            let Some(image) = image else { return false };
             if image.is_blank() {
                 return false;
             }
@@ -146,8 +176,9 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
     }
     stack[0].fill(paper);
     for step in steps {
-        match *step {
+        match step {
             Step::Draw { image, opacity, blend, atop, .. } => {
+                let (opacity, blend, atop) = (*opacity, *blend, *atop);
                 let Some(t) = image.tile(key) else { continue };
                 over_row(&mut stack[sp], t.px(), opacity, blend, atop);
                 if blend == BlendMode::Erase && floor[sp][3] > 0.0 {
@@ -157,7 +188,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
                     }
                 }
             }
-            Step::Push { copy } => {
+            &Step::Push { copy } => {
                 sp += 1;
                 if stack.len() == sp {
                     stack.push(vec![[0.0; 4]; TILE_LEN]);
@@ -170,7 +201,7 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
                 }
                 floor.push(if copy { floor[sp - 1] } else { [0.0; 4] });
             }
-            Step::Pop { opacity, blend, atop } => {
+            &Step::Pop { opacity, blend, atop } => {
                 let (low, top) = stack.split_at_mut(sp);
                 let base = floor[sp - 1];
                 for (d, s) in low[sp - 1].iter_mut().zip(&top[0]) {
@@ -194,13 +225,13 @@ fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canva
 
 /// Flattens one frame to premultiplied pixels of canvas size.
 pub fn compose(project: &Project, shot: &Shot, frame: u32, background: bool) -> Vec<Px> {
-    let steps = steps(&shot.layers, frame, None);
+    let steps = steps(&shot.layers, frame, &[], &colors(&shot.layers, frame, project.canvas()));
     flatten(&steps, project.canvas(), project.background.filter(|_| background))
 }
 
 /// Colour of a single pixel.
 pub fn sample(steps: &[Step], x: i32, y: i32, paper: Option<[u8; 3]>) -> Px {
-    let paper = paper.map_or([0.0; 4], |c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0]);
+    let paper = paper_rgba(paper);
     let key = (x.div_euclid(TILE), y.div_euclid(TILE));
     let mut stack = Vec::new();
     if run_tile(steps, key, paper, &mut stack) {
@@ -210,25 +241,48 @@ pub fn sample(steps: &[Step], x: i32, y: i32, paper: Option<[u8; 3]>) -> Px {
     }
 }
 
-/// Runs a compositing program over the canvas.
-pub fn flatten(steps: &[Step], canvas: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
-    let paper = match paper {
+/// Paper colour as the compositors use it.
+pub fn paper_rgba(paper: Option<[u8; 3]>) -> [f32; 4] {
+    match paper {
         Some(c) => [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0],
         None => [0.0; 4],
-    };
-    let w = canvas.width() as usize;
-    let mut out = vec![paper.map(to_u8); canvas.area()];
-    out.par_chunks_mut(w * TILE_US).enumerate().for_each(|(band, rows)| {
+    }
+}
+
+/// Runs a compositing program over an area.
+pub fn flatten(steps: &[Step], area: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
+    let paper = paper_rgba(paper);
+    let w = area.width() as usize;
+    let mut out = vec![paper.map(to_u8); area.area()];
+    if out.is_empty() {
+        return out;
+    }
+    // Bands of tiles: the first one may be cut off at its top.
+    let top = area.y0.rem_euclid(TILE) as usize;
+    let mut bands = Vec::new();
+    let mut rest = &mut out[..];
+    let mut y = area.y0;
+    while !rest.is_empty() {
+        let h = if y == area.y0 { TILE_US - top } else { TILE_US }.min(rest.len() / w);
+        let (band, more) = rest.split_at_mut(h * w);
+        bands.push((y, band));
+        rest = more;
+        y += h as i32;
+    }
+    bands.into_par_iter().for_each(|(y0, rows)| {
         let mut stack = Vec::new();
-        let h = rows.len() / w;
-        for tx in 0..w.div_ceil(TILE_US) {
-            if !run_tile(steps, (tx as i32, band as i32), paper, &mut stack) {
+        let band = IRect::new(area.x0, y0, area.x1, y0 + (rows.len() / w) as i32);
+        for key in tiles_in(band) {
+            if !run_tile(steps, key, paper, &mut stack) {
                 continue;
             }
-            let n = TILE_US.min(w - tx * TILE_US);
-            for y in 0..h {
-                let d = y * w + tx * TILE_US;
-                for (o, a) in rows[d..d + n].iter_mut().zip(&stack[0][y * TILE_US..]) {
+            let t = tile_rect(key);
+            let r = t.intersect(&band);
+            let n = r.width() as usize;
+            for y in r.y0..r.y1 {
+                let d = (y - y0) as usize * w + (r.x0 - area.x0) as usize;
+                let s = ((y - t.y0) * TILE + r.x0 - t.x0) as usize;
+                for (o, a) in rows[d..d + n].iter_mut().zip(&stack[0][s..s + n]) {
                     *o = a.map(to_u8);
                 }
             }
@@ -237,21 +291,88 @@ pub fn flatten(steps: &[Step], canvas: IRect, paper: Option<[u8; 3]>) -> Vec<Px>
     out
 }
 
+/// Bounds of all tiles a program draws.
+pub fn painted(steps: &[Step]) -> IRect {
+    steps.iter().fold(IRect::new(0, 0, 0, 0), |r, s| match s {
+        Step::Draw { image, .. } => r.union(&image.tile_bounds()),
+        _ => r,
+    })
+}
+
+/// Runs a compositing program over all tiles that touch `area`, reduced
+/// `2^level` times. Pixel `(0, 0)` of the result covers the first `2^level`
+/// pixels in each direction.
+pub(crate) fn flatten_reduced(steps: &[Step], area: IRect, level: u32, paper: [f32; 4]) -> Pic {
+    if area.is_empty() {
+        return Pic::new(IRect::new(0, 0, 0, 0));
+    }
+    let size = TILE_US >> level;
+    let (a, b) = (tiles_in(area).next().unwrap(), tiles_in(area).last().unwrap());
+    let tiles = IRect::new(a.0, a.1, b.0 + 1, b.1 + 1);
+    let s = size as i32;
+    let mut out = Pic::filled(IRect::new(tiles.x0 * s, tiles.y0 * s, tiles.x1 * s, tiles.y1 * s), paper);
+    let w = out.width();
+    out.px.par_chunks_mut(w * size).enumerate().for_each(|(band, rows)| {
+        let mut stack = Vec::new();
+        for tx in 0..tiles.width() {
+            if !run_tile(steps, (tiles.x0 + tx, tiles.y0 + band as i32), paper, &mut stack) {
+                continue;
+            }
+            let top = &mut stack[0];
+            for l in 0..level {
+                halve(top, TILE_US >> l);
+            }
+            for y in 0..size {
+                let d = y * w + tx as usize * size;
+                rows[d..d + size].copy_from_slice(&top[y * size..(y + 1) * size]);
+            }
+        }
+    });
+    out
+}
+
+/// Averages a square of `n` x `n` pixels to half its size, in place.
+fn halve(px: &mut [[f32; 4]], n: usize) {
+    let h = n / 2;
+    for y in 0..h {
+        for x in 0..h {
+            let at = y * 2 * n + x * 2;
+            let (a, b, c, d) = (px[at], px[at + 1], px[at + n], px[at + n + 1]);
+            px[y * h + x] = std::array::from_fn(|i| (a[i] + b[i] + c[i] + d[i]) * 0.25);
+        }
+    }
+}
+
 /// Flattens a compositing program into a new drawing, including anything
 /// outside the canvas.
 pub fn flatten_image(steps: &[Step]) -> Image {
-    let area = steps.iter().fold(IRect::new(0, 0, 0, 0), |r, s| match s {
-        Step::Draw { image, .. } => r.union(&image.tile_bounds()),
-        _ => r,
-    });
     let mut out = Image::new();
-    out.update_tiles(area, |key, px| {
+    out.update_tiles(painted(steps), |key, px| {
         let mut stack = Vec::new();
         if run_tile(steps, key, [0.0; 4], &mut stack) {
             px.iter_mut().zip(&stack[0]).for_each(|(p, a)| *p = a.map(to_u8));
         }
     });
     out
+}
+
+/// The part of the paper for the thumbnail of a drawing: the canvas, or more
+/// if most of the drawing is somewhere else.
+pub fn thumbnail_area(image: &Image, canvas: IRect) -> IRect {
+    let tiles = image.tile_bounds();
+    if tiles.intersect(&canvas).area() * 2 >= tiles.area() {
+        return canvas;
+    }
+    let all = image.content_bounds();
+    if all.intersect(&canvas).area() * 2 >= all.area() {
+        return canvas;
+    }
+    // In the proportions of the canvas, or it would look squashed.
+    let all = all.union(&canvas);
+    let k = (all.width() as f32 / canvas.width() as f32).max(all.height() as f32 / canvas.height() as f32);
+    let (w, h) = ((canvas.width() as f32 * k).ceil() as i32, (canvas.height() as f32 * k).ceil() as i32);
+    let (x, y) = ((all.x0 + all.x1 - w) / 2, (all.y0 + all.y1 - h) / 2);
+    IRect::new(x, y, x + w, y + h)
 }
 
 /// Box-filtered reduction of a drawing's `canvas` area to `tw` x `th`.
@@ -294,8 +415,14 @@ pub fn thumbnail(image: &Image, canvas: IRect, tw: usize, th: usize) -> Vec<Px> 
         .collect()
 }
 
-/// Thumbnail of a whole composited frame.
+/// Thumbnail of a whole finished frame.
 pub fn shot_thumbnail(project: &Project, shot: &Shot, frame: u32, tw: usize, th: usize) -> Vec<Px> {
+    if !comp::is_plain(project, shot) {
+        let scale = 2.0 * (tw as f32 / project.width as f32).max(th as f32 / project.height as f32);
+        let scene = comp::Scene { scale: scale.min(1.0), ..comp::Scene::new(project, shot, frame) };
+        let pic = comp::picture(&scene).expect("nobody can cancel it");
+        return thumbnail(&Image::from_pixels(pic.rect, &pic.to_px()), pic.rect, tw, th);
+    }
     let img = Image::from_pixels(project.canvas(), &compose(project, shot, frame, true));
     thumbnail(&img, project.canvas(), tw, th)
 }
@@ -338,6 +465,15 @@ mod tests {
         assert_eq!(t[3], [0; 4]);
         let t = thumbnail(&img, IRect::from_size(101, 2), 202, 2);
         assert_eq!((t[199], t[200]), ([0, 0, 0, 255], [0; 4]));
+    }
+
+    #[test]
+    fn thumbnails_show_drawings_off_the_canvas() {
+        let canvas = IRect::from_size(200, 100);
+        let area = |r: IRect| thumbnail_area(&solid([0, 0, 0, 255], r), canvas);
+        assert_eq!(area(IRect::new(-10, 0, 100, 100)), canvas);
+        assert_eq!(area(IRect::new(190, 10, 230, 90)), IRect::new(0, -7, 230, 108));
+        assert_eq!(thumbnail_area(&Image::default(), canvas), canvas);
     }
 
     fn paint(name: &str, c: Px, r: IRect) -> Layer {
@@ -418,8 +554,8 @@ mod tests {
     #[test]
     fn live_drawing_replaces_the_stored_one() {
         let l = vec![Arc::new(Layer::new("a"))];
-        assert!(steps(&l, 0, None).is_empty());
+        assert!(steps(&l, 0, &[], &|_| None).is_empty());
         let img = solid(RED, span(0, 5));
-        assert_eq!(steps(&l, 0, Some((0, &img))).len(), 1);
+        assert_eq!(steps(&l, 0, &[(0, &img)], &|_| None).len(), 1);
     }
 }

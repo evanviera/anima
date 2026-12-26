@@ -1,14 +1,15 @@
 //! Brush presets. The parameter set follows Photoshop's brush panel, so
 //! imported `.abr` presets map onto it one to one.
 
+mod direct;
 mod presets;
 mod stamp;
 mod stroke;
 mod tip;
 
 pub use presets::builtin;
-pub use stroke::{InputSample, Stroke, StrokeMode, StrokeParams};
-pub use tip::{Pattern, TipBitmap};
+pub use stroke::{InputSample, Path, Stroke, StrokeMode, StrokeParams};
+pub use tip::{Pattern, Picture, TipBitmap};
 
 use crate::geom::IRect;
 use crate::image::Image;
@@ -251,6 +252,12 @@ pub struct Brush {
     pub airbrush: bool,
     /// Stroke stabiliser strength, 0..=1.
     pub smoothing: f32,
+    /// For brushes made from a drawing: its colours. The tip has its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Arc<Picture>>,
+    /// Paint with the picture's colours instead of the current one.
+    #[serde(default)]
+    pub own_colors: bool,
 }
 
 impl Brush {
@@ -274,7 +281,38 @@ impl Brush {
             wet_edges: false,
             airbrush: false,
             smoothing: 0.1,
+            picture: None,
+            own_colors: false,
         }
+    }
+
+    /// A brush that looks like (part of) a drawing. None if there is nothing.
+    pub fn from_drawing(name: &str, image: &Image) -> Option<Self> {
+        let r = image.content_bounds();
+        if r.is_empty() {
+            return None;
+        }
+        let picture = Picture::new(r.width() as usize, r.height() as usize, image.read_rect(r)).within(2048);
+        let tip = TipBitmap::new(picture.width(), picture.height(), picture.px().iter().map(|p| p[3]).collect());
+        // Dabs follow each other as closely as for other brushes, unless the
+        // picture has colours of its own: then each one should be readable.
+        let colored = picture.is_colored();
+        let spacing = if colored { 1.0 } else { 0.1 };
+        let shape = Shape::sampled(Arc::new(tip), r.width().max(r.height()) as f32, spacing);
+        let smoothing = 0.0;
+        Some(Brush { picture: Some(Arc::new(picture)), own_colors: colored, smoothing, ..Self::new(name, "", shape) })
+    }
+
+    pub(crate) fn stamps_picture(&self) -> bool {
+        self.own_colors && self.picture.is_some()
+    }
+
+    /// A finger for smudging.
+    pub fn smudge() -> Self {
+        let mut b = Self::new("Smudge", "", Shape::round(40.0, 0.4, 0.06));
+        b.flow = 0.6;
+        b.flow_dynamics = Dynamic::pressure(0.5);
+        b
     }
 
     /// Changes the size, keeping the dual brush in proportion.

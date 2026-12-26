@@ -2,11 +2,19 @@
 //!
 //! * [`image`]   sparse copy-on-write tiled bitmaps
 //! * [`doc`]     project / shot / layer / instance model and timeline edits
+//! * [`preset`]  set-ups for new layers
+//! * [`timing`]  repeating, stretching and following the timing of others
 //! * [`brush`]   brush presets and the stroke engine
 //! * [`abr`]     Photoshop brushes (`.abr`)
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
+//! * [`camera`]  the 2D camera of a shot, and [`keyed`] values in general
+//! * [`pic`]     floating point pictures: resampling and blurs
+//! * [`comp`]    the node compositor
+//! * [`regions`] colouring in between lines from rough strokes
+//! * [`sound`]   sound files and mixing
+//! * [`film`]    the edit: shots, sounds and more cut together on tracks
 //! * [`file`]    the `.anima` project format
 //!
 //! The whole document is structurally shared through `Arc`s, so cloning a
@@ -15,26 +23,39 @@
 
 pub mod abr;
 mod adobe;
+pub mod api;
 pub mod blend;
 pub mod brush;
+pub mod camera;
 pub mod color;
+pub mod comp;
 pub mod doc;
 pub mod export;
 pub mod file;
 pub mod fill;
+pub mod film;
 pub mod geom;
 pub mod history;
 pub mod image;
+pub mod keyed;
 pub mod mask;
+pub mod pic;
+pub mod preset;
 pub mod psd;
+pub mod recolor;
+pub mod regions;
 pub mod render;
+pub mod sound;
+pub mod stack;
+pub mod timing;
 pub mod transform;
 pub mod tvpaint;
 
 pub use blend::BlendMode;
 pub use brush::{Brush, InputSample, Stroke, StrokeMode, StrokeParams};
-pub use doc::{Behavior, Instance, Layer, Project, Shot};
+pub use doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot};
 pub use geom::IRect;
 pub use history::History;
 pub use image::{Image, Px, Tile, TILE};
 pub use mask::Mask;
+pub use timing::Timing;

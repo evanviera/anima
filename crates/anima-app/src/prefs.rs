@@ -1,5 +1,8 @@
 //! Settings that survive a restart.
 
+use crate::keys::KeyPrefs;
+use crate::presets::Presets;
+use anima_core::Mark;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -30,30 +33,114 @@ pub fn write_safely(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Which drawings the light table and flipping go by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Which {
+    #[default]
+    All,
+    Breakdowns,
+    Keys,
+}
+
+impl Which {
+    pub const ALL: [Which; 3] = [Which::All, Which::Breakdowns, Which::Keys];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Which::All => "All drawings",
+            Which::Breakdowns => "Keys and breakdowns",
+            Which::Keys => "Keys only",
+        }
+    }
+
+    pub fn includes(self, m: Mark) -> bool {
+        match self {
+            Which::All => true,
+            Which::Breakdowns => matches!(m, Mark::Key | Mark::Breakdown),
+            Which::Keys => m == Mark::Key,
+        }
+    }
+}
+
+/// How many neighbours on each side the light table can show.
+pub const LEVELS: usize = 8;
+
+/// What the light table shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Table {
+    /// Opacity of the neighbours, nearest first; 0 is off.
+    pub before: [f32; LEVELS],
+    pub after: [f32; LEVELS],
+    pub which: Which,
+    /// Colour the neighbours instead of showing them as drawn.
+    pub tint: bool,
+    /// On top of everything instead of under the drawing.
+    pub in_front: bool,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Table::fading(1, 1, 0.35)
+    }
+}
+
+impl Table {
+    /// The nearest drawing at full strength, the others weaker and weaker.
+    fn fading(before: usize, after: usize, strength: f32) -> Table {
+        let side =
+            |n: usize| std::array::from_fn(|i| if i < n { strength * (1.0 - i as f32 / n as f32 * 0.8) } else { 0.0 });
+        Table { before: side(before), after: side(after), which: Which::All, tint: true, in_front: false }
+    }
+
+    pub fn presets() -> Vec<(&'static str, Table)> {
+        vec![
+            ("One before, one after", Table::fading(1, 1, 0.35)),
+            ("Three before", Table::fading(3, 0, 0.45)),
+            ("Two before, two after", Table::fading(2, 2, 0.4)),
+            ("Nearest keys", Table { which: Which::Keys, ..Table::fading(1, 1, 0.45) }),
+            ("Keys and breakdowns", Table { which: Which::Breakdowns, ..Table::fading(2, 2, 0.4) }),
+            ("As drawn", Table { tint: false, ..Table::fading(1, 1, 0.5) }),
+        ]
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Onion {
     pub on: bool,
-    pub prev: u32,
-    pub next: u32,
-    pub opacity: f32,
-    /// Colour the neighbours instead of showing them as drawn.
-    pub tint: bool,
+    pub table: Table,
     pub prev_color: [u8; 3],
     pub next_color: [u8; 3],
+    /// Set-ups saved by the user.
+    pub saved: Vec<(String, Table)>,
 }
 
 impl Default for Onion {
     fn default() -> Self {
         Onion {
             on: false,
-            prev: 1,
-            next: 1,
-            opacity: 0.35,
-            tint: true,
+            table: Table::default(),
             prev_color: [224, 60, 50],
             next_color: [40, 150, 90],
+            saved: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Flip {
+    pub which: Which,
+    /// Return to the drawing one started from.
+    pub back: bool,
+    /// Drawings on each side for the quick preview.
+    pub around: u32,
+}
+
+impl Default for Flip {
+    fn default() -> Self {
+        Flip { which: Which::All, back: true, around: 2 }
     }
 }
 
@@ -76,6 +163,24 @@ impl Default for Fill {
     }
 }
 
+/// Which lines are rough ones.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rough {
+    /// Only `color`. Otherwise everything that is not dark.
+    pub one: bool,
+    pub color: [u8; 3],
+    pub tolerance: f32,
+    /// The eraser leaves everything else alone.
+    pub erase: bool,
+}
+
+impl Default for Rough {
+    fn default() -> Self {
+        Rough { one: false, color: [90, 130, 220], tolerance: 0.15, erase: false }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewProject {
@@ -91,15 +196,29 @@ impl Default for NewProject {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Structure {
+    Follow,
+    Lock,
+    Free,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub film: crate::film::FilmPrefs,
     pub recent: Vec<PathBuf>,
     pub palette: Vec<[u8; 3]>,
     pub fg: [f32; 3],
     pub bg: [f32; 3],
+    pub keys: KeyPrefs,
+    /// The wheel changes the brush; with Ctrl it zooms.
+    pub wheel_resizes: bool,
     pub onion: Onion,
+    pub flip: Flip,
     pub fill: Fill,
+    pub rough: Rough,
+    pub layers: Presets,
     pub new: NewProject,
     /// Drawing where there is no drawing makes one.
     pub auto_create: bool,
@@ -107,33 +226,51 @@ pub struct Prefs {
     pub auto_break: bool,
     /// New drawings start with this exposure.
     pub exposure: u32,
+    /// Pasting and dropping drawings replaces what is there.
+    pub overwrite: bool,
+    /// Who decides about the timing of a duplicated structure.
+    pub structure: Structure,
     pub loop_playback: bool,
     pub play_project: bool,
+    /// Hear the sound while dragging the playhead.
+    pub scrub_sound: bool,
     pub show_shots: bool,
     /// Minutes between recovery saves.
     pub autosave: f32,
     /// Turned off by people whose tablet driver misreports pressure.
     pub pen_pressure: bool,
+    /// AI apps on this computer may work with the project.
+    pub ai: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
+            film: Default::default(),
             recent: Vec::new(),
             palette: Vec::new(),
             fg: [0.1, 0.1, 0.11],
             bg: [1.0; 3],
+            keys: KeyPrefs::default(),
+            wheel_resizes: false,
             onion: Onion::default(),
+            flip: Flip::default(),
             fill: Fill::default(),
+            rough: Rough::default(),
+            layers: Presets::default(),
             new: NewProject::default(),
             auto_create: true,
             auto_break: false,
             exposure: 1,
+            overwrite: false,
+            structure: Structure::Follow,
             loop_playback: true,
             play_project: false,
+            scrub_sound: true,
             show_shots: true,
             autosave: 3.0,
             pen_pressure: true,
+            ai: false,
         }
     }
 }
