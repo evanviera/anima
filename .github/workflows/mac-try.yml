@@ -55,6 +55,30 @@ jobs:
           sleep 4; shot asked2; alive "quit from outside with unsaved work"; ls -R home || true
           kill $pid 2>/dev/null || true
           cat log1.txt log2.txt | grep -v "^canvas" | tail -40
+      - name: The key script
+        if: always()
+        run: |
+          mkdir -p shots bin; T=$PWD/keytest; mkdir -p $T; export T
+          hdiutil create -size 20m -fs HFS+ -volname "App Signing" -quiet k.dmg && hdiutil attach -quiet k.dmg
+          mkdir "/Volumes/App Signing/locked"; chmod 000 "/Volumes/App Signing/locked"
+          cat > bin/gh <<'GH'
+          #!/bin/bash
+          case "$1 $2" in
+            "secret list") cat "$T/secrets" 2>/dev/null; exit 0 ;;
+            "secret set") cat > "$T/set"; echo "$3 now" > "$T/secrets" ;;
+          esac
+          GH
+          chmod +x bin/gh; export PATH=$PWD/bin:$PATH
+          /bin/bash --version | head -1
+          (/bin/bash scripts/make-update-key.sh > key1.txt 2>&1; echo "exit $?" >> key1.txt) &
+          sleep 6; screencapture -x shots/key.png
+          osascript -e 'tell application "System Events" to key code 36' || echo "no key"; sleep 4
+          screencapture -x shots/key2.png
+          cat key1.txt; ls -la "/Volumes/App Signing"
+          echo "--- again"; (/bin/bash scripts/make-update-key.sh; echo "exit $?") & sleep 5
+          cmp <(grep -v '^#' "/Volumes/App Signing/Anima update key.txt" | tr -d '\n') $T/set && echo "the key arrived"
+          ANIMA_UPDATE_KEY=$(cat $T/set) scripts/sign-update.sh public | wc -c
+          killall osascript || true
       - name: Pictures
         if: always()
         run: |
