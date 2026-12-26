@@ -6,14 +6,21 @@
 //! the same on one layer or fifty, at HD or 4K.
 
 mod atlas;
+mod frames;
+mod plan;
 
 use anima_core::geom::Affine;
-use anima_core::image::{tile_rect, TileKey};
 use anima_core::render::Step;
 use anima_core::{BlendMode, IRect, Image, Px};
-use atlas::{Atlas, Slot};
+use atlas::Atlas;
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui_wgpu, wgpu};
+use frames::Frames;
+pub use frames::Kept;
+pub use plan::needed;
+use plan::{Inst, Pipe, Plan, Source, Start};
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -96,6 +103,31 @@ pub struct Job {
     pub retired: Vec<u64>,
 }
 
+impl Job {
+    /// Tells pictures apart that look different, seen through `view` on
+    /// `size` pixels.
+    pub fn key(&self, view: &ViewUniform, size: (u32, u32)) -> u64 {
+        let mut h = DefaultHasher::new();
+        let corners = |r: IRect| (r.x0, r.y0, r.x1, r.y1);
+        (corners(self.area), corners(self.sheet), size, self.paper.map(f32::to_bits)).hash(&mut h);
+        bytemuck::bytes_of(view).hash(&mut h);
+        for op in &self.ops {
+            match op {
+                Op::Draw(d) => {
+                    (d.image.rev(), d.opacity.to_bits(), d.blend.index(), d.atop).hash(&mut h);
+                    d.tint.map(f32::to_bits).hash(&mut h);
+                }
+                Op::Push { copy, place } => {
+                    let place = place.map(|m| [m.a, m.b, m.c, m.d, m.e, m.f].map(f32::to_bits));
+                    (1, copy, place).hash(&mut h);
+                }
+                Op::Pop { opacity, blend, atop } => (2, opacity.to_bits(), blend.index(), atop).hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+}
+
 /// See the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -124,35 +156,6 @@ pub fn corners(r: IRect) -> [f32; 4] {
     [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32)
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Inst {
-    dst: [f32; 2],
-    src: [f32; 2],
-    size: [f32; 2],
-    tint: [f32; 4],
-    opacity: f32,
-    mode: u32,
-    /// From the canvas to a source that is moved.
-    back: [f32; 6],
-}
-
-/// What was done for one op, to compare with the next frame.
-#[derive(Clone, PartialEq)]
-struct Done {
-    /// Everything about the op except its tiles.
-    params: (u8, f32, BlendMode, bool, [f32; 4]),
-    /// Where it takes what comes next.
-    place: Option<Affine>,
-    tiles: Vec<(TileKey, u64)>,
-}
-
-impl Done {
-    fn is_draw(&self) -> bool {
-        self.params.0 == 0
-    }
-}
-
 /// A canvas-sized texture that can be drawn to and sampled.
 struct Level {
     texture: wgpu::Texture,
@@ -162,7 +165,7 @@ struct Level {
 
 struct Target {
     area: IRect,
-    /// The canvas itself, then one more per open folder.
+    /// The canvas itself, and more for folders.
     levels: Vec<Level>,
     /// A copy of each level for blend modes to read, once one needs it. One
     /// would be enough if all drivers kept the order of copies and draws;
@@ -182,52 +185,6 @@ struct Preview {
     nothing: wgpu::Texture,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pipe {
-    /// Premultiplied "over", done by the blend unit.
-    Normal,
-    /// The same, limited to where there is paint.
-    Atop,
-    /// Cross-fade by a constant.
-    Fade,
-    /// Everything else, computed in the shader from a copy of the target.
-    Blend,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    Page(u32),
-    Level(usize),
-}
-
-struct Draw {
-    pipe: Pipe,
-    source: Source,
-    range: std::ops::Range<u32>,
-    fade: f32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Start {
-    /// First pass: fill the dirty area with paper.
-    Paper,
-    /// An empty folder canvas.
-    Clear,
-    /// Copy the parent canvas first.
-    CopyParent,
-    /// Copy this canvas to the backdrop first, for a `Blend` draw.
-    CopyBackdrop,
-    Load,
-}
-
-struct Pass {
-    start: Start,
-    level: usize,
-    /// The part of this level that is worked on.
-    dirty: IRect,
-    draws: Vec<Draw>,
-}
-
 /// What the last frame took. Only the tests look at it.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -236,6 +193,43 @@ pub struct Stats {
     pub tiles_drawn: usize,
     pub dirty: usize,
     pub cache_bytes: usize,
+    /// Pixels that are drawn, over and over for layers on top of each other.
+    pub filled: usize,
+    /// Pixels that are copied from one canvas to another.
+    pub copied: usize,
+    pub passes: usize,
+    pub seconds: f32,
+}
+
+/// With `ANIMA_STATS=1`, says how much work the pictures were.
+struct Report(Vec<Stats>, std::time::Instant);
+
+impl Report {
+    fn add(&mut self, s: Stats) {
+        self.0.push(s);
+        let n = self.0.len();
+        if n < 120 && self.1.elapsed().as_secs() < 4 {
+            return;
+        }
+        self.1 = std::time::Instant::now();
+        let of = |f: &dyn Fn(&Stats) -> f32| {
+            let mut all: Vec<f32> = self.0.iter().map(f).collect();
+            all.sort_by(f32::total_cmp);
+            (all.iter().sum::<f32>() / n as f32, all[n - 1])
+        };
+        let megapixels = |v: usize| v as f32 / 1e6;
+        let ms = of(&|s| s.seconds * 1000.0);
+        let new = self.0.iter().filter(|s| s.dirty > 0).count();
+        let (up, fill) = (of(&|s| s.uploads as f32 / 16.0), of(&|s| megapixels(s.filled)));
+        let (copy, passes) = (of(&|s| megapixels(s.copied)), of(&|s| s.passes as f32));
+        eprintln!(
+            "canvas, {new} of {n} new: {:.2} ms, worst {:.2}; upload {:.1} MB, worst {:.1}; draw {:.1} Mpx, worst {:.1}; \
+             copy {:.1} Mpx, worst {:.1}; {:.1} passes, worst {:.0}; cache {} MB",
+            ms.0, ms.1, up.0, up.1, fill.0, fill.1, copy.0, copy.1, passes.0, passes.1,
+            s.cache_bytes >> 20,
+        );
+        self.0.clear();
+    }
 }
 
 pub struct CanvasGpu {
@@ -249,10 +243,10 @@ pub struct CanvasGpu {
     view_uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     instances: wgpu::Buffer,
-    normal: wgpu::RenderPipeline,
-    atop: wgpu::RenderPipeline,
-    fade: wgpu::RenderPipeline,
-    blend: wgpu::RenderPipeline,
+    /// By [`Pipe`].
+    pipes: [wgpu::RenderPipeline; Pipe::COUNT],
+    /// For tiles that need no texture.
+    nothing: wgpu::BindGroup,
     fill: wgpu::RenderPipeline,
     show: wgpu::RenderPipeline,
     show_final: wgpu::RenderPipeline,
@@ -260,8 +254,16 @@ pub struct CanvasGpu {
     linear_target: bool,
     target: Option<Target>,
     preview: Preview,
-    last: Option<([f32; 4], IRect, Vec<Done>)>,
+    show_kept: wgpu::RenderPipeline,
+    frames: Frames,
+    /// The one that is on screen.
+    kept: Option<u64>,
+    screen: wgpu::TextureFormat,
+    last: Option<([f32; 4], IRect, Vec<Op>)>,
+    /// Drawings that are known to be in the atlas.
+    warm: HashSet<u64>,
     pub stats: Stats,
+    report: Option<Report>,
 }
 
 pub fn texture_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
@@ -300,8 +302,9 @@ fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsag
 }
 
 impl CanvasGpu {
-    pub fn new(device: &wgpu::Device, screen: wgpu::TextureFormat, budget_bytes: usize) -> Self {
-        let atlas = Atlas::new(device, budget_bytes);
+    /// The budgets are in bytes, for drawings and for frames that are played.
+    pub fn new(device: &wgpu::Device, screen: wgpu::TextureFormat, budget: usize, frames: usize) -> Self {
+        let atlas = Atlas::new(device, budget);
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
@@ -383,29 +386,47 @@ impl CanvasGpu {
             dst_factor,
             operation: wgpu::BlendOperation::Add,
         };
-        let within = Some(wgpu::BlendState {
-            color: factors(F::DstAlpha, F::OneMinusSrcAlpha),
-            alpha: factors(F::Zero, F::One),
-        });
+        let state = |color, alpha| Some(wgpu::BlendState { color, alpha });
         let mix = factors(F::Constant, F::OneMinusConstant);
-        let mix = Some(wgpu::BlendState { color: mix, alpha: mix });
-        let groups = [Some(&canvas_layout), Some(atlas.layout())];
-        let normal = pipeline("tiles", &composite, ("vs_tile", "fs_normal"), &tile_buffers, &groups, FORMAT, over);
-        let atop =
-            pipeline("clipped tiles", &composite, ("vs_tile", "fs_normal"), &tile_buffers, &groups, FORMAT, within);
-        let fade = pipeline("fade", &composite, ("vs_tile", "fs_copy"), &tile_buffers, &groups, FORMAT, mix);
+        let keep = factors(F::Zero, F::One);
+        let below = factors(F::Zero, F::OneMinusSrcAlpha);
         let groups = [Some(&canvas_layout), Some(atlas.layout()), Some(&backdrop_layout)];
-        let blend = pipeline("blend tiles", &composite, ("vs_tile", "fs_blend"), &tile_buffers, &groups, FORMAT, None);
+        // See the formulas in blend.rs.
+        let pipes = Pipe::ALL.map(|p| {
+            let (shader, blend) = match p {
+                Pipe::Normal => ("fs_normal", over),
+                Pipe::Atop => ("fs_normal", state(factors(F::DstAlpha, F::OneMinusSrcAlpha), keep)),
+                Pipe::Multiply => ("fs_normal", state(factors(F::Dst, F::OneMinusSrcAlpha), keep)),
+                Pipe::Screen => {
+                    ("fs_normal", state(factors(F::One, F::OneMinusSrc), factors(F::One, F::OneMinusSrcAlpha)))
+                }
+                Pipe::ScreenAtop => ("fs_normal", state(factors(F::DstAlpha, F::OneMinusSrc), keep)),
+                Pipe::Remove => ("fs_normal", state(below, below)),
+                Pipe::Fade => ("fs_copy", state(mix, mix)),
+                Pipe::Blend => ("fs_blend", None),
+            };
+            let groups = if p == Pipe::Blend { &groups[..] } else { &groups[..2] };
+            pipeline("tiles", &composite, ("vs_tile", shader), &tile_buffers, groups, FORMAT, blend)
+        });
         let groups = [Some(&canvas_layout), Some(&canvas_layout)];
         let fill = pipeline("paper", &composite, ("vs_fill", "fs_fill"), &[], &groups, FORMAT, None);
         let show = pipeline("view", &view, ("vs", "fs"), &[], &[Some(&view_layout)], screen, None);
         let groups = [Some(&view_layout), Some(&final_layout)];
         let show_final = pipeline("finished", &view, ("vs_final", "fs_final"), &[], &groups, screen, None);
+        let show_kept = pipeline("kept", &view, ("vs_kept", "fs_kept"), &[], &groups, screen, None);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
+        });
+        let nothing = texture(device, "nothing", (1, 1));
+        let view = nothing.create_view(&Default::default());
+        let entry = wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) };
+        let nothing = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nothing"),
+            layout: atlas.layout(),
+            entries: &[entry],
         });
         Self {
             instances: buffer(device, "tiles", 4096 * size_of::<Inst>() as u64, wgpu::BufferUsages::VERTEX),
@@ -418,10 +439,8 @@ impl CanvasGpu {
             clear_bind,
             view_uniform,
             sampler,
-            normal,
-            atop,
-            fade,
-            blend,
+            pipes,
+            nothing,
             fill,
             show,
             show_final,
@@ -429,8 +448,14 @@ impl CanvasGpu {
             linear_target: screen.is_srgb(),
             target: None,
             preview: Preview { before: None, finished: None, bind: None, nothing: texture(device, "nothing", (1, 1)) },
+            show_kept,
+            frames: Frames::new(frames),
+            kept: None,
+            screen,
             last: None,
+            warm: HashSet::new(),
             stats: Stats::default(),
+            report: std::env::var_os("ANIMA_STATS").map(|_| Report(Vec::new(), std::time::Instant::now())),
         }
     }
 
@@ -451,15 +476,7 @@ impl CanvasGpu {
         }
         self.last = None;
         let canvas = self.level(device, area);
-        let view_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("view"),
-            layout: &self.view_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.view_uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&canvas.view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
+        let view_bind = self.view_bind(device, &self.view_uniform, &canvas);
         let size = [area.width() as f32, area.height() as f32, 0.0, 0.0];
         queue.write_buffer(&self.canvas_uniform, 0, bytemuck::bytes_of(&size));
         self.target = Some(Target { area, levels: vec![canvas], backdrops: vec![None], view_bind });
@@ -505,15 +522,7 @@ impl CanvasGpu {
         if let (None, Some((_, finished))) = (&p.bind, &p.finished) {
             let views =
                 [finished, p.before.as_ref().map_or(&p.nothing, |b| &b.2)].map(|t| t.create_view(&Default::default()));
-            let entry = |binding: u32| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::TextureView(&views[binding as usize]),
-            };
-            p.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("finished"),
-                layout: &self.final_layout,
-                entries: &[entry(0), entry(1)],
-            }));
+            p.bind = Some(pair(device, &self.final_layout, &views[0], &views[1]));
         }
     }
 
@@ -533,55 +542,48 @@ impl CanvasGpu {
         self.atlas.begin();
         job.retired.iter().for_each(|id| self.atlas.release(*id));
 
-        let canvas = job.area;
-        let now: Vec<Done> = job
-            .ops
-            .iter()
-            .map(|op| match op {
-                Op::Draw(i) => Done {
-                    params: (0, i.opacity, i.blend, i.atop, i.tint),
-                    place: None,
-                    tiles: i
-                        .image
-                        .tiles()
-                        .filter(|(k, _)| !tile_rect(*k).intersect(&canvas).is_empty())
-                        .map(|(k, t)| (k, t.id()))
-                        .collect(),
-                },
-                Op::Push { copy, place } => {
-                    let params = (1, 0.0, BlendMode::Normal, *copy, [0.0; 4]);
-                    Done { params, place: *place, tiles: Vec::new() }
-                }
-                Op::Pop { opacity, blend, atop } => {
-                    Done { params: (2, *opacity, *blend, *atop, [0.0; 4]), place: None, tiles: Vec::new() }
-                }
-            })
-            .collect();
         let dirty = match &self.last {
             Some((paper, sheet, last)) if *paper == job.paper && *sheet == job.sheet => {
-                changed_area(last, &now, canvas).intersect(&canvas)
+                plan::changed_area(last, &job.ops, job.area)
             }
-            _ => canvas,
+            _ => job.area,
         };
         self.stats = Stats { dirty: dirty.area(), ..Default::default() };
-        if !dirty.is_empty() {
-            self.redraw(device, queue, encoder, job, dirty);
-        }
-        self.last = Some((job.paper, job.sheet, now));
+        let plan = (!dirty.is_empty()).then(|| plan::plan(job, dirty, &mut |t| self.atlas.get(device, t)));
+        self.last = Some((job.paper, job.sheet, job.ops.clone()));
 
-        // Warm the cache for upcoming frames with whatever time is left.
-        let mut budget = PREFETCH_TILES.saturating_sub(self.atlas.uploads);
-        'warm: for (_, t) in job.prefetch.iter().flat_map(|i| i.tiles()) {
-            if budget == 0 {
-                break 'warm;
-            }
-            if !self.atlas.contains(t.id()) {
-                budget -= 1;
-            }
-            self.atlas.get(device, queue, t);
-        }
+        self.warm_up(device, encoder, &job.prefetch);
         self.stats.uploads = self.atlas.uploads;
         self.stats.cache_bytes = self.atlas.bytes();
+        if let Some(plan) = plan {
+            plan.count(&mut self.stats);
+            self.redraw(device, queue, encoder, job, dirty, &plan);
+        }
+    }
+
+    /// Sends what is needed now, and what is needed soon with whatever time is
+    /// left.
+    fn warm_up(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, soon: &[Arc<Image>]) {
+        let mut budget = PREFETCH_TILES.saturating_sub(self.atlas.uploads);
+        for image in soon {
+            if budget == 0 {
+                break;
+            }
+            // Most of the time all of them are there already.
+            if self.warm.contains(&image.rev()) {
+                continue;
+            }
+            let new = image.tiles().filter(|(_, t)| t.color().is_none() && !self.atlas.contains(t.id()));
+            let new: Vec<_> = new.take(budget).map(|(_, t)| t.clone()).collect();
+            new.iter().for_each(|t| _ = self.atlas.get(device, t));
+            budget -= new.len();
+            if budget > 0 {
+                self.warm.insert(image.rev());
+            }
+        }
+        if self.atlas.upload(device, encoder) || soon.is_empty() {
+            self.warm.clear();
+        }
     }
 
     fn redraw(
@@ -591,107 +593,9 @@ impl CanvasGpu {
         encoder: &mut wgpu::CommandEncoder,
         job: &Job,
         dirty: IRect,
+        plan: &Plan,
     ) {
-        let mut inst: Vec<Inst> = Vec::new();
-        let mut passes = vec![Pass { start: Start::Paper, level: 0, dirty, draws: Vec::new() }];
-        let mut open = vec![Open { floor: job.paper, dirty, paint: job.area, place: None }];
-        let origin = (job.area.x0, job.area.y0);
-        let place =
-            |r: IRect| ([(r.x0 - origin.0) as f32, (r.y0 - origin.1) as f32], [r.width() as f32, r.height() as f32]);
-        for op in &job.ops {
-            let level = open.len() - 1;
-            let dirty = open[level].dirty;
-            match op {
-                Op::Push { copy, place } => {
-                    let start = if *copy { Start::CopyParent } else { Start::Clear };
-                    let floor = if *copy { open[level].floor } else { [0.0; 4] };
-                    let none = IRect::new(0, 0, 0, 0);
-                    let dirty = place.map_or(dirty, |m| m.invert().map_or(none, |b| source(&b, dirty)));
-                    let dirty = dirty.intersect(&job.area);
-                    passes.push(Pass { start, level: level + 1, dirty, draws: Vec::new() });
-                    open.push(Open { floor, dirty, paint: if *copy { job.area } else { none }, place: *place });
-                }
-                Op::Pop { opacity, blend, atop } => {
-                    let done = open.pop().expect("groups are complete");
-                    let below = &mut open[level - 1];
-                    let pipe = pipe_for(*blend, *atop);
-                    let start = if pipe == Pipe::Blend { Start::CopyBackdrop } else { Start::Load };
-                    let at = inst.len() as u32;
-                    // Something moved only covers where it ends up.
-                    let (mut to, mut back, mut mode) = (job.area, [0.0; 6], blend.index());
-                    if *atop {
-                        mode |= ATOP;
-                    }
-                    if let Some(m) = done.place {
-                        to = target_of(&m, done.paint).intersect(&job.area);
-                        let (x, y) = (origin.0 as f32, origin.1 as f32);
-                        let local = Affine::translate(x, y).then(&m).then(&Affine::translate(-x, -y));
-                        match local.invert() {
-                            Some(b) => back = [b.a, b.c, b.e, b.b, b.d, b.f],
-                            None => to = IRect::new(0, 0, 0, 0),
-                        }
-                        mode |= MOVED;
-                    }
-                    below.paint = below.paint.union(&if done.place.is_some() { to } else { done.paint });
-                    if !to.is_empty() {
-                        for (r, bare) in parts(to, job.sheet, *blend) {
-                            let (dst, size) = place(r);
-                            let tint = if *blend == BlendMode::Erase && !bare { below.floor } else { [0.0; 4] };
-                            inst.push(Inst { dst, src: dst, size, tint, opacity: *opacity, mode, back });
-                        }
-                    }
-                    let range = at..inst.len() as u32;
-                    let draw = Draw { pipe, source: Source::Level(level), range, fade: *opacity };
-                    passes.push(Pass { start, level: level - 1, dirty: below.dirty, draws: vec![draw] });
-                }
-                Op::Draw(item) => {
-                    let paint = &mut open[level].paint;
-                    *paint = paint.union(&item.image.tile_bounds().intersect(&job.area));
-                    let mut tiles: Vec<(Slot, TileKey)> = item
-                        .image
-                        .tiles()
-                        .filter(|(k, _)| !tile_rect(*k).intersect(&dirty).is_empty())
-                        .map(|(k, t)| (self.atlas.get(device, queue, t), k))
-                        .collect();
-                    if tiles.is_empty() {
-                        continue;
-                    }
-                    tiles.sort_unstable_by_key(|(s, _)| s.page);
-                    let pipe = pipe_for(item.blend, item.atop);
-                    if pipe == Pipe::Blend {
-                        passes.push(Pass { start: Start::CopyBackdrop, level, dirty, draws: Vec::new() });
-                    }
-                    let draws = &mut passes.last_mut().unwrap().draws;
-                    for (slot, key) in tiles {
-                        let tile = tile_rect(key);
-                        for (r, bare) in parts(tile, job.sheet, item.blend) {
-                            let at = inst.len() as u32;
-                            let source = Source::Page(slot.page);
-                            match draws.last_mut() {
-                                Some(d) if d.source == source && d.pipe == pipe => d.range.end = at + 1,
-                                _ => draws.push(Draw { pipe, source, range: at..at + 1, fade: 1.0 }),
-                            }
-                            let ((dst, size), src) = (place(r), slot.origin());
-                            inst.push(Inst {
-                                dst,
-                                src: [src[0] + (r.x0 - tile.x0) as f32, src[1] + (r.y0 - tile.y0) as f32],
-                                size,
-                                tint: match item.blend {
-                                    BlendMode::Erase if bare => [0.0; 4],
-                                    BlendMode::Erase => open[level].floor,
-                                    _ => item.tint,
-                                },
-                                opacity: item.opacity,
-                                mode: item.blend.index() | if item.atop { ATOP } else { 0 },
-                                back: [0.0; 6],
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        self.stats.tiles_drawn = inst.len();
-        let bytes: &[u8] = bytemuck::cast_slice(&inst);
+        let bytes: &[u8] = bytemuck::cast_slice(&plan.inst);
         if bytes.len() as u64 > self.instances.size() {
             let size = (bytes.len() as u64).next_power_of_two();
             self.instances = buffer(device, "tiles", size, wgpu::BufferUsages::VERTEX);
@@ -701,26 +605,24 @@ impl CanvasGpu {
         }
         queue.write_buffer(&self.paper_uniform, 0, bytemuck::bytes_of(&job.paper));
 
-        while self.target.as_ref().unwrap().levels.len() <= passes.iter().map(|p| p.level).max().unwrap_or(0) {
+        while self.target.as_ref().unwrap().levels.len() < plan.sheets {
             let level = self.level(device, job.area);
             let target = self.target.as_mut().unwrap();
             target.levels.push(level);
             target.backdrops.push(None);
         }
-        for p in passes.iter().filter(|p| p.start == Start::CopyBackdrop) {
-            if self.target.as_ref().unwrap().backdrops[p.level].is_none() {
+        for p in plan.passes.iter().filter(|p| matches!(p.start, Start::Backdrop(_))) {
+            if self.target.as_ref().unwrap().backdrops[p.sheet].is_none() {
                 let backdrop = self.level(device, job.area);
-                self.target.as_mut().unwrap().backdrops[p.level] = Some(backdrop);
+                self.target.as_mut().unwrap().backdrops[p.sheet] = Some(backdrop);
             }
         }
 
         let target = self.target.as_ref().unwrap();
-        let backdrop = |level: usize| target.backdrops[level].as_ref().expect("it was made above");
-        let scissor = |r: IRect| {
-            // There has to be something.
-            let r = if r.is_empty() { IRect::new(origin.0, origin.1, origin.0 + 1, origin.1 + 1) } else { r };
-            ((r.x0 - origin.0) as u32, (r.y0 - origin.1) as u32, r.width() as u32, r.height() as u32)
-        };
+        let backdrop = |sheet: usize| target.backdrops[sheet].as_ref().expect("it was made above");
+        let origin = (job.area.x0, job.area.y0);
+        let scissor =
+            |r: IRect| ((r.x0 - origin.0) as u32, (r.y0 - origin.1) as u32, r.width() as u32, r.height() as u32);
         let copy = |encoder: &mut wgpu::CommandEncoder, from: &Level, to: &Level, part: IRect| {
             let (x, y, w, h) = scissor(part);
             let info = |texture| wgpu::TexelCopyTextureInfo {
@@ -732,18 +634,28 @@ impl CanvasGpu {
             let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(info(&from.texture), info(&to.texture), extent);
         };
-        for p in &passes {
-            if p.start == Start::Load && p.draws.is_empty() {
-                continue;
-            }
-            let level = &target.levels[p.level];
-            match p.start {
-                Start::CopyParent => copy(encoder, &target.levels[p.level - 1], level, p.dirty),
-                Start::CopyBackdrop => copy(encoder, level, backdrop(p.level), p.dirty),
-                _ => {}
-            }
+        for p in &plan.passes {
+            let level = &target.levels[p.sheet];
+            let clear = |c: [f32; 4]| {
+                let [r, g, b, a] = c.map(|v| v as f64);
+                wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+            };
+            let mut paper = dirty.intersect(&job.sheet);
             let load = match p.start {
-                Start::Clear => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                Start::Paper if paper == job.area => {
+                    paper = IRect::new(0, 0, 0, 0);
+                    clear(job.paper)
+                }
+                Start::Paper if dirty == job.area => clear([0.0; 4]),
+                Start::Clear => clear([0.0; 4]),
+                Start::Copy(from, part) => {
+                    copy(encoder, &target.levels[from], level, part);
+                    wgpu::LoadOp::Load
+                }
+                Start::Backdrop(part) => {
+                    copy(encoder, level, backdrop(p.sheet), part);
+                    wgpu::LoadOp::Load
+                }
                 _ => wgpu::LoadOp::Load,
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -759,49 +671,46 @@ impl CanvasGpu {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            let (x, y, w, h) = scissor(p.dirty);
-            pass.set_scissor_rect(x, y, w, h);
             pass.set_bind_group(0, &self.canvas_bind, &[]);
             if p.start == Start::Paper {
                 pass.set_pipeline(&self.fill);
-                let paper = dirty.intersect(&job.sheet);
-                if paper != dirty {
-                    pass.set_bind_group(1, &self.clear_bind, &[]);
-                    pass.draw(0..4, 0..1);
+                let bare = if load == wgpu::LoadOp::Load && paper != dirty { dirty } else { IRect::new(0, 0, 0, 0) };
+                for (part, bind) in [(bare, &self.clear_bind), (paper, &self.paper_bind)] {
+                    if !part.is_empty() {
+                        let (x, y, w, h) = scissor(part);
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.set_bind_group(1, bind, &[]);
+                        pass.draw(0..4, 0..1);
+                    }
                 }
-                if !paper.is_empty() {
-                    let (x, y, w, h) = scissor(paper);
-                    pass.set_scissor_rect(x, y, w, h);
-                    pass.set_bind_group(1, &self.paper_bind, &[]);
-                    pass.draw(0..4, 0..1);
-                }
-                pass.set_scissor_rect(x, y, w, h);
             }
             pass.set_vertex_buffer(0, self.instances.slice(..));
+            let mut last: Option<&plan::Draw> = None;
             for d in &p.draws {
-                pass.set_pipeline(match d.pipe {
-                    Pipe::Normal => &self.normal,
-                    Pipe::Atop => &self.atop,
-                    Pipe::Fade => &self.fade,
-                    Pipe::Blend => &self.blend,
-                });
-                pass.set_bind_group(
-                    1,
-                    match d.source {
-                        Source::Page(n) => self.atlas.bind_group(n),
-                        Source::Level(n) => &target.levels[n].bind,
-                    },
-                    &[],
-                );
-                match d.pipe {
-                    Pipe::Blend => pass.set_bind_group(2, &backdrop(p.level).bind, &[]),
-                    Pipe::Fade => {
-                        let k = d.fade as f64;
-                        pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
+                if last.is_none_or(|l| l.clip != d.clip) {
+                    let (x, y, w, h) = scissor(d.clip);
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+                if last.is_none_or(|l| l.pipe != d.pipe) {
+                    pass.set_pipeline(&self.pipes[d.pipe as usize]);
+                    if d.pipe == Pipe::Blend {
+                        pass.set_bind_group(2, &backdrop(p.sheet).bind, &[]);
                     }
-                    _ => {}
+                }
+                if last.is_none_or(|l| l.source != d.source) {
+                    let bind = match d.source {
+                        Source::Any => &self.nothing,
+                        Source::Page(n) => self.atlas.bind_group(n),
+                        Source::Sheet(n) => &target.levels[n].bind,
+                    };
+                    pass.set_bind_group(1, bind, &[]);
+                }
+                if d.pipe == Pipe::Fade {
+                    let k = d.fade as f64;
+                    pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
                 }
                 pass.draw(0..4, d.range.clone());
+                last = Some(d);
             }
         }
     }
@@ -814,7 +723,19 @@ impl CanvasGpu {
         encoder: &mut wgpu::CommandEncoder,
         c: &CanvasCallback,
     ) {
-        self.compose(device, queue, encoder, &c.job);
+        let began = std::time::Instant::now();
+        self.kept = None;
+        match &c.film {
+            Some(f) => self.play(device, queue, encoder, c, f),
+            None => {
+                self.frames.rest();
+                self.compose(device, queue, encoder, &c.job);
+            }
+        }
+        self.stats.seconds = began.elapsed().as_secs_f32();
+        if let Some(r) = &mut self.report {
+            r.add(self.stats);
+        }
         self.finish(device, queue, c.finished.as_deref());
         let mut view = ViewUniform { linear: self.linear_target as u32 as f32, ..c.view };
         if let Some((_, area, _)) = &self.preview.before {
@@ -823,8 +744,140 @@ impl CanvasGpu {
         queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
     }
 
+    /// Shows a frame that is kept, or makes it. Never makes more than one.
+    fn play(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &CanvasCallback,
+        film: &Film,
+    ) {
+        self.frames.begin(film.session);
+        let key = c.job.key(&c.view, film.size);
+        let now = self.frames.touch(key);
+        if !now {
+            self.frames.time();
+            self.compose(device, queue, encoder, &c.job);
+            self.keep(device, encoder, key, &c.view, film);
+        } else if let Some((job, view)) = film.later.as_ref().filter(|(j, v)| !self.frames.has(j.key(v, film.size))) {
+            // What is written to buffers counts for all that is sent together,
+            // so this has to go on its way first.
+            let mut early = device.create_command_encoder(&Default::default());
+            self.frames.time();
+            self.compose(device, queue, &mut early, job);
+            self.keep(device, &mut early, job.key(view, film.size), view, film);
+            queue.submit([early.finish()]);
+        } else {
+            // There is time to send what the next ones need.
+            self.atlas.begin();
+            c.job.retired.iter().for_each(|id| self.atlas.release(*id));
+            self.warm_up(device, encoder, &c.job.prefetch);
+            let (uploads, cache_bytes) = (self.atlas.uploads, self.atlas.bytes());
+            self.stats = Stats { uploads, cache_bytes, ..Default::default() };
+        }
+        self.kept = Some(key).filter(|k| self.frames.has(*k));
+    }
+
+    /// Keeps the canvas as it is on screen, if there is room for it.
+    fn keep(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        key: u64,
+        view: &ViewUniform,
+        film: &Film,
+    ) {
+        let (Some(target), (w, h)) = (&self.target, film.size) else { return };
+        if w == 0 || h == 0 || w.max(h) > device.limits().max_texture_dimension_2d {
+            return;
+        }
+        let new = || {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("kept frame"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.screen,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let bind = pair(device, &self.final_layout, &view, &self.preview.nothing.create_view(&Default::default()));
+            (view, bind)
+        };
+        if !self.frames.add(key, film.size, new) {
+            return;
+        }
+        let mut view = ViewUniform { linear: self.linear_target as u32 as f32, ..*view };
+        (view.row0[3], view.row1[3]) = film.origin;
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view of a kept frame"),
+            size: size_of::<ViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        uniform.slice(..).get_mapped_range_mut().expect("mapped").copy_from_slice(bytemuck::bytes_of(&view));
+        uniform.unmap();
+        let bind = self.view_bind(device, &uniform, &target.levels[0]);
+        let frame = self.frames.get(key).expect("it was just added");
+        // The colour around the paper, as the texture wants it.
+        let [r, g, b, _] = view.around.map(|c| {
+            let c = c as f64;
+            match self.linear_target {
+                true if c > 0.04045 => ((c + 0.055) / 1.055).powf(2.4),
+                true => c / 12.92,
+                false => c,
+            }
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kept frame"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &frame.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.show);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
+    /// What is known about the frames that are kept.
+    pub fn frames(&self) -> Arc<std::sync::Mutex<Kept>> {
+        self.frames.kept.clone()
+    }
+
+    fn view_bind(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, canvas: &Level) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view"),
+            layout: &self.view_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&canvas.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+
     fn show(&self, pass: &mut wgpu::RenderPass, finished: bool) {
         let Some(target) = &self.target else { return };
+        if let Some(frame) = self.kept.and_then(|k| self.frames.get(k)) {
+            pass.set_pipeline(&self.show_kept);
+            pass.set_bind_group(0, &target.view_bind, &[]);
+            pass.set_bind_group(1, &frame.bind, &[]);
+            pass.draw(0..4, 0..1);
+            return;
+        }
         pass.set_pipeline(&self.show);
         pass.set_bind_group(0, &target.view_bind, &[]);
         pass.draw(0..4, 0..1);
@@ -841,6 +894,17 @@ impl CanvasGpu {
     }
 }
 
+fn pair(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    a: &wgpu::TextureView,
+    b: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let entry = |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+    let entries = &[entry(0, a), entry(1, b)];
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("finished"), layout, entries })
+}
+
 fn texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Texture {
     use wgpu::TextureUsages as U;
     device.create_texture(&wgpu::TextureDescriptor {
@@ -855,141 +919,21 @@ fn texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Textur
     })
 }
 
-/// A canvas that is being drawn on.
-struct Open {
-    /// What erasing reveals on it, where there is paper.
-    floor: [f32; 4],
-    /// The part that is worked on.
-    dirty: IRect,
-    /// Where there may be anything.
-    paint: IRect,
-    /// Where it goes when it is done.
-    place: Option<Affine>,
-}
-
-/// Everything that counts for the pixels in `to`. `back` leads to the source.
-fn source(back: &Affine, to: IRect) -> IRect {
-    let shrink = back.a.hypot(back.c).max(back.b.hypot(back.d)).clamp(1.0, 1e4);
-    back.map_rect(&to).inflate(4 * shrink.ceil() as i32 + 2)
-}
-
-/// Where the pixels in `from` end up, with all that they have an effect on.
-fn target_of(m: &Affine, from: IRect) -> IRect {
-    m.map_rect(&from.inflate(2)).inflate(3)
-}
-
-/// The part of the paper that has to be worked on for all that is drawn, and
-/// for what is seen of it in `view`.
-pub fn needed(ops: &[Op], view: IRect) -> IRect {
-    let none = IRect::new(0, 0, 0, 0);
-    let mut out = none;
-    let mut open: Vec<(IRect, Option<Affine>)> = vec![(none, None)];
-    for op in ops {
-        match op {
-            Op::Draw(d) => {
-                let r = d.image.tile_bounds();
-                let top = open.last_mut().expect("there is always one");
-                top.0 = top.0.union(&r);
-                out = out.union(&r);
-            }
-            Op::Push { place, .. } => open.push((none, *place)),
-            Op::Pop { .. } => {
-                let (r, place) = open.pop().expect("groups are complete");
-                let last = open.last_mut().expect("groups are complete");
-                let to = place.map_or(r, |m| target_of(&m, r).intersect(&view));
-                last.0 = last.0.union(&to);
-                out = out.union(&to);
-            }
-        }
-    }
-    out
-}
-
-/// Splits what is erased where the paper ends, as something else shows on the
-/// other side. True for parts without paper.
-fn parts(r: IRect, sheet: IRect, blend: BlendMode) -> Vec<(IRect, bool)> {
-    let paper = r.intersect(&sheet);
-    if blend != BlendMode::Erase || paper == r {
-        return vec![(r, false)];
-    }
-    if paper.is_empty() {
-        return vec![(r, true)];
-    }
-    let around = [
-        IRect::new(r.x0, r.y0, r.x1, paper.y0),
-        IRect::new(r.x0, paper.y1, r.x1, r.y1),
-        IRect::new(r.x0, paper.y0, paper.x0, paper.y1),
-        IRect::new(paper.x1, paper.y0, r.x1, paper.y1),
-    ];
-    let mut out: Vec<_> = around.into_iter().filter(|r| !r.is_empty()).map(|r| (r, true)).collect();
-    out.push((paper, false));
-    out
-}
-
-/// Must match the constants in the shader.
-const ATOP: u32 = 256;
-const MOVED: u32 = 512;
-
-fn pipe_for(blend: BlendMode, atop: bool) -> Pipe {
-    match blend {
-        BlendMode::PassThrough => Pipe::Fade,
-        BlendMode::Normal if atop => Pipe::Atop,
-        BlendMode::Normal => Pipe::Normal,
-        _ => Pipe::Blend,
-    }
-}
-
-/// Union of all tiles that differ between two frames, where they are seen.
-fn changed_area(a: &[Done], b: &[Done], canvas: IRect) -> IRect {
-    let none = IRect::new(0, 0, 0, 0);
-    let mut out = none;
-    // The way from each open canvas to the lowest one.
-    let mut open: Vec<Option<Affine>> = vec![None];
-    for i in 0..a.len().max(b.len()) {
-        let seen = |r: IRect| open[open.len() - 1].map_or(r, |m| target_of(&m, r));
-        match (a.get(i), b.get(i)) {
-            (Some(a), Some(b)) if a.params == b.params && a.place == b.place => {
-                // Both lists are sorted by key: walk them together.
-                let (mut i, mut j) = (0, 0);
-                while i < a.tiles.len() || j < b.tiles.len() {
-                    let (x, y) = (a.tiles.get(i), b.tiles.get(j));
-                    let key = match (x, y) {
-                        (Some(x), Some(y)) if x == y => {
-                            i += 1;
-                            j += 1;
-                            continue;
-                        }
-                        (Some(x), Some(y)) => x.0.min(y.0),
-                        (Some(x), None) => x.0,
-                        (None, Some(y)) => y.0,
-                        (None, None) => break,
-                    };
-                    i += x.is_some_and(|x| x.0 == key) as usize;
-                    j += y.is_some_and(|y| y.0 == key) as usize;
-                    out = out.union(&seen(tile_rect(key)));
-                }
-                match a.params.0 {
-                    1 => open.push(anima_core::motion::join(a.place, open[open.len() - 1])),
-                    2 => {
-                        open.pop();
-                    }
-                    _ => {}
-                }
-            }
-            // A folder changed; its area is not tracked.
-            (a, b) if [a, b].into_iter().flatten().any(|d| !d.is_draw()) => return canvas,
-            (a, b) => {
-                let tiles = [a, b].into_iter().flatten().flat_map(|d| &d.tiles);
-                out = tiles.fold(out, |r, (k, _)| r.union(&seen(tile_rect(*k))));
-            }
-        }
-    }
-    out
+/// Says that frames are being played, and are worth keeping.
+pub struct Film {
+    /// Frames of an older session have to make room if necessary.
+    pub session: u64,
+    /// Where the canvas is on screen, and how large, in pixels.
+    pub origin: (f32, f32),
+    pub size: (u32, u32),
+    /// A frame that will be needed soon, made if there is nothing else to do.
+    pub later: Option<(Job, ViewUniform)>,
 }
 
 /// The egui paint callback that ties the above into the window.
 pub struct CanvasCallback {
     pub job: Job,
+    pub film: Option<Film>,
     pub view: ViewUniform,
     /// Shown over the canvas, in the frame.
     pub finished: Option<Arc<Finished>>,

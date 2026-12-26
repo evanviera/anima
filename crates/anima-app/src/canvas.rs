@@ -14,10 +14,12 @@ use anima_core::brush::Path;
 use anima_core::camera::Pose;
 use anima_core::color::unpremultiply;
 use anima_core::geom::Affine;
+use anima_core::history::Cursor;
 use anima_core::render::{self, Step};
 use anima_core::{motion, BlendMode, IRect, Image, InputSample, Mask, Project, Shot, Stroke, TILE};
 use egui::{pos2, vec2, Color32, CursorIcon, Key, PointerButton, Pos2, Rect, Shape, Vec2};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -149,6 +151,17 @@ enum Gesture {
     Motion(Box<motion_tool::Grab>),
     /// A drawing on the light table, by its id.
     Peg(u64, Grab),
+}
+
+/// The frames that are played, as far as they are known.
+#[derive(Default)]
+pub struct Reel {
+    pub kept: Arc<Mutex<gpu::Kept>>,
+    /// Counts up when all frames look different, or playback starts.
+    session: u64,
+    /// What the keys were made for: project, view, rectangle.
+    made_for: Option<(Arc<Project>, [f32; 9])>,
+    keys: HashMap<(usize, u32), u64>,
 }
 
 pub struct Canvas {
@@ -799,21 +812,22 @@ fn picks(tool: Tool) -> bool {
 
 /// Neighbouring drawings of a layer on the light table, furthest first.
 fn ghosts(app: &App, idx: usize) -> Vec<Op> {
-    let (o, clip) = (&app.prefs.onion, app.project.sheet());
+    let o = &app.prefs.onion;
     let l = &app.shot().layers[idx];
     let fade =
         if app.canvas.at_home { 1.0 } else { motion::of(&app.shot().layers, idx).opacity(app.cursor.frame as i32) };
     let ghost = |(i, step, strength): (usize, i32, f32)| {
         let c = if step < 0 { o.prev_color } else { o.next_color }.map(|c| c as f32 / 255.0);
-        Op::Draw(DrawItem {
-            image: app.seen(idx, &app.pegs.shown(&l.instances[i], clip), None),
+        let drawing = Op::Draw(DrawItem {
+            image: app.seen(idx, &l.instances[i].image, None),
             opacity: strength * l.opacity * fade,
             blend: BlendMode::Normal,
             atop: false,
             tint: [c[0], c[1], c[2], if o.table.tint { 0.85 } else { 0.0 }],
-        })
+        });
+        lying(app.pegs.place(&l.instances[i]), vec![drawing])
     };
-    app.neighbours(idx).into_iter().rev().map(ghost).collect()
+    app.neighbours(idx).into_iter().rev().flat_map(ghost).collect()
 }
 
 /// Puts something where a layer lies.
@@ -863,6 +877,18 @@ fn job(app: &mut App, overlaid: bool) -> Job {
             let stored = l.resolve(app.cursor.frame).filter(|_| passing).map(|i| &l.instances[i].image);
             d.image = app.seen(*layer, &d.image, stored);
         }
+        if let (Step::Draw { layer, .. }, Op::Draw(d)) = (s, &op) {
+            if let Some((rest, lifted, place)) = app.canvas.float.as_ref().and_then(|f| f.loose_on(*layer)) {
+                let part = |image| {
+                    let image = if overlaid { Arc::clone(image) } else { app.seen(*layer, image, None) };
+                    Op::Draw(DrawItem { image, opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] })
+                };
+                ops.extend([Op::Push { copy: false, place: None }, part(rest)]);
+                ops.extend(lying(Some(place), vec![part(lifted)]));
+                ops.push(Op::Pop { opacity: d.opacity, blend: d.blend, atop: d.atop });
+                continue;
+            }
+        }
         ops.push(op);
     }
     // Layers with nothing at this frame still show their neighbours.
@@ -890,9 +916,8 @@ fn job(app: &mut App, overlaid: bool) -> Job {
     let sheet = if app.camera_in_use() { p.sheet() } else { p.canvas() };
     let id = (shot.id, p.canvas());
     app.canvas.area = (area, Some(id));
-    let prefetch = if app.canvas.busy() { Vec::new() } else { app.upcoming() };
     let retired = std::mem::take(&mut app.canvas.retired);
-    Job { area, sheet, paper, ops, prefetch, retired, before: None }
+    Job { area, sheet, paper, ops, prefetch: Vec::new(), retired, before: None }
 }
 
 /// The part of the paper that has to be on the graphics card: the canvas and
@@ -1023,6 +1048,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         app.redraw_ruled();
     }
 
+    if let Some(f) = &mut app.canvas.float {
+        let layers = &app.project.shots[app.cursor.shot].layers;
+        if !ctx.input(|i| i.pointer.any_down()) || f.is_on(|l| layers[l].coloring.is_some()) {
+            f.settle();
+        }
+    }
+
     // ---- Picture ----
     // The camera may have been moved just now.
     let pose = app.pose();
@@ -1042,11 +1074,83 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     let view = view_uniform(app, rect, &m, zoom, &framed, &job, overlay.as_ref().map(|o| &*o.picture));
     let finished = overlay.map(|o| o.picture);
     let shown = finished.is_some();
-    painter.add(egui_wgpu::Callback::new_paint_callback(rect, CanvasCallback { job, view, finished }));
+    let (film, missing) = if shown { (None, true) } else { film(app, rect, ppp, &job, &view) };
+    if missing && !app.canvas.busy() {
+        job.prefetch = app.upcoming();
+    }
+    painter.add(egui_wgpu::Callback::new_paint_callback(rect, CanvasCallback { job, film, view, finished }));
     overlays(app, ui, &painter, &m, &response, keys);
     status(app, ui, rect, shown);
     paint_corner_buttons(app, ui, rect);
     rect
+}
+
+/// While frames are played they are kept, and what comes next is made ahead of
+/// time. Also says whether something is missing.
+fn film(app: &mut App, rect: Rect, ppp: f32, job: &Job, view: &ViewUniform) -> (Option<gpu::Film>, bool) {
+    /// So many frames ahead count.
+    const AHEAD: usize = 480;
+    /// So many are looked at each time.
+    const LOOKS: usize = 6;
+    if app.player.is_none() && app.flip.is_none() {
+        app.reel.made_for = None;
+        return (None, true);
+    }
+    let size = ((rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32);
+    let v = app.canvas.view;
+    let turned = [v.flip, app.canvas.look_through].map(|b| b as u8 as f32);
+    let now = [v.center.0, v.center.1, v.zoom, v.rot, turned[0], turned[1], rect.min.x, size.0 as f32, size.1 as f32];
+    let reel = &mut app.reel;
+    if !reel.made_for.as_ref().is_some_and(|(p, v)| Arc::ptr_eq(p, &app.project) && *v == now) {
+        reel.session += 1;
+        reel.made_for = Some((app.project.clone(), now));
+        reel.keys.clear();
+    }
+    reel.keys.insert((app.cursor.shot, app.cursor.frame), job.key(view, size));
+    let mut film = gpu::Film { session: reel.session, origin: (rect.min.x * ppp, rect.min.y * ppp), size, later: None };
+    let time = app.files.ctx.input(|i| i.time);
+    let (full, cost) = {
+        let kept = reel.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        (kept.full, kept.cost as f64)
+    };
+    let Some(player) = &app.player else { return (Some(film), true) };
+    let in_time = player.left(&app.project, time) > cost * 1.3;
+    let mut looks = 0;
+    let mut missing = full;
+    let (cursor, through, area) = (app.cursor, app.canvas.through, app.canvas.area);
+    let ahead: Vec<(usize, u32)> = player.ahead(&app.project, time, AHEAD).collect();
+    for next in ahead {
+        let kept = app.reel.kept.clone();
+        let has = |key: u64| kept.lock().unwrap_or_else(PoisonError::into_inner).has(key);
+        if app.reel.keys.get(&next).is_some_and(|k| has(*k)) {
+            continue;
+        }
+        missing = true;
+        if full || !in_time || looks == LOOKS {
+            break;
+        }
+        looks += 1;
+        app.cursor = Cursor { shot: next.0, layer: 0, frame: next.1 };
+        let pose = app.pose();
+        if app.canvas.look_through {
+            app.canvas.through = pose.to_frame(app.project.canvas(), 1.0);
+        }
+        let m = app.canvas.matrix(ppp);
+        let zoom = m.det().abs().sqrt() * ppp;
+        let new = self::job(app, false);
+        let view = view_uniform(app, rect, &m, zoom, &pose, &new, None);
+        let key = new.key(&view, size);
+        app.reel.keys.insert(next, key);
+        if !has(key) {
+            film.later = Some((new, view));
+            break;
+        }
+    }
+    if app.cursor.shot != cursor.shot {
+        app.canvas.area = area;
+    }
+    (app.cursor, app.canvas.through) = (cursor, through);
+    (Some(film), missing)
 }
 
 /// All that the shader has to know. `zoom` is in screen pixels per pixel of

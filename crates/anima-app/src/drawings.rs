@@ -191,6 +191,9 @@ impl App {
     }
 
     pub fn copy(&mut self, ctx: &egui::Context) {
+        if let Some(f) = &mut self.canvas.float {
+            f.settle();
+        }
         let clip = self.selected_pixels().map(Clip::Pixels).or_else(|| {
             let heads = |i: usize| {
                 let (l, r) = (&self.shot().layers[i], self.seen_on(i)?);

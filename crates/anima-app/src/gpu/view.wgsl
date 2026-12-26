@@ -2,7 +2,8 @@
 // Places on the paper are in canvas pixels. All rectangles are (x0, y0, x1, y1).
 
 struct View {
-    // Paper -> clip space, as two rows of an affine matrix.
+    // Paper -> clip space, as two rows of an affine matrix. The last numbers
+    // are where the picture is on screen, if it is drawn somewhere else.
     row0: vec4f,
     row1: vec4f,
     // Paper -> the frame that ends up in the film, 0..1 in both directions.
@@ -98,7 +99,7 @@ fn on_paper(t: texture_2d<f32>, area: vec4f, p: vec2f) -> vec4f {
 }
 
 fn checks(at: vec2f) -> vec3f {
-    let q = floor(at / 10.0);
+    let q = floor((at + vec2f(view.row0.w, view.row1.w)) / 10.0);
     return vec3f(select(0.42, 0.5, (i32(q.x) + i32(q.y)) % 2 == 0));
 }
 
@@ -108,6 +109,15 @@ fn shown(c: vec3f) -> vec4f {
         rgb = select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045));
     }
     return vec4f(rgb, 1.0);
+}
+
+// A frame that is kept, just as it was on screen.
+@vertex fn vs_kept(@builtin(vertex_index) i: u32) -> V {
+    let q = corner(i);
+    return V(vec4f(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0), vec2f(0.0), q);
+}
+@fragment fn fs_kept(v: V) -> @location(0) vec4f {
+    return textureSampleLevel(finished, smooth_, v.q, 0.0);
 }
 
 @fragment fn fs(v: V) -> @location(0) vec4f {

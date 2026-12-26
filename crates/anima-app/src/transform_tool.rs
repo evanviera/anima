@@ -59,6 +59,9 @@ pub struct Float {
     clip: IRect,
     /// False until something was moved: applying then does nothing.
     pub touched: bool,
+    /// The pieces are not where the box is yet. While it is dragged the
+    /// graphics card shows them there, which is a lot faster.
+    loose: bool,
     pasted: bool,
     selection: Option<Arc<Mask>>,
 }
@@ -307,11 +310,14 @@ impl Float {
             return;
         }
         self.rig.place = place;
-        self.touched = true;
-        self.refresh();
+        (self.touched, self.loose) = (true, true);
     }
 
-    fn refresh(&mut self) {
+    /// Works out what the drawings look like now.
+    pub fn settle(&mut self) {
+        if !std::mem::take(&mut self.loose) {
+            return;
+        }
         let (m, clip) = (self.rig.matrix(), self.clip);
         self.pieces.par_iter_mut().for_each(|p| {
             p.preview = Arc::new(transform(&p.lifted, &p.matrix(&m), clip));
@@ -322,6 +328,17 @@ impl Float {
     /// Which layers look different while this is going on, and how.
     pub fn live(&self) -> Vec<(usize, &Arc<Image>)> {
         self.pieces.iter().map(|p| (p.target.layer, &p.composed)).collect()
+    }
+
+    /// For a layer with a piece that is not in place: the rest of the drawing,
+    /// what was lifted, and where it belongs.
+    pub fn loose_on(&self, layer: usize) -> Option<(&Arc<Image>, &Arc<Image>, Affine)> {
+        let piece = self.pieces.iter().find(|p| self.loose && p.target.layer == layer)?;
+        Some((&piece.rest, &piece.lifted, piece.matrix(&self.rig.matrix())))
+    }
+
+    pub fn is_on(&self, layer: impl Fn(usize) -> bool) -> bool {
+        self.pieces.iter().any(|p| layer(p.target.layer))
     }
 
     /// The moved pixels of each layer.
@@ -365,12 +382,11 @@ impl App {
             rig: Rig::new(bounds),
             clip: self.project.sheet(),
             touched: pasted,
+            loose: pasted,
             pasted,
             selection: self.selection.as_ref().map(|s| s.mask.clone()),
         };
-        if pasted {
-            f.refresh();
-        }
+        f.settle();
         self.canvas.float = Some(f);
     }
 
@@ -459,7 +475,8 @@ impl App {
 
     /// Applies a pending transform.
     pub fn commit_float(&mut self) {
-        let Some(f) = self.canvas.float.take().filter(|f| f.touched) else { return };
+        let Some(mut f) = self.canvas.float.take().filter(|f| f.touched) else { return };
+        f.settle();
         let (matrix, reach) = (f.rig.matrix(), if f.pasted { Reach::One } else { self.reach() });
         if reach == Reach::One {
             self.edit_shot(if f.pasted { "Paste" } else { "Transform" }, |s, _| {
@@ -563,6 +580,7 @@ mod tests {
             rig: Rig::new(r),
             clip: IRect::from_size(400, 400),
             touched: false,
+            loose: false,
             pasted: false,
             selection: None,
         }
@@ -575,6 +593,7 @@ mod tests {
         let g = f.grab(pos2(140.0, 120.0), (140.0, 120.0), &view);
         assert!(g.part == Part::Scale(1.0, 1.0));
         f.drag(&g, (180.0, 160.0), false, false);
+        f.settle();
         assert_eq!(f.rig.place.scale, (2.0, 3.0));
         assert_eq!(f.rig.handle((-1.0, -1.0), &view), pos2(100.0, 100.0));
         // Enlarging softens the edge, but the solid part ends exactly there.
@@ -582,6 +601,7 @@ mod tests {
         assert!(solid(100, 130) && solid(179, 130) && solid(140, 100) && solid(140, 159));
         assert!(!solid(99, 130) && !solid(180, 130) && !solid(140, 99) && !solid(140, 160));
         f.drag(&g, (180.0, 160.0), true, false);
+        f.settle();
         assert_eq!(f.rig.place.scale, (3.0, 3.0));
     }
 
@@ -592,12 +612,14 @@ mod tests {
         let g = f.grab(pos2(110.0, 110.0), (110.0, 110.0), &view);
         assert!(g.part == Part::Move);
         f.drag(&g, (115.3, 90.0), false, false);
+        f.settle();
         for (layer, image) in f.live() {
             assert_eq!(image.content_bounds(), IRect::new(105, 80, 145, 100), "{layer}");
         }
         let g = f.grab(pos2(225.0, 90.0), (225.0, 90.0), &view);
         assert!(g.part == Part::Rotate);
         f.drag(&g, (125.0, 190.0), true, false);
+        f.settle();
         assert_eq!(f.pieces[1].composed.content_bounds(), IRect::new(115, 70, 135, 110));
     }
 }

@@ -16,7 +16,7 @@ impl Rig {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
-        let gpu = CanvasGpu::new(&device, FORMAT, budget);
+        let gpu = CanvasGpu::new(&device, FORMAT, budget, 8 << 20);
         Some(Rig { device, queue, gpu })
     }
 
@@ -100,7 +100,11 @@ fn picture(seed: u32, r: IRect) -> Arc<Image> {
 }
 
 fn job(p: &Project) -> Job {
-    let steps = render::steps(&p.shots[0].layers, 0, &[], &|_| None);
+    job_at(p, 0)
+}
+
+fn job_at(p: &Project, frame: u32) -> Job {
+    let steps = render::steps(&p.shots[0].layers, frame, &[], &|_| None);
     let paper = p.background.map_or([0.0; 4], |b| [b[0], b[1], b[2], 255].map(|c| c as f32 / 255.0));
     Job { paper, ops: steps.iter().map(Op::from).collect(), ..Job::new(p.canvas()) }
 }
@@ -317,7 +321,7 @@ fn the_finished_picture_lies_exactly_on_the_canvas() {
     let px = render::compose(&p, &p.shots[0], 0, true);
     let finished = Some(Arc::new(Finished { id: 1, width: p.width, height: p.height, px: px.clone() }));
     let size = (300, 200);
-    let plain = |view| CanvasCallback { job: job(&p), view, finished: None };
+    let plain = |view| CanvasCallback { job: job(&p), film: None, view, finished: None };
     // One to one, everything arrives as it is.
     let one = view(&p, &Affine::IDENTITY, 1.0, size);
     assert_close(&rig.screen(&plain(one), size), &px, 2, "as it is");
@@ -342,8 +346,12 @@ fn new_paint_shows_on_an_older_finished_picture() {
     let size = (300, 200);
     let v = view(&p, &anima_core::geom::Affine::IDENTITY, 1.0, size);
     let grey = Arc::new(Finished { id: 5, width: 300, height: 200, px: vec![[128, 128, 128, 255]; 60000] });
-    let show =
-        |p: &Project, before| CanvasCallback { job: Job { before, ..job(p) }, view: v, finished: Some(grey.clone()) };
+    let show = |p: &Project, before| CanvasCallback {
+        job: Job { before, ..job(p) },
+        film: None,
+        view: v,
+        finished: Some(grey.clone()),
+    };
     assert_eq!(rig.screen(&show(&p, None), size)[0], [128, 128, 128, 255]);
     let spot = IRect::new(130, 90, 150, 110);
     let red = Image::from_pixels(spot, &vec![[200, 0, 0, 255]; spot.area()]);
@@ -428,5 +436,254 @@ fn painting_on_a_moved_layer_only_redraws_what_changed() {
         assert!(rig.gpu.stats.dirty * 4 < full, "{} of {full}", rig.gpu.stats.dirty);
         let mut fresh = Rig::new(64 << 20).unwrap();
         assert_close(&partial, &fresh.draw(&job(&p)), 0, &format!("layer {i} at {at}"));
+    }
+}
+
+/// What the transform tool does while a drawing is dragged around.
+#[test]
+fn a_moving_piece_only_redraws_where_it_was_and_is() {
+    use anima_core::geom::Affine;
+    let mut rig = rig!(64 << 20);
+    let mut d = Dice(3);
+    let area = IRect::from_size(1024, 768);
+    let draw =
+        |image| Op::Draw(DrawItem { image, opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] });
+    let (below, rest, above) = (picture(3, area), paint(&mut d), paint(&mut d));
+    let small = picture(4, IRect::new(20, 30, 220, 170));
+    for blend in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Erase] {
+        let job = |place: Affine, opacity| Job {
+            paper: [1.0; 4],
+            ops: vec![
+                draw(below.clone()),
+                Op::Push { copy: false, place: None },
+                draw(rest.clone()),
+                Op::Push { copy: false, place: Some(place) },
+                draw(small.clone()),
+                Op::Pop { opacity: 1.0, blend: BlendMode::Normal, atop: false },
+                Op::Pop { opacity, blend, atop: false },
+                draw(above.clone()),
+            ],
+            ..Job::new(area)
+        };
+        rig.draw(&job(Affine::IDENTITY, 0.8));
+        for i in 0..6 {
+            let (x, y) = (d.roll(600) as f32, d.roll(500) as f32);
+            let turn = Affine::rotate(if i % 2 == 0 { 0.0 } else { d.roll(6) as f32 });
+            let now = job(turn.then(&Affine::translate(x, y)), if i == 4 { 0.5 } else { 0.8 });
+            let partial = rig.draw(&now);
+            let mut fresh = Rig::new(64 << 20).unwrap();
+            assert_close(&partial, &fresh.draw(&now), 0, &format!("{blend:?}, move {i}"));
+        }
+        rig.draw(&job(Affine::translate(300.0, 300.0), 0.8));
+        rig.draw(&job(Affine::translate(311.0, 296.0), 0.8));
+        assert!(rig.gpu.stats.dirty * 4 < area.area(), "{} pixels", rig.gpu.stats.dirty);
+        assert_eq!(rig.gpu.stats.uploads, 0);
+    }
+}
+
+/// Numbers that are the same every time.
+struct Dice(u32);
+
+impl Dice {
+    fn roll(&mut self, n: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+        (self.0 >> 16) % n
+    }
+}
+
+/// Paint of all kinds: flat, soft, with and without holes.
+fn paint(d: &mut Dice) -> Arc<Image> {
+    let (x, y) = (d.roll(400) as i32 - 60, d.roll(300) as i32 - 60);
+    let r = IRect::new(x, y, x + 40 + d.roll(360) as i32, y + 40 + d.roll(300) as i32);
+    let c = [d.roll(200) as u8, d.roll(200) as u8, d.roll(200) as u8];
+    let flat = |a: u32| c.map(|c| (c as u32 * a / 255) as u8);
+    let one = |[r, g, b]: [u8; 3], a: u32| [r, g, b, a as u8];
+    match d.roll(4) {
+        0 => Arc::new(Image::from_pixels(r, &vec![one(flat(255), 255); r.area()])),
+        1 => Arc::new(Image::from_pixels(r, &vec![one(flat(140), 140); r.area()])),
+        2 => {
+            let shade = |i: usize| one([(i % 200) as u8, c[1], (i / 300 % 250) as u8], 255);
+            Arc::new(Image::from_pixels(r, &(0..r.area()).map(shade).collect::<Vec<_>>()))
+        }
+        _ => picture(2 + d.roll(9), r),
+    }
+}
+
+/// A stack of layers and folders, down to a few levels.
+fn steps(d: &mut Dice, depth: u32, out: &mut Vec<Op>) {
+    const MODES: [BlendMode; 6] = [
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Erase,
+        BlendMode::Darken,
+        BlendMode::Overlay,
+        BlendMode::Difference,
+    ];
+    for _ in 0..2 + d.roll(4) {
+        let blend = if d.roll(2) == 0 { BlendMode::Normal } else { MODES[d.roll(6) as usize] };
+        let opacity = if d.roll(3) == 0 { 0.6 } else { 1.0 };
+        let atop = d.roll(4) == 0;
+        if depth < 3 && d.roll(3) == 0 {
+            let copy = d.roll(4) == 0;
+            out.push(Op::Push { copy, place: None });
+            steps(d, depth + 1, out);
+            let blend = if copy { BlendMode::PassThrough } else { blend };
+            out.push(Op::Pop { opacity, blend, atop: atop && !copy });
+        } else {
+            out.push(Op::Draw(DrawItem { image: paint(d), opacity, blend, atop, tint: [0.0; 4] }));
+        }
+    }
+}
+
+fn on_cpu(job: &Job) -> Vec<Px> {
+    let step = |o: &Op| match o {
+        Op::Draw(d) => {
+            Step::Draw { layer: 0, image: d.image.clone(), opacity: d.opacity, blend: d.blend, atop: d.atop }
+        }
+        Op::Push { copy, place } => Step::Push { copy: *copy, place: *place },
+        Op::Pop { opacity, blend, atop } => Step::Pop { opacity: *opacity, blend: *blend, atop: *atop },
+    };
+    let paper = (job.paper[3] > 0.0).then(|| [job.paper[0], job.paper[1], job.paper[2]].map(|c| (c * 255.0) as u8));
+    render::flatten(&job.ops.iter().map(step).collect::<Vec<_>>(), job.area, paper)
+}
+
+#[test]
+fn any_stack_of_folders_looks_as_on_the_cpu() {
+    let mut rig = rig!(64 << 20);
+    let mut d = Dice(7);
+    for n in 0..60 {
+        let mut ops = Vec::new();
+        steps(&mut d, 0, &mut ops);
+        let paper = if n % 3 == 0 { [0.0; 4] } else { [1.0, 1.0, 0.6, 1.0] };
+        let mut job = Job { ops, paper, ..Job::new(IRect::new(0, 0, 384, 256)) };
+        assert_similar(&rig.draw(&job), &on_cpu(&job), &format!("stack {n}"));
+        // And with one drawing changed, which only draws a part of it.
+        let mut draws: Vec<_> =
+            job.ops.iter_mut().filter_map(|o| if let Op::Draw(d) = o { Some(d) } else { None }).collect();
+        let at = d.roll(draws.len() as u32) as usize;
+        let mut image = (*draws[at].image).clone();
+        image.update_tiles(IRect::new(130, 20, 140, 30), |_, px| px[..5000].fill([90, 0, 90, 255]));
+        draws[at].image = Arc::new(image);
+        assert_similar(&rig.draw(&job), &on_cpu(&job), &format!("stack {n}, changed"));
+    }
+}
+
+#[test]
+fn folders_that_do_not_overlap_take_a_few_passes() {
+    let mut rig = rig!(64 << 20);
+    let mut ops = Vec::new();
+    let mut d = Dice(3);
+    for n in 0..12 {
+        ops.push(Op::Push { copy: false, place: None });
+        for blend in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
+            // Each touches its neighbours.
+            let r = IRect::new(n * 100, 10, n * 100 + 110, 100 + d.roll(50) as i32);
+            let atop = blend != BlendMode::Normal;
+            ops.push(Op::Draw(DrawItem { image: picture(5, r), opacity: 1.0, blend, atop, tint: [0.0; 4] }));
+        }
+        ops.push(Op::Pop { opacity: 0.8, blend: BlendMode::Normal, atop: false });
+    }
+    let job = Job { ops, paper: [1.0; 4], ..Job::new(IRect::new(0, 0, 1280, 256)) };
+    assert_similar(&rig.draw(&job), &on_cpu(&job), "a row of folders");
+    let s = rig.gpu.stats;
+    assert!(s.passes <= 4, "{s:?}");
+    assert_eq!(s.copied, 0, "{s:?}");
+}
+
+#[test]
+fn what_cannot_be_seen_is_not_drawn() {
+    let mut rig = rig!(64 << 20);
+    let r = IRect::new(0, 0, 512, 512);
+    let draw =
+        |image| Op::Draw(DrawItem { image, opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] });
+    let noise = |k: usize| {
+        let px: Vec<Px> = (0..r.area()).map(|i| [(i * k) as u8, (i / 7) as u8, 0, 255]).collect();
+        Arc::new(Image::from_pixels(r, &px))
+    };
+    let mut ops: Vec<Op> = (1..10).map(|k| draw(noise(k))).collect();
+    let job = Job { ops: ops.clone(), paper: [1.0; 4], ..Job::new(r) };
+    assert_eq!(rig.draw(&job), on_cpu(&job));
+    assert_eq!((rig.gpu.stats.uploads, rig.gpu.stats.tiles_drawn), (16, 16), "only the top one");
+    // A flat colour needs nothing at all on the graphics card.
+    ops.push(draw(Arc::new(Image::from_pixels(r, &vec![[9, 99, 9, 255]; r.area()]))));
+    let job = Job { ops, ..job };
+    assert_eq!(rig.draw(&job), on_cpu(&job));
+    assert_eq!((rig.gpu.stats.uploads, rig.gpu.stats.tiles_drawn), (0, 16));
+}
+
+#[test]
+fn played_frames_are_kept_as_they_are_on_screen() {
+    let mut rig = rig!(64 << 20);
+    let all = project(BlendMode::Multiply, None);
+    let p = |n: u8| {
+        let mut p = all.clone();
+        p.shot_mut(0).layer_mut(1).opacity = n as f32 / 20.0;
+        p
+    };
+    let (size, m) = ((320, 180), anima_core::geom::Affine::translate(-20.0, -30.0));
+    let film = |n: u8, session, later: Option<u8>| {
+        let v = |p: &Project| view(p, &m, 1.0, size);
+        let later = later.map(|n| (job(&p(n)), v(&p(n))));
+        let film = Some(Film { session, origin: (0.0, 0.0), size, later });
+        CanvasCallback { job: job(&p(n)), film, view: v(&p(n)), finished: None }
+    };
+    let still = |n| CanvasCallback { film: None, ..film(n, 0, None) };
+    let want: Vec<_> = (0..6).map(|n| rig.screen(&still(n), size)).collect();
+    // The part of the screen without paper shows what was there before.
+    let same = |a: &[[u8; 4]], b: &[[u8; 4]]| a.iter().zip(b).all(|(a, b)| b[3] == 0 || a == b);
+    let passes = |rig: &Rig| rig.gpu.stats.passes;
+    assert!(same(&rig.screen(&film(0, 1, None), size), &want[0]) && passes(&rig) > 0);
+    // While it is shown again, the next one is made, and then it is there.
+    assert!(same(&rig.screen(&film(0, 1, Some(1)), size), &want[0]) && passes(&rig) > 0);
+    let got = rig.screen(&film(1, 1, None), size);
+    assert_eq!(passes(&rig), 0);
+    assert!(same(&got, &want[1]));
+    // Changes in between do not matter.
+    assert!(rig.screen(&still(4), size) == want[4]);
+    assert!(same(&rig.screen(&film(0, 1, None), size), &want[0]) && passes(&rig) == 0);
+    // There is only room for so many. They stay, and the others are shown all
+    // the same.
+    let small = (8 << 20) / (320 * 180 * 4);
+    rig.gpu.frames = Frames::new(3 * 320 * 180 * 4);
+    assert!(small > 3);
+    for round in 0..2 {
+        for n in 0..6 {
+            assert!(same(&rig.screen(&film(n, 2, None), size), &want[n as usize]), "{n}");
+            assert_eq!(passes(&rig) == 0, round == 1 && n < 3, "{round} {n}");
+        }
+    }
+    assert!(rig.gpu.frames().lock().unwrap().full);
+    // Until something else is played.
+    for n in [5, 5, 4, 4] {
+        assert!(same(&rig.screen(&film(n, 3, None), size), &want[n as usize]), "{n}");
+    }
+    assert_eq!(passes(&rig), 0);
+}
+
+/// What the processor does for each new frame of a large project. To run it:
+/// `ANIMA_HEAVY=file cargo test --release -p anima-app heavy -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn heavy_project() {
+    let mut rig = rig!(1 << 30);
+    let file = std::env::var("ANIMA_HEAVY").expect("the project to measure");
+    let p = anima_core::file::load(file.as_ref()).unwrap();
+    let shot = &p.shots[0];
+    for round in 0..3 {
+        let mut all = Vec::new();
+        for frame in 0..shot.range().end {
+            let job = job_at(&p, frame);
+            let mut enc = rig.device.create_command_encoder(&Default::default());
+            let began = std::time::Instant::now();
+            rig.gpu.compose(&rig.device, &rig.queue, &mut enc, &job);
+            let ms = began.elapsed().as_secs_f32() * 1000.0;
+            rig.queue.submit([enc.finish()]);
+            rig.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            all.push((ms, rig.gpu.stats));
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (ms, s) = all[all.len() / 2];
+        let up = s.uploads * anima_core::image::TILE_LEN * 4 / 1_000_000;
+        println!("round {round}: {ms:.1} ms, worst {:.1}; {up} MB sent, {} passes", all[all.len() - 1].0, s.passes);
     }
 }

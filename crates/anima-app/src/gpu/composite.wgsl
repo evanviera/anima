@@ -10,6 +10,8 @@ struct Canvas { size: vec2f }
 const ATOP = 256u;
 // The source is moved: `back0` and `back1` lead from the canvas to it.
 const MOVED = 512u;
+// There is no source, only one colour: `back0` and the first of `back1`.
+const SOLID = 1024u;
 const ERASE = 28u;
 
 struct Inst {
@@ -93,6 +95,7 @@ fn moved(v: V) -> vec4f {
 }
 
 fn texel(v: V) -> vec4f {
+    if ((v.mode & SOLID) != 0u) { return vec4f(v.back0, v.back1.x); }
     if ((v.mode & MOVED) != 0u) { return moved(v); }
     return textureLoad(atlas, vec2i(floor(v.pos.xy) + v.offset), 0);
 }

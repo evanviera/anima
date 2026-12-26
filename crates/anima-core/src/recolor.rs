@@ -3,7 +3,7 @@
 //! taken apart as well, so that no fringe of the old colour stays behind.
 
 use crate::color::{to_u8, Rgb};
-use crate::image::{tile_rect, Image, Px, Tile, TileKey, TILE_US};
+use crate::image::{tile_rect, Image, Look, Px, Tile, TileKey, TILE_US};
 use crate::mask::Mask;
 use rayon::prelude::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -190,6 +190,10 @@ impl Recolor {
         let r = tile_rect(key);
         if mask.is_some_and(|m| m.bounds().intersect(&r).is_empty()) {
             return None;
+        }
+        if let (Look::Solid(p), None) = (tile.look(), mask) {
+            let to = self.px(p);
+            return (to != p).then(|| Tile::solid(to));
         }
         let mut px = tile.px().to_vec();
         let mut changed = false;

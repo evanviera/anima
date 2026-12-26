@@ -209,6 +209,17 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
+## Big projects
+
+Anima is made for 4K drawings on many layers. It adapts to how much memory your computer has:
+
+- **Drawings are kept packed.** Only what you worked with last is unpacked, up to a quarter of the memory. A shot with 757 drawings in 4K on 44 layers takes 0.7 GB instead of 3.7 GB.
+- **Playback gets smooth after the first round.** Finished frames stay on the graphics card until something in them changes. Heavy shots can be slower the first time through.
+- **Autosave only writes what is new**, so it does not get slower as the project grows.
+- **Layers that cannot be seen cost nothing:** hidden ones, and those covered by solid paint.
+
+To save memory, set the canvas no larger than you need, and close other programs that use the graphics card.
+
 ## AI apps
 
 Anima has a built-in [MCP](https://modelcontextprotocol.io) server. With it an AI app such as Claude can work in the project you have open. It is off until you turn it on under *View*, *Connect AI apps…*. The dialog then adds Anima to the Claude app, and has the command for Claude Code and the settings for other apps.
@@ -273,5 +284,19 @@ cargo test --workspace
 `anima mcp` is what AI apps start. It speaks MCP over its input and output and passes each action on to the open window, over a connection on this computer with a password that changes every time. What the actions do is in `anima-core/src/api`, the rest in `anima-app/src/ai`.
 
 `ANIMA_STATS=1` prints how long frames take, `RUST_LOG=info` prints more about everything, and `ANIMA_HOME` moves the settings folder.
+
+To see how fast it is, make a heavy project (4K, 44 layers, 757 drawings) and run the same command again to measure what the engine needs for it. The second one measures the canvas, and `bench` everything else one by one:
+
+```bash
+cargo run --release -p anima-core --example heavy -- heavy.anima
+```
+
+```bash
+ANIMA_HEAVY=$PWD/heavy.anima cargo test --release -p anima-app heavy -- --ignored --nocapture
+```
+
+```bash
+cargo run --release -p anima-core --example bench
+```
 
 `cargo run --release -p anima-core --example tvpinfo -- FILE` (or `psdinfo`) shows what an importer makes of a file.

@@ -6,7 +6,7 @@ use crate::color::to_u8;
 use crate::comp;
 use crate::doc::{Layer, Project, Shot};
 use crate::geom::{Affine, IRect};
-use crate::image::{tile_rect, tiles_in, Image, Px, TileKey, TILE, TILE_LEN, TILE_US};
+use crate::image::{tile_rect, tiles_in, Image, Look, Px, TileKey, CELL, SMALL, TILE, TILE_LEN, TILE_US};
 use crate::motion;
 use crate::pic::{self, Pic};
 use crate::regions;
@@ -320,36 +320,76 @@ pub fn seen_from(steps: &[Step], back: &Affine) -> Vec<Step> {
 
 type Canvas = Vec<[f32; 4]>;
 
+/// How closely a tile is looked at.
+#[derive(Clone, Copy, PartialEq)]
+enum Detail {
+    Full,
+    /// One pixel for each cell of a [`Digest`](crate::image::Digest).
+    Small,
+}
+
+/// The first step that counts for a tile: what lies under a drawing that
+/// covers all of it does not. None if nothing is drawn.
+fn first_step(steps: &[Step], key: TileKey) -> Option<usize> {
+    let (mut depth, mut first) = (0, None);
+    for (i, s) in steps.iter().enumerate() {
+        match s {
+            Step::Push { .. } => depth += 1,
+            Step::Pop { .. } => depth -= 1,
+            Step::Draw { image, opacity, blend, atop, .. } => {
+                let Some(t) = image.tile(key) else { continue };
+                if depth == 0 && *opacity >= 1.0 && *blend == BlendMode::Normal && !atop && t.is_opaque() {
+                    first = Some(i);
+                }
+                first = first.or(Some(0));
+            }
+        }
+    }
+    first
+}
+
 /// Runs the program for one tile into `stack[0]`. False if nothing was drawn.
 /// Places do not count here, see [`settle`].
-fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canvas>) -> bool {
-    if !steps.iter().any(|s| matches!(s, Step::Draw { image, .. } if image.tile(key).is_some())) {
-        return false;
-    }
+fn run_tile(steps: &[Step], key: TileKey, paper: [f32; 4], stack: &mut Vec<Canvas>, detail: Detail) -> bool {
+    let Some(first) = first_step(steps, key) else { return false };
+    let steps = &steps[first..];
+    let size = if detail == Detail::Full { TILE_LEN } else { SMALL * SMALL };
     // What erasing reveals: the paper, or nothing inside an isolated folder.
     let mut floor = vec![paper];
     let mut sp = 0;
     if stack.is_empty() {
-        stack.push(vec![paper; TILE_LEN]);
+        stack.push(vec![paper; size]);
     }
     stack[0].fill(paper);
-    for step in steps {
+    let mut rest = steps.iter().enumerate();
+    while let Some((at, step)) = rest.next() {
         match step {
             Step::Draw { image, opacity, blend, atop, .. } => {
                 let (opacity, blend, atop) = (*opacity, *blend, *atop);
                 let Some(t) = image.tile(key) else { continue };
-                over_row(&mut stack[sp], t.px(), opacity, blend, atop);
+                let full = (detail == Detail::Full && t.look() != Look::Blank).then(|| t.px());
+                let px = full.as_deref().unwrap_or_else(|| &t.digest().small);
+                over_row(&mut stack[sp], px, opacity, blend, atop);
                 if blend == BlendMode::Erase && floor[sp][3] > 0.0 {
-                    for (d, s) in stack[sp].iter_mut().zip(t.px()) {
+                    for (d, s) in stack[sp].iter_mut().zip(px) {
                         let k = s[3] as f32 / 255.0 * opacity;
                         (0..4).for_each(|i| d[i] += floor[sp][i] * k);
                     }
                 }
             }
             &Step::Push { copy, .. } => {
+                if !copy {
+                    // Folders that have nothing here can be left out.
+                    let end = group_end(steps, at);
+                    let here = |s: &Step| matches!(s, Step::Draw { image, .. } if image.tile(key).is_some());
+                    if !steps[at..end].iter().any(here) {
+                        rest.nth(end - at - 1);
+                        continue;
+                    }
+                }
                 sp += 1;
                 if stack.len() == sp {
-                    stack.push(vec![[0.0; 4]; TILE_LEN]);
+                    stack.push(vec![[0.0; 4]; size]);
                 }
                 let (low, top) = stack.split_at_mut(sp);
                 if copy {
@@ -494,7 +534,7 @@ pub fn flatten(steps: &[Step], area: IRect, paper: Option<[u8; 3]>) -> Vec<Px> {
         let mut stack = Vec::new();
         let band = IRect::new(area.x0, y0, area.x1, y0 + (rows.len() / w) as i32);
         for key in tiles_in(band) {
-            if !run_tile(steps, key, paper, &mut stack) {
+            if !run_tile(steps, key, paper, &mut stack, Detail::Full) {
                 continue;
             }
             let t = tile_rect(key);
@@ -558,7 +598,7 @@ pub(crate) fn flatten_reduced(steps: &[Step], area: IRect, level: u32, paper: [f
     out.px.par_chunks_mut(w * size).enumerate().for_each(|(band, rows)| {
         let mut stack = Vec::new();
         for tx in 0..tiles.width() {
-            if !run_tile(steps, (tiles.x0 + tx, tiles.y0 + band as i32), paper, &mut stack) {
+            if !run_tile(steps, (tiles.x0 + tx, tiles.y0 + band as i32), paper, &mut stack, Detail::Full) {
                 continue;
             }
             let top = &mut stack[0];
@@ -593,7 +633,7 @@ pub fn flatten_image(steps: &[Step], area: IRect) -> Image {
     let mut out = Image::new();
     out.update_tiles(drawn(steps), |key, px| {
         let mut stack = Vec::new();
-        if run_tile(steps, key, [0.0; 4], &mut stack) {
+        if run_tile(steps, key, [0.0; 4], &mut stack, Detail::Full) {
             px.iter_mut().zip(&stack[0]).for_each(|(p, a)| *p = a.map(to_u8));
         }
     });
@@ -628,6 +668,9 @@ pub fn thumbnail(image: &Image, canvas: IRect, tw: usize, th: usize) -> Vec<Px> 
         let at = |i: usize| image.get(canvas.x0 + (i % tw * cw / tw) as i32, canvas.y0 + (i / tw * ch / th) as i32);
         return (0..tw * th).map(at).collect();
     }
+    if cw >= tw * CELL && ch >= th * CELL {
+        return reduce(canvas, tw, th, |key| image.tile(key).map(|t| t.digest().small));
+    }
     let mut sum = vec![[0u32; 4]; tw * th];
     let column: Vec<u32> = (0..cw).map(|x| (x * tw / cw) as u32).collect();
     let mut counts_x = vec![0u32; tw];
@@ -636,11 +679,12 @@ pub fn thumbnail(image: &Image, canvas: IRect, tw: usize, th: usize) -> Vec<Px> 
         let Some(t) = image.tile(key) else { continue };
         let tr = tile_rect(key);
         let r = tr.intersect(&canvas);
+        let px = t.px();
         for y in r.y0..r.y1 {
             let row = (y - canvas.y0) as usize * th / ch * tw;
             let s = ((y - tr.y0) * TILE + r.x0 - tr.x0) as usize;
             let cols = &column[(r.x0 - canvas.x0) as usize..];
-            for (p, c) in t.px()[s..s + r.width() as usize].iter().zip(cols) {
+            for (p, c) in px[s..s + r.width() as usize].iter().zip(cols) {
                 if p[3] != 0 {
                     let b = &mut sum[row + *c as usize];
                     (0..4).for_each(|i| b[i] += p[i] as u32);
@@ -659,6 +703,43 @@ pub fn thumbnail(image: &Image, canvas: IRect, tw: usize, th: usize) -> Vec<Px> 
         .collect()
 }
 
+/// The same from tiles that are cells already, which is a lot less to look at.
+/// Counts a cell where its middle is.
+fn reduce(canvas: IRect, tw: usize, th: usize, tile: impl Fn(TileKey) -> Option<[Px; SMALL * SMALL]>) -> Vec<Px> {
+    const HALF: i32 = CELL as i32 / 2;
+    let ends = |from: i32, len: i32, n: usize| {
+        // Where a cell ends up, by its place in the first tile and all that follow.
+        let first = from.div_euclid(TILE) * TILE;
+        let cells = (from + len - first + TILE) as usize / CELL;
+        let to: Vec<Option<usize>> = (0..cells)
+            .map(|c| first + (c * CELL) as i32 + HALF - from)
+            .map(|at| (0..len).contains(&at).then(|| at as usize * n / len as usize))
+            .collect();
+        let mut count = vec![0u32; n];
+        to.iter().flatten().for_each(|t| count[*t] += 1);
+        (first, to, count)
+    };
+    let (x0, columns, count_x) = ends(canvas.x0, canvas.width(), tw);
+    let (y0, rows, count_y) = ends(canvas.y0, canvas.height(), th);
+    let mut sum = vec![[0u32; 4]; tw * th];
+    for key in tiles_in(canvas) {
+        let Some(small) = tile(key) else { continue };
+        let r = tile_rect(key);
+        let (cx, cy) = ((r.x0 - x0) as usize / CELL, (r.y0 - y0) as usize / CELL);
+        for (cells, row) in small.chunks_exact(SMALL).zip(&rows[cy..]) {
+            let Some(row) = row else { continue };
+            for (p, column) in cells.iter().zip(&columns[cx..]) {
+                if let (Some(c), true) = (column, p[3] != 0) {
+                    let b = &mut sum[row * tw + c];
+                    (0..4).for_each(|i| b[i] += p[i] as u32);
+                }
+            }
+        }
+    }
+    let n = |i: usize| (count_x[i % tw] * count_y[i / tw]).max(1);
+    sum.iter().enumerate().map(|(i, s)| s.map(|v| (v / n(i)) as u8)).collect()
+}
+
 /// Thumbnail of a whole finished frame.
 pub fn shot_thumbnail(project: &Project, shot: &Shot, frame: u32, tw: usize, th: usize) -> Vec<Px> {
     if !comp::is_plain(project, shot) {
@@ -667,8 +748,20 @@ pub fn shot_thumbnail(project: &Project, shot: &Shot, frame: u32, tw: usize, th:
         let pic = comp::picture(&scene).expect("nobody can cancel it");
         return thumbnail(&Image::from_pixels(pic.rect, &pic.to_px()), pic.rect, tw, th);
     }
-    let img = Image::from_pixels(project.canvas(), &compose(project, shot, frame, true));
-    thumbnail(&img, project.canvas(), tw, th)
+    let canvas = project.canvas();
+    if canvas.width() as usize >= tw * CELL && canvas.height() as usize >= th * CELL {
+        let steps = steps(&shot.layers, frame, &[], &colors(&shot.layers, frame, canvas));
+        let steps = &*settle(&steps, canvas);
+        let paper = paper_rgba(project.background);
+        let stack = std::cell::RefCell::new(Vec::new());
+        return reduce(canvas, tw, th, |key| {
+            let mut stack = stack.borrow_mut();
+            let drawn = run_tile(steps, key, paper, &mut stack, Detail::Small);
+            Some(if drawn { std::array::from_fn(|i| stack[0][i].map(to_u8)) } else { [paper.map(to_u8); _] })
+        });
+    }
+    let img = Image::from_pixels(canvas, &compose(project, shot, frame, true));
+    thumbnail(&img, canvas, tw, th)
 }
 
 #[cfg(test)]

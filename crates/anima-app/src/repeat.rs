@@ -6,7 +6,7 @@ use crate::prefs;
 use crate::timing::plural;
 use anima_core::brush::Path;
 use anima_core::color::to_u8;
-use anima_core::fill::{flood, FillOptions};
+use anima_core::fill::{flood_in, FillOptions};
 use anima_core::geom::Affine;
 use anima_core::image::{tile_rect, TILE};
 use anima_core::recolor::Recolor;
@@ -125,16 +125,14 @@ impl Fill {
             area = area.union(&render::painted(&steps));
             area = area.union(&IRect::new(x, y, x + 1, y + 1).inflate(TILE)).intersect(&p.sheet());
         }
-        let px = if f.all_layers { render::flatten(&steps, area, None) } else { image.read_rect(area) };
+        let read = |r| if f.all_layers { render::flatten(&steps, r, None) } else { image.read_rect(r) };
         let o = FillOptions {
             tolerance: f.tolerance,
             expand: f.expand,
             close_gaps: f.close_gaps,
             contiguous: f.contiguous,
         };
-        let mut mask = flood(&px, area.width() as usize, area.height() as usize, x - area.x0, y - area.y0, &o)?;
-        mask.rect = mask.rect.translate(area.x0, area.y0);
-        Some(paint_mask(image, &mask, &self.params))
+        Some(paint_mask(image, &flood_in(area, x, y, &o, read)?, &self.params))
     }
 }
 

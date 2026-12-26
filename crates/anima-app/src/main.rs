@@ -20,6 +20,7 @@ mod keys;
 mod layers;
 mod library;
 mod light_table;
+mod memory;
 mod motion_tool;
 mod nodes;
 mod panels;
@@ -42,9 +43,6 @@ mod timing;
 mod transform_tool;
 
 use std::path::PathBuf;
-
-/// Graphics memory for tiles. About 60 full HD layers' worth.
-const TILE_BUDGET: usize = 512 << 20;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -106,10 +104,15 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let render = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
-            let gpu = gpu::CanvasGpu::new(&render.device, render.target_format, TILE_BUDGET);
+            let budget = memory::Budget::of(&render.adapter.get_info());
+            anima_core::image::set_raw_limit(budget.pixels);
+            let gpu = gpu::CanvasGpu::new(&render.device, render.target_format, budget.tiles, budget.frames);
+            let kept = gpu.frames();
             render.renderer.write().callback_resources.insert(gpu);
             tablet::init(cc);
-            Ok(Box::new(app::App::new(cc, open)))
+            let mut app = app::App::new(cc, open);
+            app.reel.kept = kept;
+            Ok(Box::new(app))
         }),
     )
 }

@@ -3,16 +3,19 @@
 //! An [`Image`] is a map of 128x128 tiles of premultiplied 8-bit RGBA. Fully
 //! transparent tiles are never stored. Tiles sit behind `Arc`s, so duplicating
 //! a drawing or snapshotting it for undo shares all of its pixels, and a brush
-//! stroke only ever copies the tiles it touches.
+//! stroke only ever copies the tiles it touches. A tile of a single colour is
+//! only that colour, and tiles that nobody looks at are packed, see [`Tile`].
 //!
 //! Every tile has a process-unique id that changes whenever its pixels do. The
 //! GPU cache keys on it, which makes "what needs uploading" a hash lookup.
 
+mod tile;
+
 use crate::geom::IRect;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+pub use tile::{set_raw_limit, usage, Digest, Look, Pixels, Tile, CELL, SMALL};
 
 /// Premultiplied RGBA.
 pub type Px = [u8; 4];
@@ -22,34 +25,6 @@ pub type TileKey = (i32, i32);
 pub const TILE: i32 = 128;
 pub const TILE_US: usize = TILE as usize;
 pub const TILE_LEN: usize = TILE_US * TILE_US;
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-fn next_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-pub struct Tile {
-    id: u64,
-    px: Box<[Px]>,
-}
-
-impl Tile {
-    /// `px` must hold exactly `TILE_LEN` pixels.
-    pub fn new(px: Vec<Px>) -> Self {
-        assert_eq!(px.len(), TILE_LEN);
-        Self { id: next_id(), px: px.into_boxed_slice() }
-    }
-    /// Unique per tile content for the lifetime of the process.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-    pub fn px(&self) -> &[Px] {
-        &self.px
-    }
-    pub fn is_blank(&self) -> bool {
-        self.px.iter().all(|p| p[3] == 0)
-    }
-}
 
 pub fn tile_rect(key: TileKey) -> IRect {
     let (x, y) = (key.0 * TILE, key.1 * TILE);
@@ -78,7 +53,7 @@ impl Default for Image {
 
 impl Image {
     pub fn new() -> Self {
-        Self { rev: next_id(), tiles: BTreeMap::new() }
+        Self { rev: tile::next_id(), tiles: BTreeMap::new() }
     }
 
     /// Changes whenever the pixels change. Clones share it.
@@ -97,7 +72,7 @@ impl Image {
 
     /// Whether both look the same, however they came about.
     pub fn same_pixels(&self, o: &Image) -> bool {
-        let same = |a: &Arc<Tile>, b: &Arc<Tile>| a.id == b.id || a.px == b.px;
+        let same = |a: &Arc<Tile>, b: &Arc<Tile>| a.same_pixels(b);
         self.rev == o.rev
             || (self.tiles.len() == o.tiles.len() && {
                 self.tiles.iter().zip(&o.tiles).all(|((k, a), (l, b))| k == l && same(a, b))
@@ -106,7 +81,7 @@ impl Image {
 
     /// Stores a tile, or removes it when it is `None` or fully transparent.
     pub fn set_tile(&mut self, key: TileKey, tile: Option<Arc<Tile>>) {
-        self.rev = next_id();
+        self.rev = tile::next_id();
         match tile {
             Some(t) if !t.is_blank() => {
                 self.tiles.insert(key, t);
@@ -119,7 +94,7 @@ impl Image {
 
     pub fn get(&self, x: i32, y: i32) -> Px {
         match self.tiles.get(&(x.div_euclid(TILE), y.div_euclid(TILE))) {
-            Some(t) => t.px[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize],
+            Some(t) => t.get((y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize),
             None => [0; 4],
         }
     }
@@ -137,14 +112,7 @@ impl Image {
             if r.intersect(&out) == r {
                 continue;
             }
-            for (y, row) in t.px.as_chunks::<TILE_US>().0.iter().enumerate() {
-                let first = row.iter().position(|p| p[3] != 0);
-                let last = row.iter().rposition(|p| p[3] != 0);
-                if let (Some(a), Some(b)) = (first, last) {
-                    let y = r.y0 + y as i32;
-                    out = out.union(&IRect::new(r.x0 + a as i32, y, r.x0 + b as i32 + 1, y + 1));
-                }
-            }
+            out = out.union(&t.bounds().translate(r.x0, r.y0));
         }
         out
     }
@@ -165,11 +133,15 @@ impl Image {
                 };
                 let tr = tile_rect(key);
                 let c = tr.intersect(&band_rect);
+                let (n, from) = (c.width() as usize, |y: i32| ((y - y0) as usize * w) + (c.x0 - r.x0) as usize);
+                if let Look::Solid(p) = t.look() {
+                    (c.y0..c.y1).for_each(|y| rows[from(y)..from(y) + n].fill(p));
+                    continue;
+                }
+                let px = t.px();
                 for y in c.y0..c.y1 {
                     let s = ((y - tr.y0) * TILE + (c.x0 - tr.x0)) as usize;
-                    let d = (y - y0) as usize * w + (c.x0 - r.x0) as usize;
-                    let n = c.width() as usize;
-                    rows[d..d + n].copy_from_slice(&t.px[s..s + n]);
+                    rows[from(y)..from(y) + n].copy_from_slice(&px[s..s + n]);
                 }
             }
         });
@@ -197,7 +169,7 @@ impl Image {
                 (!t.is_blank()).then(|| (key, Arc::new(t)))
             })
             .collect::<Vec<_>>();
-        Self { rev: next_id(), tiles: tiles.into_iter().collect() }
+        Self { rev: tile::next_id(), tiles: tiles.into_iter().collect() }
     }
 
     /// Rewrites every tile overlapping `region` through `f(key, pixels)`.
@@ -208,7 +180,7 @@ impl Image {
             .into_par_iter()
             .map(|key| {
                 let mut px = match self.tiles.get(&key) {
-                    Some(t) => t.px.to_vec(),
+                    Some(t) => t.px().to_vec(),
                     None => vec![[0u8; 4]; TILE_LEN],
                 };
                 f(key, &mut px);
@@ -225,15 +197,16 @@ impl Image {
         if dx.rem_euclid(TILE) == 0 && dy.rem_euclid(TILE) == 0 {
             let (kx, ky) = (dx / TILE, dy / TILE);
             let tiles = self.tiles.iter().map(|(k, t)| ((k.0 + kx, k.1 + ky), t.clone()));
-            return Image { rev: next_id(), tiles: tiles.collect() };
+            return Image { rev: tile::next_id(), tiles: tiles.collect() };
         }
         let b = self.tile_bounds();
         Image::from_pixels(b.translate(dx, dy), &self.read_rect(b))
     }
 
-    /// Bytes held by this image's pixels, ignoring sharing.
+    /// Bytes that this image's pixels need when they are in use, ignoring
+    /// sharing.
     pub fn byte_size(&self) -> usize {
-        self.tiles.len() * TILE_LEN * 4
+        self.tiles.values().map(|t| t.byte_size()).sum()
     }
 }
 
