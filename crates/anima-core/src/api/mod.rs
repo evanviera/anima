@@ -8,6 +8,7 @@
 
 mod film;
 mod look;
+mod motion;
 mod shots;
 #[cfg(test)]
 mod tests;
@@ -53,7 +54,8 @@ impl Tool {
 
 /// Everything that can be done with nothing but a project.
 pub fn tools() -> Vec<Tool> {
-    look::tools().into_iter().chain(shots::tools()).chain(film::tools()).collect()
+    let lists = [look::tools(), shots::tools(), motion::tools(), film::tools()];
+    lists.into_iter().flatten().collect()
 }
 
 /// What was found: words, and pictures as PNG or JPEG files.
@@ -103,6 +105,8 @@ pub fn change(p: &mut Project, tool: &str, args: Value, files: &HashMap<String, 
         "change_layers" => shots::change_layers(p, parse(args)?),
         "set_timing" => shots::set_timing(p, parse(args)?),
         "change_drawings" => shots::change_drawings(p, parse(args)?),
+        "move_layers" => motion::change(p, parse(args)?),
+        "bake_motion" => motion::bake(p, parse(args)?),
         "delete" => shots::delete(p, parse(args)?),
         "add_clips" => film::add(p, parse(args)?, files),
         "change_clips" => film::change(p, parse(args)?),

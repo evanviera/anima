@@ -8,6 +8,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
+- **Layer motion:** move, scale, turn and fade whole layers with keys, refine the curves in a graph, and turn the result into drawings when you want to go on by hand.
 - **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
 - **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
 - **Editor:** cut the film right in the app. Every clip is the shot itself, so what you draw is in the film at once. Tracks, trims, dissolves, punch-ins, titles, music, movies and your own voice.
@@ -57,6 +58,7 @@ The first build takes a few minutes; after that it is seconds. There are no othe
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
 | Camera tool / camera key / look through the camera | `Shift+C` / `Shift+D` / `Shift+T` |
+| Layer motion tool / key / graph | `Shift+M` / `Shift+A` / `Shift+F6` |
 | Compositor | `Shift+G` |
 | Final picture over the drawing | hold `Y`, or tap it to keep it on |
 | Switch between drawing and editing the film | `Shift+Tab` |
@@ -139,6 +141,24 @@ With the camera tool, drag inside the frame to pan, a corner to zoom and just ou
 
 Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is dimmed, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
+## Layer motion
+
+![A layer that moves, with its path, keys and curves](docs/motion.png)
+
+Whole layers and folders can move by themselves, without a new drawing for every frame.
+
+1. **Choose the layer motion tool** (`Shift+M`). Drag the layer to move it, a handle to scale it and next to the box to turn it. `Shift` keeps to the proportions, one direction or steps of 15°, and `Alt` scales from the opposite side. Without keys this counts for the whole shot.
+2. **Set the first key** with `Shift+A` or the diamond at the top. From then on every change sets a key at the frame you are on. The path of the layer is on the canvas, with its keys, which can be dragged there too.
+3. **Refine it in the graph** (`Shift+F6`) under the timeline. Every value has a curve: position, scale, rotation and opacity. Drag keys and handles, double-click a curve to add a key, drag a box around several. `Shift` keeps to one direction, `Alt` bends only one side of a key. The right-click menu has the easing, `Home` shows all of the curves, and the wheel zooms.
+4. **Turn it into drawings** when you want to go on by hand. *Motion › Turn motion into drawings…* makes real drawings where the layer moves, on ones, twos or as you like. The moving layer can stay below, hidden. You never have to do this: moving layers play and export as they are.
+
+- Drag the **pivot** with `Ctrl` to turn and scale around another point. It snaps to the corners, the edges and the middle.
+- The keys of the selected layers have a **row in the timeline**. Drag them, with `Alt` to copy, or right-click for the easing. A layer that is moved in time takes its keys along.
+- You can **draw on a layer that has moved**. The strokes land where you see them. *Motion › Show layers without motion* puts everything back to where it was drawn for a while.
+- Drawings and motion go together: a walk cycle on repeat that crosses the picture needs one key at each end.
+- What moves a **folder** moves everything in it, on top of how the layers in it move. Colour layers follow their lines.
+- *Copy motion* and *Paste motion* give one layer the motion of another.
+
 ## Compositor
 
 ![The compositor beside the canvas](docs/compositor.png)
@@ -199,9 +219,10 @@ Things to ask for:
 - "Which drawings are still marked *To fix*?"
 - "Lay out the storyboard in this folder as an animatic to the music, two seconds a panel, with a dissolve at the end."
 - "Look at shot 4. Does the timing of the jump feel right?"
+- "Let the cloud layer drift slowly to the left over the whole shot."
 - "Export the film, and every shot as a PNG sequence."
 
-It can look at frames, set up and change shots, layers, timing and marks, work on the edit, import, export and save. **It cannot draw or paint.**
+It can look at frames, set up and change shots, layers, timing and marks, move layers with keys, work on the edit, import, export and save. **It cannot draw or paint.**
 
 - You see at the bottom of the picture what it does, and **each change is one step that you can undo**. It can only undo its own last one.
 - Nothing changes while your pen is down. You can go on drawing in the meantime.

@@ -994,7 +994,7 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
         all.text(head.center(), Align2::CENTER_CENTER, now + 1.0, small.clone(), Color32::BLACK);
     }
     p.vline(x, rect.y_range(), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)));
-    if graph.shows(graph.active) {
+    if graph.shows(graph.active) && m.curve(graph.active).key_at(now as i32).is_none() {
         let v = m.curve(graph.active).at(now);
         p.circle(plot.at(graph.active, now, v), 3.0, color(graph.active), Stroke::new(1.0, theme::SUNKEN));
     }

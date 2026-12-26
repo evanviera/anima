@@ -183,26 +183,14 @@ impl App {
     /// of the canvas if there is nothing.
     fn drawn_bounds(&self, idx: usize) -> IRect {
         let (s, frame) = (self.shot(), self.cursor.frame);
-        let own = |i: usize| {
-            let l = &s.layers[i];
-            let image = &l.instances[l.resolve(frame)?].image;
+        let own = |image: &anima_core::Image| {
             let mut known = self.moving.bounds.borrow_mut();
             if known.len() > 500 {
                 known.clear();
             }
-            Some(*known.entry(image.rev()).or_insert_with(|| image.content_bounds())).filter(|r| !r.is_empty())
+            *known.entry(image.rev()).or_insert_with(|| image.content_bounds())
         };
-        let found = if s.layers[idx].folder {
-            let home = motion::place(&s.layers, idx, frame).map_or(Some(Affine::IDENTITY), |m| m.invert());
-            let inside = s.leaves(&[idx]).into_iter().filter(|i| s.layers[*i].coloring.is_none());
-            let there = |i: usize| {
-                let m = motion::place(&s.layers, i, frame).unwrap_or(Affine::IDENTITY).then(&home?);
-                Some(m.map_rect(&own(i)?))
-            };
-            inside.filter_map(there).reduce(|a, b| a.union(&b))
-        } else {
-            own(idx)
-        };
+        let found = motion::drawn_box(&s.layers, idx, frame, &own);
         found.unwrap_or(self.project.canvas())
     }
 

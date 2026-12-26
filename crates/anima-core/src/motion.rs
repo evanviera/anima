@@ -2,7 +2,8 @@
 //! curve with keys that can be shaped by hand.
 
 use crate::doc::Layer;
-use crate::geom::Affine;
+use crate::geom::{Affine, IRect};
+use crate::image::Image;
 use crate::keyed::Ease;
 use std::sync::Arc;
 
@@ -678,6 +679,23 @@ pub fn at_home(layers: &[Arc<Layer>]) -> Vec<Arc<Layer>> {
         false => Arc::new(Layer { motion: Motion::default(), ..Layer::clone(l) }),
     };
     layers.iter().map(home).collect()
+}
+
+/// Around what is seen on a layer or in a folder at a frame, as it was drawn.
+/// None if there is nothing. `of` knows what is on a drawing.
+pub fn drawn_box(layers: &[Arc<Layer>], idx: usize, frame: u32, of: &dyn Fn(&Image) -> IRect) -> Option<IRect> {
+    let own = |l: &Layer| Some(of(&l.instances[l.resolve(frame)?].image)).filter(|r| !r.is_empty());
+    if !layers[idx].folder {
+        return own(&layers[idx]);
+    }
+    let home = place(layers, idx, frame).map_or(Some(Affine::IDENTITY), |m| m.invert())?;
+    let below = layers[..idx].iter().rposition(|l| l.depth <= layers[idx].depth).map_or(0, |i| i + 1);
+    let inside = (below..idx).filter(|i| !layers[*i].folder && layers[*i].coloring.is_none());
+    let there = |i: usize| {
+        let m = place(layers, i, frame).unwrap_or(Affine::IDENTITY).then(&home);
+        Some(m.map_rect(&own(&layers[i])?))
+    };
+    inside.filter_map(there).reduce(|a, b| a.union(&b))
 }
 
 /// Whether a layer is ever seen anywhere else than where it was drawn.

@@ -227,6 +227,9 @@ pub(super) fn layer(p: &Project, s: &Shot, idx: usize) -> Value {
     if let Timing::Follows(of) = l.timing {
         v["timing_follows"] = json!(format!("l{of}"));
     }
+    if let Some(m) = super::motion::describe(&l.motion) {
+        v["motion"] = m;
+    }
     v
 }
 
