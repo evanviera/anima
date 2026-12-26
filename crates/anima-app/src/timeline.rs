@@ -169,6 +169,8 @@ fn transport(app: &mut App, ui: &mut Ui) {
     let bar = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 4));
     bar.show(ui, |ui| {
         ui.horizontal(|ui| {
+            // What there is no room for in a narrow window.
+            let (wide, tiny) = (ui.available_width() > 1270.0, ui.available_width() < 1070.0);
             ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
             commands::icon(app, ui, Cmd::FirstFrame, Icon::First, 24.0);
             commands::icon(app, ui, Cmd::PrevDrawing, Icon::Prev, 24.0);
@@ -188,7 +190,8 @@ fn transport(app: &mut App, ui: &mut Ui) {
             }
             let len = app.shot().len();
             let secs = len as f32 / app.project.fps;
-            ui.label(egui::RichText::new(format!("/ {len}   {secs:.1} s   {} fps", app.project.fps)).color(theme::DIM));
+            let more = if tiny { String::new() } else { format!("   {secs:.1} s   {} fps", app.project.fps) };
+            ui.label(egui::RichText::new(format!("/ {len}{more}")).color(theme::DIM));
             separator(ui);
 
             commands::icon(app, ui, Cmd::NewDrawing, Icon::Plus, 24.0);
@@ -197,7 +200,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             commands::icon(app, ui, Cmd::DeleteDrawing, Icon::Trash, 24.0);
             ui.add_space(4.0);
             timing::exposure_field(app, ui);
-            exposure_menu(app, ui);
+            exposure_menu(app, ui, !wide);
             separator(ui);
 
             commands::icon(app, ui, Cmd::OnionSkin, Icon::Light, 24.0);
@@ -206,19 +209,19 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let menu = |text: &str| egui::containers::menu::MenuButton::new(text.to_owned()).config(config.clone());
             menu("Light table").ui(ui, |ui| light_table::settings(app, ui));
             menu("Flip").ui(ui, |ui| light_table::flip_settings(app, ui));
-            separator(ui);
-
-            ui.checkbox(&mut app.prefs.auto_create, "Auto new")
-                .on_hover_text("Painting where there is no drawing adds one");
-            ui.add_space(6.0);
-            ui.checkbox(&mut app.prefs.auto_break, "Auto split")
-                .on_hover_text("Painting in the middle of a hold splits it, so the frames before stay as they are");
+            if wide {
+                separator(ui);
+                automatic(app, ui);
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let zoom = egui::Slider::new(&mut app.timeline.cell, 3.0..=90.0).logarithmic(true).show_value(false);
-                ui.spacing_mut().slider_width = 80.0;
-                ui.add(zoom).on_hover_text("Timeline zoom (Ctrl + wheel)");
-                ui.add_space(6.0);
+                if !tiny {
+                    let zoom =
+                        egui::Slider::new(&mut app.timeline.cell, 3.0..=90.0).logarithmic(true).show_value(false);
+                    ui.spacing_mut().slider_width = 80.0;
+                    ui.add(zoom).on_hover_text("Timeline zoom (Ctrl + wheel)");
+                    ui.add_space(6.0);
+                }
                 ui.toggle_value(&mut app.prefs.show_shots, "Shots").on_hover_text("Show the shots of this project");
                 ui.toggle_value(&mut app.prefs.play_project, "Play all")
                     .on_hover_text("Play the whole project instead of this shot");
@@ -237,7 +240,15 @@ fn separator(ui: &mut Ui) {
     ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, theme::RAISED));
 }
 
-fn exposure_menu(app: &mut App, ui: &mut Ui) {
+/// What painting does with the drawings of a layer.
+fn automatic(app: &mut App, ui: &mut Ui) {
+    ui.checkbox(&mut app.prefs.auto_create, "Auto new").on_hover_text("Painting where there is no drawing adds one");
+    ui.add_space(6.0);
+    ui.checkbox(&mut app.prefs.auto_break, "Auto split")
+        .on_hover_text("Painting in the middle of a hold splits it, so the frames before stay as they are");
+}
+
+fn exposure_menu(app: &mut App, ui: &mut Ui, with_automatic: bool) {
     let r = ui.menu_button("Timing", |ui| {
         timing::drawing_items(app, ui);
         ui.separator();
@@ -247,6 +258,9 @@ fn exposure_menu(app: &mut App, ui: &mut Ui) {
         });
         ui.checkbox(&mut app.prefs.overwrite, "Paste and drop over what is there")
             .on_hover_text("Off, later drawings make room. Hold Shift while dragging drawings for the other way.");
+        if with_automatic {
+            automatic(app, ui);
+        }
     });
     r.response.on_hover_text("Exposure of the selected drawings, or of the whole layer");
 }
