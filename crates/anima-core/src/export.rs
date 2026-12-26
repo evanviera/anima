@@ -269,6 +269,42 @@ mod tests {
     }
 
     #[test]
+    fn movies_have_the_sound_in_the_right_place() {
+        use crate::sound::{Clip, Sound};
+        if !has_ffmpeg() {
+            return;
+        }
+        // Half a second of a loud tone, from the middle of a one second shot.
+        let rate = 48_000u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + rate).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend(rate.to_le_bytes());
+        wav.extend((0..rate / 2).flat_map(|i| (((i as f32 * 0.06).sin() * 20_000.0) as i16).to_le_bytes()));
+        let mut p = Project::new("p", 64, 48, 24.0);
+        let s = p.shot_mut(0);
+        s.layers = vec![Arc::new(Layer::with_instances("a", 0, vec![Instance::blank(24)]))];
+        s.sounds.push(Sound::new(Arc::new(Clip::new("tone.wav", wav)), 12));
+
+        let dir = std::env::temp_dir().join(format!("anima-movie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.mp4", "a.mov"] {
+            let path = dir.join(name);
+            export_movie(&p, Range::Shot(0), &path, &Progress::default()).unwrap();
+            let clip = Clip::read(&path).unwrap();
+            let loud = |from, to| clip.audio().peak(from, to).map_or(0.0, |p| p.1);
+            assert!((clip.audio().seconds() - 1.0).abs() < 0.06, "{name}: {}", clip.audio().seconds());
+            assert!(loud(0.0, 0.45) < 0.02 && loud(0.55, 0.95) > 0.5, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn sequence_round_trip() {
         let dir = std::env::temp_dir().join(format!("anima-seq-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

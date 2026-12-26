@@ -40,6 +40,8 @@ struct State {
     /// Somebody wants the device to be open.
     wanted: bool,
     used: Instant,
+    /// The device asks for samples.
+    open: bool,
     /// Time between handing over a sample and hearing it.
     delay: f64,
     error: Option<String>,
@@ -50,6 +52,7 @@ impl State {
     /// seconds from `now`.
     fn fill(&mut self, now: Instant, delay: f64, rate: u32, out: &mut [[f32; 2]]) {
         out.fill([0.0; 2]);
+        self.open = true;
         self.delay += (delay.clamp(0.0, 0.5) - self.delay) * 0.2;
         let Some(p) = &mut self.playing else { return };
         self.used = now;
@@ -124,6 +127,7 @@ impl Shared {
             drop(s);
             let result = output::run(self);
             let mut s = self.lock();
+            s.open = false;
             if let Err(e) = result {
                 log::warn!("sound output: {e}");
                 // A device that was unplugged is replaced by the next one.
@@ -143,7 +147,7 @@ pub struct Speaker {
 
 impl Default for Speaker {
     fn default() -> Self {
-        let state = State { playing: None, wanted: false, used: Instant::now(), delay: 0.03, error: None };
+        let state = State { playing: None, wanted: false, open: false, used: Instant::now(), delay: 0.03, error: None };
         Speaker { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new() }), started: false }
     }
 }
@@ -170,7 +174,9 @@ impl Speaker {
     /// heard, for the picture to wait.
     fn play(&mut self, mix: Mix, from: f64, part: Range<f64>, looped: bool) -> f64 {
         let mut s = self.shared.lock();
-        let delay = s.delay.min(0.2);
+        // The next samples are asked for a moment from now, or once the device
+        // is open; nothing of the beginning should be lost until then.
+        let delay = if s.open { (s.delay + 0.02).min(0.25) } else { 0.15 };
         let began = Instant::now() + Duration::from_secs_f64(delay);
         s.playing = Some(Playing { mix, from, part, looped, began, clock: UNKNOWN, gain: 0.0, ending: false });
         s.error = None;
@@ -302,7 +308,7 @@ mod tests {
             gain: 0.0,
             ending: false,
         };
-        let mut s = State { playing: Some(playing), wanted: false, used: began, delay: 0.0, error: None };
+        let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut out = vec![[0.0; 2]; 480];
         let mut last = |s: &mut State, ms: u64, delay: f64| {
             s.fill(at(ms), delay, 48_000, &mut out);
@@ -330,7 +336,7 @@ mod tests {
         let part = 0.5..0.52; // two buffers exactly
         let (clock, gain) = (UNKNOWN, 0.0);
         let playing = Playing { mix: ramp(), from: 0.5, part, looped: false, began, clock, gain, ending: false };
-        let mut s = State { playing: Some(playing), wanted: false, used: began, delay: 0.0, error: None };
+        let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut heard = Vec::new();
         for ms in [0, 10, 20] {
             let mut out = vec![[0.0; 2]; 480];
@@ -356,7 +362,7 @@ mod tests {
             gain: 1.0,
             ending: false,
         };
-        let mut s = State { playing: Some(playing), wanted: false, used: began, delay: 0.0, error: None };
+        let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut out = vec![[0.0; 2]; 1440];
         s.fill(began - Duration::from_millis(5), 0.0, 48_000, &mut out);
         assert_eq!(out[230], [0.0; 2], "not yet");

@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::commands::{Cmd, HELD, TABLE};
 use crate::keys::{self, KeyPrefs, Keymap, Layout};
 use crate::theme;
-use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use egui::{vec2, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 
 #[derive(Default)]
 pub struct Editor {
@@ -12,6 +12,8 @@ pub struct Editor {
     /// The next key that is pressed is for this command.
     waiting: Option<Cmd>,
     mouse: bool,
+    /// The search field had the keyboard once.
+    focused: bool,
     note: String,
 }
 
@@ -56,7 +58,7 @@ pub fn show(ui: &mut Ui, e: &mut Editor, app: &mut App) -> bool {
         egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| mouse(app, ui));
     } else {
         head(app, ui, e);
-        egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| list(app, ui, e));
+        egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, false]).show(ui, |ui| list(app, ui, e));
     }
     ui.add_space(4.0);
     let mut close = false;
@@ -103,7 +105,11 @@ fn head(app: &mut App, ui: &mut Ui, e: &mut Editor) {
         });
     });
     let hint = "Search for a command or a key";
-    ui.add(egui::TextEdit::singleline(&mut e.search).hint_text(hint).desired_width(f32::INFINITY));
+    let field = egui::TextEdit::singleline(&mut e.search).hint_text(hint).desired_width(f32::INFINITY);
+    let r = ui.add(field);
+    if !std::mem::replace(&mut e.focused, true) {
+        r.request_focus();
+    }
 }
 
 fn list(app: &mut App, ui: &mut Ui, e: &mut Editor) {
@@ -126,7 +132,10 @@ fn list(app: &mut App, ui: &mut Ui, e: &mut Editor) {
         for (cmd, label, _) in rows {
             ui.horizontal(|ui| {
                 ui.set_height(22.0);
-                ui.add_sized([330.0, 20.0], egui::Label::new(*label).halign(egui::Align::LEFT).truncate());
+                ui.allocate_ui_with_layout(vec2(330.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(330.0);
+                    ui.add(egui::Label::new(*label).truncate());
+                });
                 for k in map.of(*cmd) {
                     let text =
                         RichText::new(format!("{}  ×", keys::shown(k, ui.ctx()))).size(11.5).color(theme::ACCENT);
@@ -135,7 +144,8 @@ fn list(app: &mut App, ui: &mut Ui, e: &mut Editor) {
                     }
                 }
                 if e.waiting == Some(*cmd) {
-                    if ui.button(RichText::new("Press a key…").color(egui::Color32::BLACK)).clicked() {
+                    let text = RichText::new("Press a key…").color(egui::Color32::BLACK);
+                    if ui.add(egui::Button::new(text).fill(theme::ACCENT)).clicked() {
                         e.waiting = None;
                     }
                     ui.weak("Esc to cancel");

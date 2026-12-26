@@ -467,7 +467,6 @@ impl App {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
                     app.go_to_shot(s);
                     app.add_sound(clip);
-                    app.toast(format!("Added {} below the layers", stem(&path)));
                 }
                 Err(e) => app.error(format!("Could not import {}: {e}", path.display())),
             })
@@ -554,12 +553,12 @@ impl App {
 
     /// Files dropped on the window or given on the command line.
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
-        let (mut projects, mut layers) = (Vec::new(), Vec::new());
+        let (mut projects, mut layers, mut sounds) = (Vec::new(), Vec::new(), Vec::new());
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),
                 "cfg" => self.import_keys(path),
-                e if sound::EXTENSIONS.contains(&e) => self.import_sound(path),
+                e if sound::EXTENSIONS.contains(&e) => sounds.push(path),
                 e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),
                 e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),
                 _ => self.error(format!("Anima cannot open {}", path.display())),
@@ -572,8 +571,10 @@ impl App {
         if !projects.is_empty() {
             projects.truncate(1);
             projects.append(&mut layers);
+            projects.append(&mut sounds);
             return self.ask_then(After::Open(projects));
         }
+        sounds.into_iter().for_each(|p| self.import_sound(p));
         if self.path.is_none() && !self.dirty() {
             // In place of an untouched new project, with a size of its own.
             if let Some(i) = layers.iter().position(is_photoshop) {

@@ -50,12 +50,29 @@ impl App {
         self.edit_keyed(label, key, |p, c| f(&mut list(p, c.shot, at.project)[at.idx]));
     }
 
+    /// One past the last frame that the sound is heard in, on its own clock.
+    fn sound_end(&self, s: &Sound) -> i64 {
+        s.start + (s.clip.ready().map_or(0.0, |a| a.seconds()) * self.project.fps as f64).ceil() as i64
+    }
+
     pub fn add_sound(&mut self, clip: Clip) {
         let clip = Arc::new(clip);
-        let start = self.shot().range().start as i64;
-        self.edit_shot("Import sound", |s, _| s.sounds.push(Sound::new(clip.clone(), start)));
+        let sound = Sound::new(clip.clone(), self.shot().range().start as i64);
+        let end = self.sound_end(&sound);
+        // Drawing to a line of dialogue starts with hearing all of it.
+        let fresh = self.shot().marks.is_none() && self.shot().len() as i64 <= end.min(1);
+        self.edit_shot("Import sound", |s, _| {
+            s.sounds.push(sound);
+            if fresh {
+                s.marks = Some((0, end as u32 - 1));
+            }
+        });
         audio::prepare(vec![clip], &self.files.ctx);
         self.prepare_sounds();
+        self.toast(match fresh {
+            true => "The shot is as long as the sound now. Clear the in and out marks to change that.",
+            false => "The sound is below the layers",
+        });
     }
 }
 
@@ -193,6 +210,13 @@ fn menu(app: &mut App, ui: &mut Ui, at: Place) {
     if ui.button("Start at the playhead").clicked() {
         let frame = app.cursor.frame as i64 - if at.project { offset } else { 0 };
         app.edit_sound("Move sound", 0, at, |s| s.start = frame);
+        return ui.close();
+    }
+    if ui.button("End the shot with the sound").on_hover_text("Sets the out mark").clicked() {
+        let end = app.sound_end(app.sound(at)) + if at.project { offset } else { 0 };
+        if end > start {
+            app.edit_shot("End with the sound", |s, _| s.marks = Some((start as u32, end as u32 - 1)));
+        }
         return ui.close();
     }
     ui.separator();
