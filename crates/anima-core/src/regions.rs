@@ -9,6 +9,7 @@ use crate::color::unpremultiply;
 use crate::doc::Layer;
 use crate::geom::IRect;
 use crate::image::{tile_rect, tiles_in, Image, Px, Tile, TILE, TILE_LEN};
+use crate::motion;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -59,6 +60,9 @@ impl Request {
         if lines.is_empty() && !sources(layers, idx).is_empty() {
             return None; // before or after the lines, colour would run everywhere
         }
+        // Lines that move can bring paint into view from anywhere.
+        let all = |r: IRect, i: &Arc<Image>| r.union(&i.tile_bounds());
+        let canvas = if motion::moves(layers, idx) { lines.iter().fold(canvas, all) } else { canvas };
         let r = Request { marks, lines, gaps: c.gaps, threshold: c.threshold, canvas };
         (!r.marks.is_blank()).then_some(r)
     }

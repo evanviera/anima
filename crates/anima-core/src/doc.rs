@@ -17,6 +17,7 @@ use crate::comp::Look;
 use crate::film::Cut;
 use crate::geom::IRect;
 use crate::image::{Image, TILE};
+use crate::motion::{self, Channel, Motion};
 use crate::regions;
 use crate::render;
 use crate::sound::Sound;
@@ -190,6 +191,8 @@ pub struct Layer {
     /// Id of the [`Group`] it was put into. See [`Shot::group_of`].
     pub group: Option<u64>,
     pub timing: Timing,
+    /// Where it goes over time, counted in frames of the shot.
+    pub motion: Motion,
 }
 
 impl Layer {
@@ -220,6 +223,7 @@ impl Layer {
             coloring: None,
             group: None,
             timing: Timing::Free,
+            motion: Motion::default(),
         }
     }
 
@@ -465,6 +469,7 @@ impl Layer {
         let mut l = Layer { id: new_id(), start: start?, instances: out, ..self.clone_meta() };
         l.pre = Behavior::None;
         l.post = Behavior::None;
+        l.motion.shift(-(from as i32));
         Some(l)
     }
 
@@ -761,8 +766,16 @@ impl Shot {
         while instances.len() > 1 && instances.last().is_some_and(|i| i.image.is_blank()) {
             instances.pop();
         }
-        let baked =
-            Layer { start, instances, coloring: None, pre: Behavior::None, post: Behavior::None, ..(*l).clone() };
+        let baked = Layer {
+            start,
+            instances,
+            coloring: None,
+            pre: Behavior::None,
+            post: Behavior::None,
+            // It went where the lines go.
+            motion: motion::of(&self.layers, idx).clone(),
+            ..(*l).clone()
+        };
         self.layers[idx] = Arc::new(baked);
         true
     }
@@ -784,8 +797,9 @@ impl Shot {
         pair[0].blend = BlendMode::Normal;
         pair[0].clip = false;
         pair.iter_mut().for_each(|l| l.visible = true);
-        let flat = self.flatten(&pair.map(Arc::new));
+        let flat = self.flatten(&pair.map(Arc::new), canvas, true);
         let merged = Layer {
+            motion: flat.motion,
             opacity: 1.0,
             start: flat.start,
             instances: flat.instances,
@@ -810,8 +824,10 @@ impl Shot {
             self.bake_coloring(i, canvas);
         });
         let folder = self.layers[idx].clone();
-        let flat = self.flatten(&self.layers[span.start..idx]);
+        let alone = folder.motion.is_still();
+        let flat = self.flatten(&self.layers[span.start..idx], canvas, alone);
         let merged = Layer {
+            motion: if alone { flat.motion } else { folder.motion.clone() },
             folder: false,
             blend: if folder.blend == BlendMode::PassThrough { BlendMode::Normal } else { folder.blend },
             start: flat.start,
@@ -826,39 +842,58 @@ impl Shot {
     }
 
     /// A layer showing what `parts` show together, with a cut wherever any of
-    /// them has one.
-    fn flatten(&self, parts: &[Arc<Layer>]) -> Layer {
-        let paint: Vec<&Arc<Layer>> = parts.iter().filter(|l| !l.folder).collect();
+    /// them has one or moves. If all of them move alike, the new layer can do
+    /// that instead, unless `keep` is false.
+    fn flatten(&self, parts: &[Arc<Layer>], canvas: IRect, keep: bool) -> Layer {
+        let mut parts = parts.to_vec();
+        let paint = |l: &&Arc<Layer>| !l.folder;
+        let mut common = parts.iter().find(paint).map(|l| l.motion.clone()).unwrap_or_default();
+        let alike = |l: &Arc<Layer>| if l.folder { l.motion.is_still() } else { l.motion == common };
+        // Fading each is not the same as fading all together.
+        if keep && common.without_place().is_still() && parts.iter().all(alike) {
+            parts.iter_mut().for_each(|l| Arc::make_mut(l).motion = Motion::default());
+        } else {
+            common = Motion::default();
+        }
+        let paint: Vec<&Arc<Layer>> = parts.iter().filter(paint).collect();
+        let moving = parts.iter().any(|l| l.motion.changes());
         let hold = paint.iter().all(|l| l.post == Behavior::Hold);
         // Without a common hold, loops have to be written out in full.
         let own = paint.iter().map(|l| l.end()).max().unwrap_or(1);
-        let end = if hold || paint.iter().all(|l| l.post == Behavior::None) { own } else { own.max(self.len()) };
+        let ends = paint.iter().all(|l| l.post == Behavior::None);
+        let end = if ends || (hold && !moving) { own } else { own.max(self.len()) };
         let from = if paint.iter().all(|l| l.pre == Behavior::None) {
             paint.iter().map(|l| l.start).min().unwrap_or(0)
         } else {
             0
         };
-        let mut cache: HashMap<Vec<Option<u64>>, Arc<Image>> = HashMap::new();
+        let area = sheet_around(canvas);
+        let mut cache: HashMap<(Vec<Option<u64>>, Vec<[u32; 6]>), Arc<Image>> = HashMap::new();
         let mut out: Vec<Instance> = Vec::new();
         let mut last = None;
         for f in from..end {
+            let poses: Vec<[u32; 6]> = match moving {
+                true => parts.iter().map(|l| Channel::ALL.map(|c| l.motion.curve(c).at(f as f32).to_bits())).collect(),
+                false => Vec::new(),
+            };
             let now: Vec<Option<usize>> = paint.iter().map(|l| l.resolve(f)).collect();
+            let now = (now, poses);
             if last.as_ref() == Some(&now) {
                 out.last_mut().unwrap().len += 1;
                 continue;
             }
-            let revs = now.iter().zip(&paint).map(|(i, l)| i.map(|i| l.instances[i].image.rev())).collect();
+            let revs = now.0.iter().zip(&paint).map(|(i, l)| i.map(|i| l.instances[i].image.rev())).collect();
+            let key = (revs, now.1.clone());
             last = Some(now);
-            let image = cache
-                .entry(revs)
-                .or_insert_with(|| Arc::new(render::flatten_image(&render::steps(parts, f, &[], &|_| None))));
-            out.push(Instance::new(image.clone(), 1));
+            let draw = || Arc::new(render::flatten_image(&render::steps(&parts, f, &[], &|_| None), area));
+            out.push(Instance::new(cache.entry(key).or_insert_with(draw).clone(), 1));
         }
         if out.is_empty() {
             out.push(Instance::blank(1));
         }
         let mut l = Layer::with_instances("", from, out);
         l.post = if hold { Behavior::Hold } else { Behavior::None };
+        l.motion = common;
         l
     }
 
@@ -869,20 +904,33 @@ impl Shot {
             return None;
         }
         let halves = |from: u32, to: u32| -> Vec<Arc<Layer>> {
-            let part = |l: &Arc<Layer>| {
+            // Others may be clipped to it even where it shows nothing.
+            let holds = |i: usize| {
+                let next = self.layers[i + 1..].iter().find(|o| o.depth <= self.layers[i].depth);
+                next.is_some_and(|o| o.clip && o.depth == self.layers[i].depth)
+            };
+            let part = |(i, l): (usize, &Arc<Layer>)| {
                 if l.folder {
-                    return Some(Arc::new(l.duplicate()));
+                    let mut l = l.duplicate();
+                    l.motion.shift(-(from as i32));
+                    return Some(Arc::new(l));
                 }
                 // A single held drawing (a background) stays a held drawing.
                 if l.instances.len() == 1 && l.post == Behavior::Hold && l.start <= from {
                     let mut l = l.duplicate();
                     l.set_exposure(0, l.end().min(to).saturating_sub(from));
                     l.start = 0;
+                    l.motion.shift(-(from as i32));
                     return Some(Arc::new(l));
                 }
-                l.bake(from, to).map(Arc::new)
+                let baked = l.bake(from, to).or_else(|| {
+                    let empty =
+                        || Layer { id: new_id(), start: 0, instances: vec![Instance::blank(1)], ..l.clone_meta() };
+                    holds(i).then(empty)
+                });
+                baked.map(Arc::new)
             };
-            let made: Vec<_> = self.layers.iter().map(part).collect();
+            let made: Vec<_> = self.layers.iter().enumerate().map(part).collect();
             let ids = self.layers.iter().zip(&made).filter_map(|(o, n)| Some((o.id, n.as_ref()?.id))).collect();
             let mut v: Vec<_> = made.into_iter().flatten().collect();
             v.iter_mut().for_each(|l| relink(Arc::make_mut(l), &ids));
@@ -935,6 +983,16 @@ pub struct Project {
     pub media: Vec<crate::film::Source>,
 }
 
+/// As much as can be painted on around a canvas.
+fn sheet_around(canvas: IRect) -> IRect {
+    let more = |v: i32| {
+        let v = (Project::MAX_SIZE as i32 - v).max(0) / 2;
+        v - v % TILE
+    };
+    let (x, y) = (more(canvas.width()), more(canvas.height()));
+    IRect::new(canvas.x0 - x, canvas.y0 - y, canvas.x1 + x, canvas.y1 + y)
+}
+
 impl Project {
     pub const MAX_SIZE: u32 = 8192;
 
@@ -962,12 +1020,7 @@ impl Project {
     /// The area that can be painted on: past the canvas on every side, as far
     /// as graphics memory allows.
     pub fn sheet(&self) -> IRect {
-        let more = |v: u32| {
-            let v = Self::MAX_SIZE.saturating_sub(v) / 2;
-            (v - v % TILE as u32) as i32
-        };
-        let (x, y) = (more(self.width), more(self.height));
-        IRect::new(-x, -y, self.width as i32 + x, self.height as i32 + y)
+        sheet_around(self.canvas())
     }
 
     /// The canvas and everything else the camera of a shot sees. Filling an
@@ -1065,6 +1118,7 @@ impl Project {
         for s in 0..self.shots.len() {
             let shot = self.shot_mut(s);
             for l in 0..shot.layers.len() {
+                shot.layer_mut(l).motion.move_paper(dx, dy);
                 for inst in &mut shot.layer_mut(l).instances {
                     let moved = done.entry(inst.image.rev()).or_insert_with(|| Arc::new(inst.image.translated(dx, dy)));
                     inst.image = moved.clone();

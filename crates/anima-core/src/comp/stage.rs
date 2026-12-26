@@ -2,8 +2,9 @@
 
 use crate::blend::{over, BlendMode};
 use crate::geom::{Affine, IRect};
+use crate::motion::join;
 use crate::pic::{mix, warp, Pic, Rgba, CLEAR};
-use crate::render::{flatten_reduced, painted, Step};
+use crate::render::{drawn, flatten_reduced, group_end, Step};
 use std::ops::Range;
 
 /// Runs a compositing program through the camera. `place` takes each layer
@@ -13,7 +14,7 @@ use std::ops::Range;
 /// Layers that move together are put together first and then moved, which is
 /// both quicker and cleaner than moving each and leaves no seams between them.
 pub fn view(steps: &[Step], place: &dyn Fn(usize) -> Affine, rect: IRect, paper: Rgba) -> Pic {
-    let v = View { steps, place, rect };
+    let v = View { steps, places: places(steps, place), rect };
     if let Some(m) = v.common(0..steps.len()) {
         let flat = flat(steps, &m, rect, paper);
         return if paper[3] > 0.0 { flat.map(|p| on(p, paper)) } else { flat };
@@ -21,6 +22,24 @@ pub fn view(steps: &[Step], place: &dyn Fn(usize) -> Affine, rect: IRect, paper:
     let mut out = Pic::filled(rect, paper);
     v.run(0..steps.len(), &mut out, paper);
     out
+}
+
+/// Where each step takes what it draws: to its place on the paper, and from
+/// there on to the result.
+pub fn places(steps: &[Step], place: &dyn Fn(usize) -> Affine) -> Vec<Affine> {
+    let mut around: Vec<Option<Affine>> = vec![None];
+    let one = |s: &Step| {
+        let now = *around.last().expect("groups are complete");
+        match s {
+            Step::Draw { layer, .. } => return now.map_or(place(*layer), |m| m.then(&place(*layer))),
+            Step::Push { place, .. } => around.push(join(*place, now)),
+            Step::Pop { .. } => {
+                around.pop();
+            }
+        }
+        Affine::IDENTITY
+    };
+    steps.iter().map(one).collect()
 }
 
 fn on(top: Rgba, low: Rgba) -> Rgba {
@@ -35,7 +54,7 @@ fn flat(steps: &[Step], m: &Affine, rect: IRect, paper: Rgba) -> Pic {
     // result can be and takes a fraction of the memory.
     let shrink = inv.a.hypot(inv.b).max(inv.c.hypot(inv.d));
     let level = (shrink.max(1.0).log2() + 1e-4).floor().min(7.0) as u32;
-    let area = inv.map_rect(&rect).inflate(4 << level).intersect(&painted(steps));
+    let area = inv.map_rect(&rect).inflate(4 << level).intersect(&drawn(steps));
     let pic = flatten_reduced(steps, area, level, paper);
     let size = (1u32 << level) as f32;
     warp(&pic, &Affine::scale(size, size).then(m), rect)
@@ -43,35 +62,17 @@ fn flat(steps: &[Step], m: &Affine, rect: IRect, paper: Rgba) -> Pic {
 
 struct View<'a> {
     steps: &'a [Step],
-    place: &'a dyn Fn(usize) -> Affine,
+    /// The place of everything that is drawn, by step.
+    places: Vec<Affine>,
     rect: IRect,
 }
 
 impl View<'_> {
     /// The place of all layers in a range, if it is the same.
     fn common(&self, range: Range<usize>) -> Option<Affine> {
-        let mut places = self.steps[range].iter().filter_map(|s| match s {
-            Step::Draw { layer, .. } => Some((self.place)(*layer)),
-            _ => None,
-        });
+        let mut places = range.filter(|i| matches!(self.steps[*i], Step::Draw { .. })).map(|i| self.places[i]);
         let first = places.next().unwrap_or(Affine::IDENTITY);
         places.all(|p| p == first).then_some(first)
-    }
-
-    /// The end of the group of steps that starts at `at`.
-    fn item(&self, at: usize) -> usize {
-        let mut depth = 0;
-        for (i, s) in self.steps.iter().enumerate().skip(at) {
-            match s {
-                Step::Draw { .. } => {}
-                Step::Push { .. } => depth += 1,
-                Step::Pop { .. } => depth -= 1,
-            }
-            if depth == 0 {
-                return i + 1;
-            }
-        }
-        self.steps.len()
     }
 
     /// Draws steps onto `out`. `floor` is what erasing reveals.
@@ -80,12 +81,12 @@ impl View<'_> {
         let mut batch: Option<(Range<usize>, Affine)> = None;
         let mut at = range.start;
         while at < range.end {
-            let item = at..self.item(at).min(range.end);
+            let item = at..(group_end(self.steps, at) + 1).min(range.end);
             at = item.end;
             let plain = |b: &BlendMode, atop: &bool| *b == BlendMode::Normal && !atop;
             let simple = match (&self.steps[item.start], &self.steps[item.end - 1]) {
                 (Step::Draw { blend, atop, .. }, _) => plain(blend, atop),
-                (Step::Push { copy: false }, Step::Pop { blend, atop, .. }) => plain(blend, atop),
+                (Step::Push { copy: false, .. }, Step::Pop { blend, atop, .. }) => plain(blend, atop),
                 _ => false,
             };
             let common = self.common(item.clone());
@@ -109,10 +110,10 @@ impl View<'_> {
                         blend: BlendMode::Normal,
                         atop: false,
                     };
-                    let top = flat(&[alone], &(self.place)(*layer), self.rect, CLEAR);
+                    let top = flat(&[alone], &self.places[item.start], self.rect, CLEAR);
                     combine(out, &top, *opacity, *blend, *atop, floor);
                 }
-                (Step::Push { copy }, Step::Pop { opacity, blend, atop }) => {
+                (Step::Push { copy, .. }, Step::Pop { opacity, blend, atop }) => {
                     let inner = item.start + 1..item.end - 1;
                     let mut top = match (copy, common) {
                         (true, _) => out.clone(),

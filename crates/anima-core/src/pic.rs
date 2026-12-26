@@ -176,13 +176,23 @@ impl Pic {
     }
 
     pub fn halved(&self, outside: Outside) -> Pic {
+        self.halved_in((true, true), outside)
+    }
+
+    /// Half as wide, half as high or both.
+    fn halved_in(&self, (wide, high): (bool, bool), outside: Outside) -> Pic {
         let r = self.rect;
-        let rect =
-            IRect::new(r.x0.div_euclid(2), r.y0.div_euclid(2), (r.x1 + 1).div_euclid(2), (r.y1 + 1).div_euclid(2));
+        let (kx, ky) = (1 + wide as i32, 1 + high as i32);
+        let rect = IRect::new(
+            r.x0.div_euclid(kx),
+            r.y0.div_euclid(ky),
+            (r.x1 + kx - 1).div_euclid(kx),
+            (r.y1 + ky - 1).div_euclid(ky),
+        );
         Pic::from_fn(rect, |x, y| {
-            let p = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| match outside {
-                Outside::Nothing => self.at(x * 2 + i, y * 2 + j),
-                Outside::Frame => self.at((x * 2 + i).clamp(r.x0, r.x1 - 1), (y * 2 + j).clamp(r.y0, r.y1 - 1)),
+            let p = [(0, 0), (kx - 1, 0), (0, ky - 1), (kx - 1, ky - 1)].map(|(i, j)| match outside {
+                Outside::Nothing => self.at(x * kx + i, y * ky + j),
+                Outside::Frame => self.at((x * kx + i).clamp(r.x0, r.x1 - 1), (y * ky + j).clamp(r.y0, r.y1 - 1)),
             });
             std::array::from_fn(|c| (p[0][c] + p[1][c] + p[2][c] + p[3][c]) * 0.25)
         })
@@ -324,9 +334,13 @@ pub fn warp_as(src: &Pic, m: &Affine, rect: IRect, outside: Outside) -> Pic {
         return out;
     }
     let Some(inv) = m.invert().filter(|i| i.e.is_finite() && i.f.is_finite()) else { return Pic::new(rect) };
-    let shrink = (inv.a.hypot(inv.b), inv.c.hypot(inv.d));
-    if shrink.0.max(shrink.1) >= 2.0 && src.width() > 1 && src.rect.height() > 1 {
-        return warp_as(&src.halved(outside), &Affine::scale(2.0, 2.0).then(m), rect, outside);
+    // How many pixels of the source one of the result is made of. A picture
+    // that is only squashed stays sharp the other way.
+    let half = (inv.a.hypot(inv.c) >= 2.0 && src.width() > 1, inv.b.hypot(inv.d) >= 2.0 && src.rect.height() > 1);
+    if half.0 || half.1 {
+        let size = |half: bool| if half { 2.0 } else { 1.0 };
+        let m = Affine::scale(size(half.0), size(half.1)).then(m);
+        return warp_as(&src.halved_in(half, outside), &m, rect, outside);
     }
     if src.rect.is_empty() || m.map_rect(&src.rect).inflate(2).intersect(&rect).is_empty() {
         return Pic::new(rect);

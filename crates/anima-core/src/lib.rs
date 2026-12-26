@@ -10,6 +10,7 @@
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
 //! * [`camera`]  the 2D camera of a shot, and [`keyed`] values in general
+//! * [`motion`]  layers that move: curves with keys, and making drawings of it
 //! * [`pic`]     floating point pictures: resampling and blurs
 //! * [`comp`]    the node compositor
 //! * [`regions`] colouring in between lines from rough strokes
@@ -24,6 +25,7 @@
 pub mod abr;
 mod adobe;
 pub mod api;
+mod bake;
 pub mod blend;
 pub mod brush;
 pub mod camera;
@@ -39,6 +41,7 @@ pub mod history;
 pub mod image;
 pub mod keyed;
 pub mod mask;
+pub mod motion;
 pub mod pic;
 pub mod preset;
 pub mod psd;
@@ -51,6 +54,7 @@ pub mod timing;
 pub mod transform;
 pub mod tvpaint;
 
+pub use bake::Baking;
 pub use blend::BlendMode;
 pub use brush::{Brush, InputSample, Stroke, StrokeMode, StrokeParams};
 pub use doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot};
