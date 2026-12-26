@@ -19,7 +19,9 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 
 ## Get it running
 
-**Ready-made builds:** open the latest run of the *Build* workflow under *Actions* and download the one for your system at the bottom of the page (you have to be signed in to GitHub). The builds are not signed, so the system asks before the first start:
+**macOS releases** (Intel and Apple Silicon) are signed and checked by Apple: download the disk image from *Releases*, open it and drag Anima to *Applications*.
+
+**Newest builds for every system:** open the latest run of the *Build* workflow under *Actions* and download the one for your system at the bottom of the page (you have to be signed in to GitHub). These are not signed, so the system asks before the first start:
 
 - **macOS** (Intel and Apple Silicon): unzip, move Anima to *Applications* and open it. When macOS refuses, click *Done*, then go to *System Settings › Privacy & Security*, scroll down and click *Open Anyway*.
 - **Windows:** click *More info*, then *Run anyway*.
@@ -32,6 +34,8 @@ cargo run --release
 ```
 
 The first build takes a few minutes; after that it is seconds. There are no other dependencies on Windows and macOS. On Linux you need a C compiler (`build-essential` or your system's equivalent), working Vulkan or OpenGL drivers, and a desktop portal or `zenity` for the file dialogs.
+
+**Making a macOS release:** raise `version` in `Cargo.toml`, then run the workflow *Release for macOS* under *Actions*. It builds, signs and notarizes Anima and puts the disk image into a draft release, for you to look at and publish. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of a *Developer ID Application* certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text).
 
 ## The basics
 
