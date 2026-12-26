@@ -168,7 +168,7 @@ pub struct Canvas {
     /// Show the brush size in the middle of the canvas until then.
     pub show_brush_until: f64,
     gesture: Gesture,
-    rect: Rect,
+    pub rect: Rect,
     pointer: Option<Pos2>,
     retired: Vec<u64>,
     /// End of the last stroke, where Shift + click continues.

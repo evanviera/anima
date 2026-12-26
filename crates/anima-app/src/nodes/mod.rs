@@ -381,7 +381,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     panel.size_range(320.0..=(width - 220.0).max(330.0)).show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         header(app, ui);
-        let area = ui.available_rect_before_wrap();
+        // Leaves the edge to those who want to make the panel wider.
+        let mut area = ui.available_rect_before_wrap();
+        area.min.x += 5.0;
         ui.allocate_rect(area, Sense::hover());
         let on_top = |p: Pos2| ui.ctx().layer_id_at(p).is_none_or(|l| l.order == ui.layer_id().order);
         let pointer = ui.input(|i| i.pointer.latest_pos());

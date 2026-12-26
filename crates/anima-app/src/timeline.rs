@@ -124,6 +124,7 @@ fn rename_field(app: &mut App, ui: &mut Ui, rect: Rect) -> Option<String> {
     let r = ui.put(rect, field);
     if std::mem::take(fresh) {
         r.request_focus();
+        theme::select_all(ui.ctx(), r.id, app.timeline.rename.as_ref().map_or(0, |r| r.1.chars().count()));
         return None;
     }
     if !r.lost_focus() {

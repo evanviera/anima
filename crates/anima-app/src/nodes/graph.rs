@@ -300,7 +300,7 @@ pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
         let ends = (places.get(&l.from).and_then(|p| p.output), places.get(&l.to).map(|p| p.inputs[l.input]));
         let (Some(a), Some(b)) = ends else { continue };
         let points = curve(a, b);
-        if back.hovered() && at.is_some_and(|p| far_from_curve(points, p) < 7.0) {
+        if back.hovered() && at.is_some_and(|p| far_from_curve(points, p) < 7.0 / zoom.min(1.0)) {
             over = Some(*l);
         }
         let lit = into == Some(*l) || [l.from, l.to].iter().any(|n| app.nodes.selected.contains(n));
@@ -535,6 +535,7 @@ fn name_field(app: &mut App, ui: &mut Ui, id: u64, rect: Rect, label: &str) -> b
     let r = ui.put(rect, field);
     if std::mem::take(fresh) {
         r.request_focus();
+        theme::select_all(ui.ctx(), r.id, app.nodes.rename.as_ref().map_or(0, |r| r.1.chars().count()));
     } else if r.lost_focus() {
         let (_, text, _) = app.nodes.rename.take().expect("it is there");
         if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {

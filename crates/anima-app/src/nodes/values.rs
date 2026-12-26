@@ -149,7 +149,9 @@ fn label(ui: &Ui, rect: Rect, param: &Param) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     p.text(rect.left_center(), Align2::LEFT_CENTER, param.label, FontId::proportional(11.5), theme::TEXT);
     if !param.tip.is_empty() {
-        ui.interact(rect, ui.scope_id().with("label"), Sense::hover()).on_hover_text(param.tip);
+        if !param.tip.is_empty() {
+            ui.interact(rect, ui.scope_id().with("label"), Sense::hover()).on_hover_text(param.tip);
+        }
     }
 }
 
@@ -176,20 +178,28 @@ fn swatch(app: &App, ui: &mut Ui, at: Rect, c: [u8; 3]) -> Option<[u8; 3]> {
     (new != c).then_some(new)
 }
 
+/// Many values explain themselves and have no tip.
+fn tipped(r: egui::Response, tip: &str) -> egui::Response {
+    if tip.is_empty() {
+        r
+    } else {
+        r.on_hover_text(tip)
+    }
+}
+
 fn number(ui: &mut Ui, line: Rect, param: &Param, now: f32) -> Option<f32> {
     let choose = |ui: &mut Ui, text: String, list: &mut dyn FnMut(&mut Ui)| {
         // Values such as "Type" speak for themselves.
         let text = if param.label == "Type" { text } else { format!("{}: {text}", param.label) };
         ui.scope_builder(egui::UiBuilder::new().max_rect(line), |ui| {
             ui.spacing_mut().interact_size.y = line.height();
-            egui::ComboBox::from_id_salt("choice")
+            let list = egui::ComboBox::from_id_salt("choice")
                 .width(line.width())
                 .height(520.0)
                 .selected_text(egui::RichText::new(text).size(11.5))
                 .truncate()
-                .show_ui(ui, |ui| list(ui))
-                .response
-                .on_hover_text(param.tip);
+                .show_ui(ui, |ui| list(ui));
+            tipped(list.response, param.tip);
         });
     };
     let mut new = now;
@@ -205,7 +215,7 @@ fn number(ui: &mut Ui, line: Rect, param: &Param, now: f32) -> Option<f32> {
             };
             let field = egui::DragValue::new(&mut new).range(min..=max).speed(speed);
             let field = field.suffix(unit.suffix()).max_decimals(decimals);
-            ui.put(line.with_min_x(line.right() - 72.0), field).on_hover_text(param.tip);
+            tipped(ui.put(line.with_min_x(line.right() - 72.0), field), param.tip);
         }
         What::Choice { names, .. } => {
             let at = (now.round() as usize).min(names.len() - 1);
@@ -223,7 +233,7 @@ fn number(ui: &mut Ui, line: Rect, param: &Param, now: f32) -> Option<f32> {
             ui.scope_builder(egui::UiBuilder::new().max_rect(line), |ui| {
                 ui.spacing_mut().icon_width = 13.0;
                 let text = egui::RichText::new(param.label).size(11.5);
-                if ui.checkbox(&mut on, text).on_hover_text(param.tip).changed() {
+                if tipped(ui.checkbox(&mut on, text), param.tip).changed() {
                     new = on as u8 as f32;
                 }
             });

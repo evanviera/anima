@@ -56,6 +56,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     let mut open = true;
     let window = egui::Window::new("Groups").id(egui::Id::unique("groups")).open(&mut open);
+    let window = window.default_pos(app.canvas.rect.min + vec2(24.0, 24.0));
     window.collapsible(false).resizable(false).default_width(430.0).show(ctx, |ui| {
         ui.weak("Looks treat the layers of each group in their own way. Right-click a layer to put it into one.");
         ui.add_space(4.0);
@@ -91,8 +92,8 @@ fn row(app: &mut App, ui: &mut Ui, i: usize, g: &Group, shot: &anima_core::Shot)
         app.edit("Group colour", |p, _| p.groups[i].tag = 1 + g.tag % 8);
     }
     let mut name = g.name.clone();
-    let field = egui::TextEdit::singleline(&mut name).desired_width(120.0).id_salt(("name", g.id));
-    if ui.add(field).changed() {
+    let field = egui::TextEdit::singleline(&mut name).id_salt(("name", g.id));
+    if ui.add_sized([130.0, 20.0], field).changed() {
         // Typing a name is one step.
         app.edit_keyed("Rename group", 0x6E_0000_0000 + i as u64, |p, _| p.groups[i].name = name);
     }

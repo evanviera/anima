@@ -229,6 +229,15 @@ impl Icon {
     }
 }
 
+/// Selects the text of a field that was just opened, so that typing replaces
+/// it.
+pub fn select_all(ctx: &egui::Context, field: egui::Id, len: usize) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+    state.store(ctx, field);
+}
+
 /// Flat square icon button. `on` marks an active toggle or tool.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, on: bool, tip: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
