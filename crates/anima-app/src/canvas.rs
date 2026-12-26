@@ -812,21 +812,22 @@ fn picks(tool: Tool) -> bool {
 
 /// Neighbouring drawings of a layer on the light table, furthest first.
 fn ghosts(app: &App, idx: usize) -> Vec<Op> {
-    let (o, clip) = (&app.prefs.onion, app.project.sheet());
+    let o = &app.prefs.onion;
     let l = &app.shot().layers[idx];
     let fade =
         if app.canvas.at_home { 1.0 } else { motion::of(&app.shot().layers, idx).opacity(app.cursor.frame as i32) };
     let ghost = |(i, step, strength): (usize, i32, f32)| {
         let c = if step < 0 { o.prev_color } else { o.next_color }.map(|c| c as f32 / 255.0);
-        Op::Draw(DrawItem {
-            image: app.seen(idx, &app.pegs.shown(&l.instances[i], clip), None),
+        let drawing = Op::Draw(DrawItem {
+            image: app.seen(idx, &l.instances[i].image, None),
             opacity: strength * l.opacity * fade,
             blend: BlendMode::Normal,
             atop: false,
             tint: [c[0], c[1], c[2], if o.table.tint { 0.85 } else { 0.0 }],
-        })
+        });
+        lying(app.pegs.place(&l.instances[i]), vec![drawing])
     };
-    app.neighbours(idx).into_iter().rev().map(ghost).collect()
+    app.neighbours(idx).into_iter().rev().flat_map(ghost).collect()
 }
 
 /// Puts something where a layer lies.
@@ -875,6 +876,18 @@ fn job(app: &mut App, overlaid: bool) -> Job {
             let passing = live.iter().any(|(i, _)| i == layer);
             let stored = l.resolve(app.cursor.frame).filter(|_| passing).map(|i| &l.instances[i].image);
             d.image = app.seen(*layer, &d.image, stored);
+        }
+        if let (Step::Draw { layer, .. }, Op::Draw(d)) = (s, &op) {
+            if let Some((rest, lifted, place)) = app.canvas.float.as_ref().and_then(|f| f.loose_on(*layer)) {
+                let part = |image| {
+                    let image = if overlaid { Arc::clone(image) } else { app.seen(*layer, image, None) };
+                    Op::Draw(DrawItem { image, opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] })
+                };
+                ops.extend([Op::Push { copy: false, place: None }, part(rest)]);
+                ops.extend(lying(Some(place), vec![part(lifted)]));
+                ops.push(Op::Pop { opacity: d.opacity, blend: d.blend, atop: d.atop });
+                continue;
+            }
         }
         ops.push(op);
     }
@@ -1033,6 +1046,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     }
     if matches!(app.canvas.gesture, Gesture::Ruled(_)) && !events.is_empty() {
         app.redraw_ruled();
+    }
+
+    if let Some(f) = &mut app.canvas.float {
+        let layers = &app.project.shots[app.cursor.shot].layers;
+        if !ctx.input(|i| i.pointer.any_down()) || f.is_on(|l| layers[l].coloring.is_some()) {
+            f.settle();
+        }
     }
 
     // ---- Picture ----

@@ -463,12 +463,45 @@ impl Plan {
     }
 }
 
+/// Where the matching `Pop` is.
+fn end_of(ops: &[Op], push: usize) -> usize {
+    let mut depth = 0;
+    let after = ops[push..].iter().position(|op| {
+        depth += match op {
+            Op::Push { .. } => 1,
+            Op::Pop { .. } => -1,
+            Op::Draw(_) => 0,
+        };
+        depth == 0
+    });
+    push + after.expect("groups are complete")
+}
+
+/// Where there may be paint on the sheet that these are drawn on.
+fn painted(ops: &[Op]) -> IRect {
+    let mut open: Vec<Option<Affine>> = vec![None];
+    ops.iter().fold(NONE, |out, op| {
+        match op {
+            Op::Push { place, .. } => open.push(anima_core::motion::join(*place, open[open.len() - 1])),
+            Op::Pop { .. } => _ = open.pop(),
+            Op::Draw(d) => {
+                let r = d.image.tile_bounds();
+                return out.union(&open[open.len() - 1].map_or(r, |m| target_of(&m, r)));
+            }
+        }
+        out
+    })
+}
+
 /// Union of all tiles that differ between two frames, where they are seen.
 pub fn changed_area(a: &[Op], b: &[Op], canvas: IRect) -> IRect {
     let mut out = NONE;
     // The way from each open sheet to the canvas.
     let mut open: Vec<Option<Affine>> = vec![None];
-    for i in 0..a.len().max(b.len()) {
+    let mut at = 0;
+    while at < a.len().max(b.len()) {
+        let i = at;
+        at += 1;
         let seen = |r: IRect| open[open.len() - 1].map_or(r, |m| target_of(&m, r));
         match (a.get(i), b.get(i)) {
             (Some(Op::Draw(a)), Some(Op::Draw(b)))
@@ -491,14 +524,23 @@ pub fn changed_area(a: &[Op], b: &[Op], canvas: IRect) -> IRect {
                     }
                 }
             }
-            (Some(Op::Push { copy: c, place: p }), Some(Op::Push { copy, place })) if (c, p) == (copy, place) => {
-                open.push(anima_core::motion::join(*place, open[open.len() - 1]));
+            (Some(Op::Push { copy: c, place: p }), Some(Op::Push { copy, place })) if c == copy => {
+                let (end, other) = (end_of(a, i), end_of(b, i));
+                let mixes = |op: &Op| match op {
+                    Op::Pop { opacity, blend, atop } => Some((*opacity, *blend, *atop)),
+                    _ => None,
+                };
+                if p == place && end == other && mixes(&a[end]) == mixes(&b[end]) {
+                    open.push(anima_core::motion::join(*place, open[open.len() - 1]));
+                } else if !copy && end == other {
+                    // All of it moves or looks different, but nothing else.
+                    out = out.union(&seen(painted(&a[i..=end]))).union(&seen(painted(&b[i..=end])));
+                    at = end + 1;
+                } else {
+                    return canvas;
+                }
             }
-            (Some(Op::Pop { opacity: o, blend: m, atop: t }), Some(Op::Pop { opacity, blend, atop }))
-                if (o, m, t) == (opacity, blend, atop) =>
-            {
-                open.pop();
-            }
+            (Some(Op::Pop { .. }), Some(Op::Pop { .. })) => _ = open.pop(),
             (a, b) => {
                 for op in [a, b].into_iter().flatten() {
                     // A folder changed; its area is not tracked.

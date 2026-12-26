@@ -5,6 +5,7 @@
 //! needed and remembered for a while, so changing a line or a mark never
 //! leaves an old fill behind.
 
+use crate::bits::Bits;
 use crate::color::unpremultiply;
 use crate::doc::Layer;
 use crate::geom::IRect;
@@ -185,10 +186,34 @@ fn spread<T: Copy>(v: &mut [T], w: usize, mut todo: Vec<u32>, mut enter: impl Fn
     }
 }
 
-/// Distance to the nearest `true`, in thirds of a pixel.
-fn distance(walls: &[bool], w: usize) -> Vec<u16> {
-    let n = walls.len();
-    let mut d: Vec<u16> = walls.iter().map(|v| if *v { 0 } else { u16::MAX - 8 }).collect();
+/// Distance to the nearest wall, in thirds of a pixel. Not exact beyond `most`,
+/// but larger.
+fn distance(walls: &Bits, most: u16) -> Vec<u16> {
+    const BAND: usize = 128;
+    let (w, h) = (walls.w, walls.h);
+    // What is further away than this does not matter to a band.
+    let around = most as usize / 3 + 1;
+    if around >= h {
+        return distance_in(walls, 0..h);
+    }
+    let mut out = vec![0; w * h];
+    out.par_chunks_mut(w * BAND).enumerate().for_each(|(i, band)| {
+        let from = i * BAND;
+        let first = from.saturating_sub(around);
+        let d = distance_in(walls, first..(from + BAND + around).min(h));
+        band.copy_from_slice(&d[(from - first) * w..][..band.len()]);
+    });
+    out
+}
+
+/// The same in one go, as if there were no other rows.
+fn distance_in(walls: &Bits, rows: std::ops::Range<usize>) -> Vec<u16> {
+    let w = walls.w;
+    let mut d: Vec<u16> = Vec::with_capacity(rows.len() * w);
+    for y in rows {
+        d.extend((0..w).map(|x| if walls.get(x, y) { 0 } else { u16::MAX - 8 }));
+    }
+    let n = d.len();
     let relax = |d: &mut [u16], i: usize, j: usize, k: u16| d[i] = d[i].min(d[j] + k);
     for i in 0..n {
         if d[i] == 0 {
@@ -233,24 +258,31 @@ impl Areas {
     pub fn new(lines: &[Arc<Image>], gaps: u32, threshold: f32, canvas: IRect) -> Areas {
         let (w, h) = (canvas.width().max(1) as usize, canvas.height().max(1) as usize);
         let limit = (threshold.clamp(0.01, 1.0) * 255.0) as u8;
-        let mut walls = vec![false; w * h];
+        let area = IRect::new(canvas.x0, canvas.y0, canvas.x0 + w as i32, canvas.y0 + h as i32);
+        // Tiles by row, with their pixels at hand.
+        let mut tiles: HashMap<i32, Vec<_>> = HashMap::new();
         for image in lines {
-            walls.par_chunks_mut(w * 64).enumerate().for_each(|(band, rows)| {
-                let y0 = canvas.y0 + band as i32 * 64;
-                let r = IRect::new(canvas.x0, y0, canvas.x0 + w as i32, y0 + (rows.len() / w) as i32);
-                for key in tiles_in(r) {
-                    let Some(t) = image.tile(key) else { continue };
-                    let tr = tile_rect(key);
-                    let c = tr.intersect(&r);
-                    for y in c.y0..c.y1 {
-                        let s = ((y - tr.y0) * TILE + c.x0 - tr.x0) as usize;
-                        let d = (y - y0) as usize * w + (c.x0 - r.x0) as usize;
-                        let n = c.width() as usize;
-                        rows[d..d + n].iter_mut().zip(&t.px()[s..s + n]).for_each(|(o, p)| *o |= p[3] >= limit);
-                    }
-                }
-            });
+            let seen: Vec<_> = image.tiles().filter(|(k, _)| !tile_rect(*k).intersect(&area).is_empty()).collect();
+            let ready: Vec<_> = seen.into_par_iter().map(|(k, t)| (tile_rect(k), t.px())).collect();
+            ready.into_iter().for_each(|(r, px)| tiles.entry(r.y0).or_default().push((r, px)));
         }
+        let walls = Bits::from_rows(w, h, |y, out| {
+            let y = canvas.y0 + y as i32;
+            for (r, px) in tiles.get(&(y.div_euclid(TILE) * TILE)).into_iter().flatten() {
+                let row = &px[((y - r.y0) * TILE) as usize..][..TILE as usize];
+                for x in r.x0.max(area.x0)..r.x1.min(area.x1) {
+                    let at = (x - area.x0) as usize;
+                    out[at / 64] |= ((row[(x - r.x0) as usize][3] >= limit) as u64) << (at % 64);
+                }
+            }
+        });
+        let free = walls.not();
+        let bits = |f: &(dyn Fn(usize, usize) -> bool + Sync)| {
+            Bits::from_rows(w, h, |y, out| {
+                let set = |x: usize| (f(x, y * w + x) as u64) << (x % 64);
+                out.iter_mut().enumerate().for_each(|(k, o)| *o = (k * 64..(k * 64 + 64).min(w)).map(set).sum());
+            })
+        };
 
         // Areas start from their roomy parts, which an opening in the line
         // does not connect, and then grow back towards the lines. Two of them
@@ -258,17 +290,29 @@ impl Areas {
         let mut label = vec![WALL; w * h];
         let mut size = vec![0u32];
         if gaps > 0 {
-            let near = distance(&walls, w);
             let reach = (gaps * 3 / 2 + 1).min(60_000) as u16;
-            flood_all(&mut label, &mut size, w, |i| near[i] > reach);
-            let start = (0..w * h).filter(|i| label[*i] != WALL && near[*i] <= reach + 4).map(|i| i as u32).collect();
-            spread(&mut label, w, start, |v, _, j| v[j] == WALL && !walls[j]);
+            let near = distance(&walls, reach + 4);
+            flood_all(&mut label, &mut size, &bits(&|_, i| near[i] > reach));
+            let start = filtered(w * h, |i| label[i] != WALL && near[i] <= reach + 4);
+            spread(&mut label, w, start, |v, _, j| v[j] == WALL && free.get(j % w, j / w));
+            // What is left are areas narrower than an opening.
+            let left = bits(&|x, i| label[i] == WALL && free.get(x, i / w));
+            flood_all(&mut label, &mut size, &left);
+        } else {
+            flood_all(&mut label, &mut size, &free);
         }
-        // What is left are areas narrower than an opening.
-        let grown = label.clone();
-        flood_all(&mut label, &mut size, w, |i| grown[i] == WALL && !walls[i]);
-        size.fill(0);
-        label.iter().for_each(|l| size[*l as usize] += 1);
+        let size = label
+            .par_chunks(w * 64)
+            .fold(
+                || vec![0u32; size.len()],
+                |mut sum, labels| {
+                    // Neighbours are mostly the same.
+                    labels.chunk_by(|a, b| a == b).for_each(|run| sum[run[0] as usize] += run.len() as u32);
+                    sum
+                },
+            )
+            .reduce_with(|a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect())
+            .unwrap_or(size);
         Areas { canvas, w, h, label, size }
     }
 
@@ -279,8 +323,9 @@ impl Areas {
         // How much of each stroke lies in which area.
         let mut blob = vec![0u32; n];
         let mut blobs = vec![(0u16, 0u32)];
-        for i in 0..n {
-            if index[i] == 0 || blob[i] != 0 {
+        let marked: Vec<usize> = filtered(n, |i| index[i] != 0).into_iter().map(|i| i as usize).collect();
+        for i in marked.iter().copied() {
+            if blob[i] != 0 {
                 continue;
             }
             let id = blobs.len() as u32;
@@ -299,8 +344,9 @@ impl Areas {
             blobs.push((color, count));
         }
         let mut touches: HashMap<(u32, u32), u32> = HashMap::new();
-        for i in (0..n).filter(|i| blob[*i] != 0 && self.label[*i] != WALL) {
-            *touches.entry((self.label[i], blob[i])).or_default() += 1;
+        let pair = |i: &usize| (self.label[*i], blob[*i]);
+        for same in marked.chunk_by(|a, b| pair(a) == pair(b)).filter(|s| self.label[s[0]] != WALL) {
+            *touches.entry(pair(&same[0])).or_default() += same.len() as u32;
         }
         // Areas at the edge of the picture are mostly what is behind it all.
         let rim = self.rim();
@@ -330,31 +376,30 @@ impl Areas {
         for (area, list) in &per_area {
             whole[*area as usize] = if list.len() == 1 { list[0].0 } else { OPEN };
         }
-        out.iter_mut().zip(&self.label).for_each(|(o, l)| *o = whole[*l as usize]);
+        out.par_iter_mut().zip(&self.label).with_min_len(1 << 16).for_each(|(o, l)| *o = whole[*l as usize]);
         // Several colours in one area share it: every pixel takes the nearest.
         let mut seeds = Vec::new();
-        for i in 0..n {
-            if out[i] == OPEN && blob[i] != 0 && touches.contains_key(&(self.label[i], blob[i])) {
+        for i in marked {
+            if out[i] == OPEN && touches.contains_key(&(self.label[i], blob[i])) {
                 out[i] = index[i];
                 seeds.push(i as u32);
             }
         }
         spread(&mut out, w, seeds, |v, _, j| v[j] == OPEN);
         // Colour goes up to the middle of the line.
-        let mut edge = Vec::new();
-        for i in 0..n {
+        let edge = filtered(n, |i| {
+            let mut near = false;
             if self.label[i] != WALL {
-                let mut near = false;
                 around(i, w, n, |j| near |= self.label[j] == WALL);
-                if near {
-                    edge.push(i as u32);
-                }
-            } else {
-                out[i] = OPEN;
             }
-        }
+            near
+        });
+        let both = |out: &mut [u16], f: &(dyn Fn(&mut u16, u32) + Sync)| {
+            out.par_iter_mut().zip(&self.label).with_min_len(1 << 16).for_each(|(o, l)| f(o, *l));
+        };
+        both(&mut out, &|o, l| *o = if l == WALL { OPEN } else { *o });
         spread(&mut out, w, edge, |v, _, j| v[j] == OPEN);
-        out.iter_mut().filter(|v| **v == OPEN).for_each(|v| *v = 0);
+        both(&mut out, &|o, _| *o = if *o == OPEN { 0 } else { *o });
         Fill { canvas: self.canvas, w, index: out, colors }
     }
 
@@ -540,8 +585,7 @@ impl Areas {
         }
 
         // The roomiest spot of each area gets the dot.
-        let walls: Vec<bool> = self.edges();
-        let near = distance(&walls, self.w);
+        let near = distance(&self.edges(), u16::MAX);
         let mut spots: HashMap<(usize, u16), (u16, u32)> = HashMap::new();
         for (i, l) in self.label.iter().enumerate() {
             let list = &color[*l as usize];
@@ -591,57 +635,80 @@ impl Areas {
     }
 
     /// Lines, and the seams where two areas meet in an opening.
-    fn edges(&self) -> Vec<bool> {
+    fn edges(&self) -> Bits {
         let (w, n) = (self.w, self.label.len());
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let l = self.label[i];
-                let mut edge = l == WALL;
-                around(i, w, n, |j| edge |= self.label[j] != l && self.label[j] != WALL);
-                edge
-            })
-            .collect()
+        let mut out = Bits::new(w, self.h);
+        out.put(0, 0, w, self.h, |i| {
+            let l = self.label[i];
+            let mut edge = l == WALL;
+            around(i, w, n, |j| edge |= self.label[j] != l && self.label[j] != WALL);
+            edge
+        });
+        out
     }
 }
 
-/// Numbers all connected areas for which `open` holds, going on from the ones
-/// in `size`.
-fn flood_all(label: &mut [u32], size: &mut Vec<u32>, w: usize, open: impl Fn(usize) -> bool) {
-    let n = label.len();
-    let mut todo: Vec<u32> = Vec::new();
-    for start in 0..n {
-        if label[start] != WALL || !open(start) {
-            continue;
+/// The numbers up to `n` for which something holds, in order.
+fn filtered(n: usize, f: impl Fn(usize) -> bool + Sync) -> Vec<u32> {
+    const PART: usize = 1 << 16;
+    let part = |k: usize| (k * PART..(k * PART + PART).min(n)).filter(|i| f(*i)).map(|i| i as u32).collect();
+    let parts: Vec<Vec<u32>> = (0..n.div_ceil(PART)).into_par_iter().map(part).collect();
+    parts.concat()
+}
+
+/// Numbers all connected areas of `open`, going on from the ones in `size`.
+fn flood_all(label: &mut [u32], size: &mut Vec<u32>, open: &Bits) {
+    let (runs, w) = (open.runs(), open.w);
+    // Every run points to one it is connected with, and in the end to the first
+    // one of its area.
+    let mut to: Vec<u32> = (0..runs.all.len() as u32).collect();
+    fn first(to: &mut [u32], mut i: u32) -> u32 {
+        while to[i as usize] != i {
+            to[i as usize] = to[to[i as usize] as usize];
+            i = to[i as usize];
         }
-        let id = size.len() as u32;
-        let mut count = 0;
-        label[start] = id;
-        todo.push(start as u32);
-        while let Some(i) = todo.pop() {
-            count += 1;
-            around(i as usize, w, n, |j| {
-                if label[j] == WALL && open(j) {
-                    label[j] = id;
-                    todo.push(j as u32);
-                }
-            });
-        }
-        size.push(count);
+        i
     }
+    for y in 1..open.h {
+        // Both rows go from left to right.
+        let (mut above, end) = (runs.row(y - 1).start, runs.row(y - 1).end);
+        for i in runs.row(y) {
+            let run = runs.all[i];
+            while above < end && runs.all[above].1 <= run.0 {
+                above += 1;
+            }
+            let mut k = above;
+            while k < end && runs.all[k].0 < run.1 {
+                let (a, b) = (first(&mut to, i as u32), first(&mut to, k as u32));
+                to[a.max(b) as usize] = a.min(b);
+                k += 1;
+            }
+        }
+    }
+    let mut id = vec![0u32; to.len()];
+    for i in 0..to.len() {
+        let one = first(&mut to, i as u32) as usize;
+        if one == i {
+            id[i] = size.len() as u32;
+            size.push(0);
+        } else {
+            id[i] = id[one];
+        }
+    }
+    label.par_chunks_mut(w).enumerate().with_min_len(16).for_each(|(y, row)| {
+        runs.row(y).for_each(|i| row[runs.all[i].0 as usize..runs.all[i].1 as usize].fill(id[i]));
+    });
 }
 
 /// Finds the plain colours in a picture of rough strokes.
 fn read_marks(marks: &Image, canvas: IRect) -> (Vec<u16>, Vec<[u8; 3]>) {
-    let px = marks.read_rect(canvas);
     let mut colors: Vec<[u8; 3]> = Vec::new();
     let mut last = ([0u8; 4], 0u16);
-    let mut index = Vec::with_capacity(px.len());
-    for p in px {
+    let mut index = vec![0; canvas.area()];
+    let mut see = |p: Px| {
         // The soft edge of a stroke is not a colour of its own.
         if p[3] < 128 {
-            index.push(0);
-            continue;
+            return 0;
         }
         if p != last.0 {
             let c = unpremultiply(p);
@@ -656,7 +723,22 @@ fn read_marks(marks: &Image, canvas: IRect) -> (Vec<u16>, Vec<[u8; 3]>) {
             };
             last = (p, at as u16 + 1);
         }
-        index.push(last.1);
+        last.1
+    };
+    // Row by row, but only where there is paint.
+    let mut tiles: Vec<_> = marks.tiles().map(|(k, t)| (tile_rect(k), t)).collect();
+    tiles.sort_by_key(|(r, _)| (r.y0, r.x0));
+    for row in tiles.chunk_by(|a, b| a.0.y0 == b.0.y0) {
+        let part = |(r, t): &(IRect, &Arc<Tile>)| (*r, t.bounds().translate(r.x0, r.y0).intersect(&canvas), t.px());
+        let row: Vec<_> = row.iter().map(part).filter(|p| !p.1.is_empty()).collect();
+        for y in row.iter().map(|p| p.1.y0).min().unwrap_or(0)..row.iter().map(|p| p.1.y1).max().unwrap_or(0) {
+            for (r, seen, px) in row.iter().filter(|p| (p.1.y0..p.1.y1).contains(&y)) {
+                let from = ((y - r.y0) * TILE + seen.x0 - r.x0) as usize;
+                let to = ((y - canvas.y0) * canvas.width() + seen.x0 - canvas.x0) as usize;
+                let n = seen.width() as usize;
+                index[to..to + n].iter_mut().zip(&px[from..from + n]).for_each(|(i, p)| *i = see(*p));
+            }
+        }
     }
     (index, colors)
 }

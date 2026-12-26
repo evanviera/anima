@@ -4,6 +4,8 @@
 //! see in Anima how a computer copes with it. If the file is there already, it
 //! measures what the engine needs for it.
 
+use anima_core::geom::Affine;
+use anima_core::transform::{paste, transform};
 use anima_core::{
     brush, file, fill, render, BlendMode, IRect, Image, InputSample, Instance, Layer, Project, Px, Stroke, StrokeParams,
 };
@@ -178,9 +180,16 @@ fn measure(path: &std::path::Path) {
     for f in [0, 10, 11] {
         time(&format!("flatten frame {}", f + 1), || render::compose(&p, &p.shots[0], f, true));
     }
-    let flat = render::compose(&p, &p.shots[0], 10, true);
     let o = fill::FillOptions { close_gaps: 4, ..Default::default() };
-    time("fill", || fill::flood(&flat, area.width() as usize, area.height() as usize, 2, 2, &o));
+    let steps = render::steps(&p.shots[0].layers, 10, &[], &|_| None);
+    let fill = |x, y| fill::flood_in(area, x, y, &o, |r| render::flatten(&steps, r, None)).unwrap();
+    time("fill the sky", || fill(2, 2));
+    let small = time("fill a part of a figure", || fill(area.x1 * 5 / 8, area.y1 * 11 / 20));
+    println!("  {:40} {:>9?}", "size of that part", (small.rect.width(), small.rect.height()));
+    let whole = p.shots[0].layers.iter().map(|l| &l.instances[0].image).max_by_key(|i| i.tiles().len()).unwrap();
+    time("move a whole drawing", || transform(whole, &Affine::translate(5.0, 3.0), area));
+    time("turn a whole drawing", || transform(whole, &Affine::rotate(0.02), area));
+    time("put a whole drawing on another", || paste(&image, whole));
     let images: Vec<_> = p.shots[0].layers.iter().flat_map(|l| &l.instances).map(|i| i.image.clone()).collect();
     time(&format!("{} thumbnails", images.len()), || {
         images.par_iter().for_each(|i| _ = render::thumbnail(i, render::thumbnail_area(i, area), 128, 72))

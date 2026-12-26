@@ -3,12 +3,10 @@
 //! pegs. The drawings themselves never change.
 
 use crate::app::App;
-use crate::transform_tool::{Grab, Placement, Rig};
-use anima_core::transform::transform;
-use anima_core::{IRect, Image, Instance};
-use std::cell::RefCell;
+use crate::transform_tool::{Grab, Rig};
+use anima_core::geom::Affine;
+use anima_core::Instance;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Pegs {
@@ -18,8 +16,6 @@ pub struct Pegs {
     moved: HashMap<u64, Rig>,
     /// The one with handles around it.
     pub chosen: Option<u64>,
-    /// Moved pictures, by drawing: what they were made from.
-    cache: RefCell<HashMap<u64, (u64, Placement, Arc<Image>)>>,
 }
 
 impl Pegs {
@@ -44,24 +40,10 @@ impl Pegs {
         }
     }
 
-    /// The drawing as it lies on the light table.
-    pub fn shown(&self, i: &Instance, clip: IRect) -> Arc<Image> {
-        if !self.on || !self.moved.contains_key(&i.id) || i.image.is_blank() {
-            return i.image.clone();
-        }
-        let rig = self.rig(i);
-        let mut cache = self.cache.borrow_mut();
-        if let Some((rev, place, image)) = cache.get(&i.id) {
-            if *rev == i.image.rev() && *place == rig.place {
-                return image.clone();
-            }
-        }
-        let image = Arc::new(transform(&i.image, &rig.matrix(), clip));
-        if cache.len() > 32 {
-            cache.clear();
-        }
-        cache.insert(i.id, (i.image.rev(), rig.place, image.clone()));
-        image
+    /// Where the drawing lies on the light table, if it was moved.
+    pub fn place(&self, i: &Instance) -> Option<Affine> {
+        let moved = self.on && self.moved.contains_key(&i.id) && !i.image.is_blank();
+        moved.then(|| self.rig(i).matrix()).filter(|m| *m != Affine::IDENTITY)
     }
 }
 
@@ -103,24 +85,21 @@ impl App {
 
     /// Takes hold of the drawing under the pointer, or of the one that has
     /// the handles.
-    pub fn grab_peg(
-        &mut self,
-        screen: egui::Pos2,
-        at: (f32, f32),
-        view: &anima_core::geom::Affine,
-    ) -> Option<(u64, Grab)> {
-        let clip = self.project.sheet();
+    pub fn grab_peg(&mut self, screen: egui::Pos2, at: (f32, f32), view: &Affine) -> Option<(u64, Grab)> {
         let near = self.neighbours(self.cursor.layer);
         let current = self.pegged().map(|(i, rig)| (i.id, rig));
         if let Some((id, rig)) = current.filter(|(_, r)| r.touches(screen, view)) {
             return Some((id, rig.grab(screen, at, view)));
         }
         let l = self.layer();
-        let (x, y) = (at.0.floor() as i32, at.1.floor() as i32);
         // Lines are thin: anything close by will do.
         let hit = near.iter().map(|n| &l.instances[n.0]).find(|i| {
-            let image = self.pegs.shown(i, clip);
-            (-4..=4).any(|dy| (-4..=4).any(|dx| image.get(x + dx, y + dy)[3] > 40))
+            let Some(back) = self.pegs.place(i).unwrap_or(Affine::IDENTITY).invert() else { return false };
+            let paint = |dx: i32, dy: i32| {
+                let (x, y) = back.apply(at.0 + dx as f32, at.1 + dy as f32);
+                i.image.get(x.floor() as i32, y.floor() as i32)[3] > 40
+            };
+            (-4..=4).any(|dy| (-4..=4).any(|dx| paint(dx, dy)))
         });
         // The handles of another drawing were not there to be seen, so the
         // first drag always moves it.
@@ -151,24 +130,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anima_core::{IRect, Image};
     use egui::pos2;
+    use std::sync::Arc;
 
     #[test]
     fn only_the_view_of_a_drawing_moves() {
         let r = IRect::new(10, 10, 30, 20);
         let i = Instance::new(Arc::new(Image::from_pixels(r, &vec![[0, 0, 0, 255]; r.area()])), 1);
-        let clip = IRect::from_size(100, 100);
         let mut pegs = Pegs { on: true, ..Default::default() };
-        assert!(Arc::ptr_eq(&pegs.shown(&i, clip), &i.image));
+        assert_eq!(pegs.place(&i), None);
         let mut rig = pegs.rig(&i);
-        let g = rig.grab(pos2(20.0, 15.0), (20.0, 15.0), &anima_core::geom::Affine::IDENTITY);
+        let g = rig.grab(pos2(20.0, 15.0), (20.0, 15.0), &Affine::IDENTITY);
         rig.place = rig.dragged(&g, (60.0, 45.0), false, false);
         pegs.moved.insert(i.id, rig);
-        let shown = pegs.shown(&i, clip);
-        assert_eq!(shown.content_bounds(), r.translate(40, 30));
-        assert!(Arc::ptr_eq(&shown, &pegs.shown(&i, clip)), "kept");
-        assert_eq!(i.image.content_bounds(), r);
+        assert_eq!(pegs.place(&i).map(|m| m.map_rect(&r)), Some(r.translate(40, 30)));
         pegs.on = false;
-        assert!(Arc::ptr_eq(&pegs.shown(&i, clip), &i.image));
+        assert_eq!(pegs.place(&i), None);
     }
 }

@@ -439,6 +439,48 @@ fn painting_on_a_moved_layer_only_redraws_what_changed() {
     }
 }
 
+/// What the transform tool does while a drawing is dragged around.
+#[test]
+fn a_moving_piece_only_redraws_where_it_was_and_is() {
+    use anima_core::geom::Affine;
+    let mut rig = rig!(64 << 20);
+    let mut d = Dice(3);
+    let area = IRect::from_size(1024, 768);
+    let draw =
+        |image| Op::Draw(DrawItem { image, opacity: 1.0, blend: BlendMode::Normal, atop: false, tint: [0.0; 4] });
+    let (below, rest, above) = (picture(3, area), paint(&mut d), paint(&mut d));
+    let small = picture(4, IRect::new(20, 30, 220, 170));
+    for blend in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Erase] {
+        let job = |place: Affine, opacity| Job {
+            paper: [1.0; 4],
+            ops: vec![
+                draw(below.clone()),
+                Op::Push { copy: false, place: None },
+                draw(rest.clone()),
+                Op::Push { copy: false, place: Some(place) },
+                draw(small.clone()),
+                Op::Pop { opacity: 1.0, blend: BlendMode::Normal, atop: false },
+                Op::Pop { opacity, blend, atop: false },
+                draw(above.clone()),
+            ],
+            ..Job::new(area)
+        };
+        rig.draw(&job(Affine::IDENTITY, 0.8));
+        for i in 0..6 {
+            let (x, y) = (d.roll(600) as f32, d.roll(500) as f32);
+            let turn = Affine::rotate(if i % 2 == 0 { 0.0 } else { d.roll(6) as f32 });
+            let now = job(turn.then(&Affine::translate(x, y)), if i == 4 { 0.5 } else { 0.8 });
+            let partial = rig.draw(&now);
+            let mut fresh = Rig::new(64 << 20).unwrap();
+            assert_close(&partial, &fresh.draw(&now), 0, &format!("{blend:?}, move {i}"));
+        }
+        rig.draw(&job(Affine::translate(300.0, 300.0), 0.8));
+        rig.draw(&job(Affine::translate(311.0, 296.0), 0.8));
+        assert!(rig.gpu.stats.dirty * 4 < area.area(), "{} pixels", rig.gpu.stats.dirty);
+        assert_eq!(rig.gpu.stats.uploads, 0);
+    }
+}
+
 /// Numbers that are the same every time.
 struct Dice(u32);
 
