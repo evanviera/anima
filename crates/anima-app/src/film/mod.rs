@@ -254,11 +254,6 @@ pub fn from_timecode(text: &str, fps: f32) -> Option<u32> {
     .filter(|f| *f < 10_000_000)
 }
 
-/// How long pictures and titles are at first.
-pub fn still_len(fps: f32) -> u32 {
-    (fps * 3.0).round().max(1.0) as u32
-}
-
 /// Half a second, for fades and dissolves.
 pub fn short(fps: f32) -> u32 {
     (fps / 2.0).round().max(1.0) as u32
@@ -267,7 +262,7 @@ pub fn short(fps: f32) -> u32 {
 /// One source on a track of its own.
 fn alone(p: &Project, source: &Source) -> Cut {
     let mut cut = Cut { id: 1, ..Cut::new("") };
-    let strip = Strip { id: 1, ..whole(p, source) };
+    let strip = Strip { id: 1, ..Strip::all_of(p, source) };
     let len = match source {
         // Also what the marks leave out.
         Source::Shot(id) => p.shot_by_id(*id).map_or(1, |s| s.len()),
@@ -276,20 +271,6 @@ fn alone(p: &Project, source: &Source) -> Cut {
     let track = if matches!(source, Source::Sound(_)) { &mut cut.audio } else { &mut cut.video };
     track[0].strips.push(Arc::new(Strip { from: 0.0, len, whole: false, ..strip }));
     cut
-}
-
-/// A clip of all there is of a source.
-pub fn whole(p: &Project, source: &Source) -> Strip {
-    let len = match source {
-        Source::Shot(id) => match p.shot_by_id(*id) {
-            Some(shot) => return Strip::of_shot(shot, 0),
-            None => 1,
-        },
-        Source::Sound(c) => (c.audio().seconds() * p.fps as f64).ceil() as u32,
-        Source::Movie(m) => m.frames(p.fps),
-        Source::Picture(_) | Source::Title(_) => still_len(p.fps),
-    };
-    Strip::new(source.clone(), 0, len)
 }
 
 impl App {
@@ -620,7 +601,7 @@ impl App {
     /// what is selected in the bin.
     pub fn picked_strips(&self) -> Vec<Strip> {
         if let Some(v) = &self.film.source {
-            let mut s = whole(&self.project, &v.source);
+            let mut s = Strip::all_of(&self.project, &v.source);
             if let Some((a, b)) = v.marks {
                 let used = s.used();
                 if (used.start, used.end) != (a as f64, b as f64 + 1.0) {
@@ -629,7 +610,7 @@ impl App {
             }
             return vec![s];
         }
-        self.film.bin.picked.iter().map(|s| whole(&self.project, s)).collect()
+        self.film.bin.picked.iter().map(|s| Strip::all_of(&self.project, s)).collect()
     }
 
     /// The track that something new goes to.

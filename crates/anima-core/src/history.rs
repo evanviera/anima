@@ -55,6 +55,11 @@ impl History {
         self.redo.last().map(|s| s.label.as_str())
     }
 
+    /// Which step would be undone next. Every one has a number of its own.
+    pub fn last(&self) -> Option<u64> {
+        self.undo.back().map(|s| s.id)
+    }
+
     /// Records the state *before* an edit.
     pub fn record(&mut self, label: &str, key: u64, project: &Arc<Project>, cursor: Cursor) {
         if key != 0 && self.redo.is_empty() && self.undo.back().is_some_and(|s| s.key == key) {

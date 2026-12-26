@@ -239,6 +239,8 @@ pub struct Prefs {
     pub autosave: f32,
     /// Turned off by people whose tablet driver misreports pressure.
     pub pen_pressure: bool,
+    /// AI apps on this computer may work with the project.
+    pub ai: bool,
 }
 
 impl Default for Prefs {
@@ -268,6 +270,7 @@ impl Default for Prefs {
             show_shots: true,
             autosave: 3.0,
             pen_pressure: true,
+            ai: false,
         }
     }
 }

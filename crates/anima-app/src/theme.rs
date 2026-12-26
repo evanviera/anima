@@ -27,7 +27,7 @@ pub const TAGS: [Color32; 9] = [
     Color32::from_rgb(134, 104, 196),
     Color32::from_rgb(190, 96, 152),
 ];
-pub const TAG_NAMES: [&str; 9] = ["None", "Red", "Orange", "Yellow", "Green", "Teal", "Blue", "Violet", "Pink"];
+pub use anima_core::doc::TAG_NAMES;
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

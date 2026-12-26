@@ -1,11 +1,11 @@
 //! What the film can be made of: the shots, and files that were imported.
 
-use super::{timecode, whole, Do};
+use super::{timecode, Do};
 use crate::app::App;
 use crate::commands::{self, Cmd};
-use crate::files::{extension, Pick, PickKind, PICTURES};
+use crate::files::{Pick, PickKind, PICTURES};
 use crate::theme::{self, Icon};
-use anima_core::film::movie::{self, Movie, Progress};
+use anima_core::film::movie::{self, Progress};
 use anima_core::film::{Place, Source, Strip};
 use anima_core::sound::{self, Clip};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -168,7 +168,7 @@ fn handle(app: &mut App, ui: &Ui, r: &egui::Response, s: &Source, all: &[Source]
         app.stop_film();
         // In the order of the bin, not of the clicks.
         let list = all.iter().filter(|s| app.film.bin.picked.contains(s));
-        let strips = list.map(|s| whole(&app.project, s)).collect();
+        let strips = list.map(|s| Strip::all_of(&app.project, s)).collect();
         app.film.bin.carried = Some(Carried { strips, moved: false });
     }
     if r.secondary_clicked() && !has {
@@ -202,7 +202,7 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
     } else if b.hovered() {
         p.rect_stroke(picture, 3.0, Stroke::new(1.0, theme::DIM), StrokeKind::Inside);
     }
-    let strip = whole(&project, s);
+    let strip = Strip::all_of(&project, s);
     let badge = |text: &str, color: Color32, left: bool| {
         let g = p.layout_no_wrap(text.into(), FontId::proportional(9.5), color);
         let size = g.size() + vec2(6.0, 2.0);
@@ -400,23 +400,8 @@ impl App {
             format!("Importing {n} files")
         };
         self.files.task(label, None, move || {
-            let read = |path: &PathBuf| -> Result<Source, String> {
-                let e = extension(path);
-                let sound = || Clip::read(path).map(|c| Source::Sound(Arc::new(c))).map_err(|e| e.to_string());
-                let r = if movie::EXTENSIONS.contains(&e.as_str()) {
-                    // There are such files with nothing but sound in them.
-                    match Movie::open(path) {
-                        Ok(m) => Ok(Source::Movie(Arc::new(m))),
-                        Err(e) if anima_core::export::ffmpeg().is_err() => Err(e),
-                        Err(e) => sound().map_err(|_| e),
-                    }
-                } else if sound::EXTENSIONS.contains(&e.as_str()) {
-                    sound()
-                } else {
-                    anima_core::comp::File::read(path).map(|f| Source::Picture(Arc::new(f))).map_err(|e| e.to_string())
-                };
-                r.map_err(|e| format!("Could not import {}: {e}", path.display()))
-            };
+            let read =
+                |path: &PathBuf| Source::read(path).map_err(|e| format!("Could not import {}: {e}", path.display()));
             let (good, bad): (Vec<_>, Vec<_>) = paths.iter().map(read).partition(|r| r.is_ok());
             let good: Vec<Source> = good.into_iter().flatten().collect();
             let bad: Vec<String> = bad.into_iter().filter_map(|r| r.err()).collect();
@@ -446,7 +431,7 @@ impl App {
         if let Some((place, frame)) = at {
             let mut ends = [frame; 2];
             let clips = list.iter().map(|s| {
-                let mut strip = whole(&self.project, s);
+                let mut strip = Strip::all_of(&self.project, s);
                 let to = self.track_for(s);
                 let to = place.filter(|p| p.video == to.video).unwrap_or(to);
                 let end = &mut ends[to.video as usize];

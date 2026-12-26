@@ -54,6 +54,31 @@ impl PartialEq for Source {
     }
 }
 
+impl Source {
+    /// Reads a movie, a sound or a picture.
+    pub fn read(path: &std::path::Path) -> Result<Source, String> {
+        let ending = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let sound = || sound::Clip::read(path).map(|c| Source::Sound(Arc::new(c)));
+        if movie::EXTENSIONS.contains(&ending.as_str()) {
+            // There are such files with nothing but sound in them.
+            match Movie::open(path) {
+                Ok(m) => Ok(Source::Movie(Arc::new(m))),
+                Err(e) if crate::export::ffmpeg().is_err() => Err(e),
+                Err(e) => sound().map_err(|_| e),
+            }
+        } else if sound::EXTENSIONS.contains(&ending.as_str()) {
+            sound()
+        } else {
+            File::read(path).map(|f| Source::Picture(Arc::new(f))).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// How long pictures and titles are at first.
+pub fn still_len(fps: f32) -> u32 {
+    (fps * 3.0).round().max(1.0) as u32
+}
+
 /// A piece of a source on a track.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Strip {
@@ -123,6 +148,35 @@ impl Strip {
             fade: [0; 2],
             dissolve: 0,
         }
+    }
+
+    /// A clip of all there is of a source.
+    pub fn all_of(p: &Project, source: &Source) -> Strip {
+        let len = match source {
+            Source::Shot(id) => match p.shot_by_id(*id) {
+                Some(shot) => return Strip::of_shot(shot, 0),
+                None => 1,
+            },
+            Source::Sound(c) => (c.audio().seconds() * p.fps as f64).ceil() as u32,
+            Source::Movie(m) => m.frames(p.fps),
+            Source::Picture(_) | Source::Title(_) => still_len(p.fps),
+        };
+        Strip::new(source.clone(), 0, len)
+    }
+
+    /// Sets the speed of a strip that is not on a track yet. The part of the
+    /// source stays the same, so it gets longer or shorter.
+    pub fn run_at(&mut self, speed: f64) {
+        self.whole &= speed == 1.0;
+        if speed == 0.0 {
+            (self.speed, self.silent) = (0.0, true);
+            return;
+        }
+        if speed < 0.0 {
+            self.from = self.position(self.len as f64);
+        }
+        self.len = (self.len as f64 / speed.abs()).round().clamp(1.0, MAX_FRAME as f64) as u32;
+        self.speed = speed;
     }
 
     /// The whole of a shot.
@@ -448,6 +502,13 @@ impl Cut {
                 self.audio.len() - 1
             }
         }
+    }
+
+    /// The lowest video track with room there and nothing above it that would
+    /// hide it. If there is none, it is the next one to be made.
+    pub fn free_video(&self, r: &Range<u32>) -> usize {
+        let top = self.video.iter().rposition(|t| !t.is_free(r)).map_or(0, |i| i + 1);
+        (top..self.video.len()).find(|i| !self.video[*i].locked).unwrap_or(self.video.len())
     }
 
     /// Adds a track on top of the others, or below the other sound tracks.

@@ -70,6 +70,9 @@ pub enum Mark {
     Fix,
 }
 
+/// Colour labels of layers, groups and clips, by their number.
+pub const TAG_NAMES: [&str; 9] = ["None", "Red", "Orange", "Yellow", "Green", "Teal", "Blue", "Violet", "Pink"];
+
 impl Mark {
     pub const ALL: [Mark; 5] = [Mark::None, Mark::Key, Mark::Breakdown, Mark::Inbetween, Mark::Fix];
     pub fn label(self) -> &'static str {
@@ -1049,6 +1052,25 @@ impl Project {
     /// Next name in the studio convention 010, 020, 030...
     pub fn free_shot_name(&self) -> String {
         (1..).map(|i| format!("Shot {:03}", i * 10)).find(|n| self.shots.iter().all(|s| s.name != *n)).unwrap()
+    }
+
+    /// Changes the picture size, keeping the drawings centred.
+    pub fn resize_canvas(&mut self, w: u32, h: u32) {
+        let (dx, dy) = ((w as i32 - self.width as i32) / 2, (h as i32 - self.height as i32) / 2);
+        (self.width, self.height) = (w, h);
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        let mut done: HashMap<u64, Arc<Image>> = Default::default();
+        for s in 0..self.shots.len() {
+            let shot = self.shot_mut(s);
+            for l in 0..shot.layers.len() {
+                for inst in &mut shot.layer_mut(l).instances {
+                    let moved = done.entry(inst.image.rev()).or_insert_with(|| Arc::new(inst.image.translated(dx, dy)));
+                    inst.image = moved.clone();
+                }
+            }
+        }
     }
 
     pub fn remove_shot(&mut self, idx: usize) {

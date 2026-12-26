@@ -61,7 +61,7 @@ fn frames(p: &Project, range: Range) -> Vec<Still> {
 }
 
 /// Straight-alpha bytes of one frame.
-fn frame_rgba(p: &Project, still: Still, background: bool) -> Vec<u8> {
+pub fn frame_rgba(p: &Project, still: Still, background: bool) -> Vec<u8> {
     let mut px = match still {
         Still::Shot(shot, frame) => comp::final_px(p, &p.shots[shot], frame, background),
         Still::Film(frame) => film::final_px(p, &p.film(), frame, background),

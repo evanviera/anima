@@ -1,10 +1,10 @@
 //! What the commands of Edit mode do.
 
-use super::{short, still_len, whole, Tool};
+use super::{short, Tool};
 use crate::app::App;
 use crate::commands::Cmd;
 use crate::dialogs::Dialog;
-use anima_core::film::{Cut, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
+use anima_core::film::{still_len, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
 use anima_core::keyed::{Key, Keyed};
 use anima_core::{doc::new_id, Instance, Layer, Shot};
 use std::collections::HashMap;
@@ -577,7 +577,8 @@ impl App {
 
             Do::NewShot => self.new_shot_here(),
             Do::AddMissing => {
-                let strips = self.missing_shots().iter().map(|id| whole(&self.project, &Source::Shot(*id))).collect();
+                let strips =
+                    self.missing_shots().iter().map(|id| Strip::all_of(&self.project, &Source::Shot(*id))).collect();
                 self.append(strips);
             }
             Do::Title => self.new_title(),
@@ -821,17 +822,9 @@ impl App {
         let start = self.film.frame;
         let len = still_len(self.project.fps);
         let strip = Strip::new(Source::Title(Arc::new(title)), start, len);
-        let track = title_track(&cut, start, len);
+        let track = cut.free_video(&(start..start + len));
         self.put_at("New title", vec![(Place::video(track), strip)], false);
         self.film.inspector.type_title = true;
         self.film.on_source = false;
     }
-}
-
-/// The lowest track that is free, with nothing above it that would hide it.
-fn title_track(cut: &Cut, start: u32, len: u32) -> usize {
-    let r = start..start + len;
-    let used = |t: &Track| t.strips.iter().any(|s| s.start < r.end && s.end() > r.start);
-    let top = cut.video.iter().rposition(used).map_or(0, |i| i + 1);
-    (top..cut.video.len()).find(|i| !cut.video[*i].locked).unwrap_or(cut.video.len())
 }

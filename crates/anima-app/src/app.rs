@@ -1,5 +1,6 @@
 //! Application state, and what every command does to it.
 
+use crate::ai::{Ai, Setup};
 use crate::audio::Speaker;
 use crate::canvas::Canvas;
 use crate::colors::Colors;
@@ -205,6 +206,7 @@ pub struct App {
     pub speaker: Speaker,
     /// Edit mode.
     pub film: film::Film,
+    pub ai: Ai,
 
     pub files: Files,
     pub dialog: Option<Dialog>,
@@ -213,6 +215,12 @@ pub struct App {
     toasts: Vec<Toast>,
     title: String,
     closing: bool,
+}
+
+/// Without a capital at the start. Names in it keep theirs.
+fn in_a_sentence(label: &str) -> String {
+    let mut c = label.chars();
+    c.next().map_or(String::new(), |first| first.to_lowercase().chain(c).collect())
 }
 
 impl App {
@@ -262,6 +270,7 @@ impl App {
             colors: Colors::default(),
             speaker: Speaker::default(),
             film: film::Film::default(),
+            ai: Ai::default(),
             files,
             dialog: None,
             hide_panels: false,
@@ -275,6 +284,7 @@ impl App {
             app.dialog = Some(Dialog::Recover(found));
         }
         film::tidy_cache();
+        app.switch_ai();
         app.open_paths(open);
         app
     }
@@ -328,6 +338,14 @@ impl App {
     pub fn tweak_layer(&mut self, idx: usize, f: impl FnOnce(&mut Layer)) {
         let shot = self.cursor.shot;
         f(Arc::make_mut(&mut self.project).shot_mut(shot).layer_mut(idx));
+    }
+
+    /// Takes back one step. Returns what it was.
+    pub fn undo_step(&mut self) -> Option<String> {
+        let label = self.history.undo(&mut self.project, &mut self.cursor)?;
+        self.after_change();
+        self.toast(format!("Undo {}", in_a_sentence(&label)));
+        Some(label)
     }
 
     /// Keeps everything that points into the document valid.
@@ -748,21 +766,19 @@ impl App {
             // See `run_editing`.
             Cmd::Film(_) => {}
             Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts(Default::default())),
+            Cmd::ConnectAi => self.dialog = Some(Dialog::ConnectAi(Setup::new())),
 
             Cmd::Undo => {
                 if self.cancel_float() {
                     return;
                 }
-                if let Some(label) = self.history.undo(&mut self.project, &mut self.cursor) {
-                    self.after_change();
-                    self.toast(format!("Undo {}", label.to_lowercase()));
-                }
+                self.undo_step();
             }
             Cmd::Redo => {
                 self.cancel_float();
                 if let Some(label) = self.history.redo(&mut self.project, &mut self.cursor) {
                     self.after_change();
-                    self.toast(format!("Redo {}", label.to_lowercase()));
+                    self.toast(format!("Redo {}", in_a_sentence(&label)));
                 }
             }
             Cmd::Repeat => self.repeat(),
@@ -1054,25 +1070,6 @@ impl App {
         self.toast("Made a brush and put it under your presets");
     }
 
-    /// Changes the picture size, keeping the drawings centred.
-    pub fn resize_canvas(p: &mut Project, w: u32, h: u32) {
-        let (dx, dy) = ((w as i32 - p.width as i32) / 2, (h as i32 - p.height as i32) / 2);
-        (p.width, p.height) = (w, h);
-        if (dx, dy) == (0, 0) {
-            return;
-        }
-        let mut done: std::collections::HashMap<u64, Arc<Image>> = Default::default();
-        for s in 0..p.shots.len() {
-            let shot = p.shot_mut(s);
-            for l in 0..shot.layers.len() {
-                for inst in &mut shot.layer_mut(l).instances {
-                    let moved = done.entry(inst.image.rev()).or_insert_with(|| Arc::new(inst.image.translated(dx, dy)));
-                    inst.image = moved.clone();
-                }
-            }
-        }
-    }
-
     // ---- Frame --------------------------------------------------------------
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -1133,12 +1130,17 @@ impl eframe::App for App {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Neither has to wait until somebody looks at the window again.
+        self.finish_jobs(ctx);
+        self.serve_ai(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let (Some(times), Some(t)) = (&mut self.frame_times, frame.info().cpu_usage) {
             times.add(t);
         }
-        self.finish_jobs(&ctx);
         self.thumbs.begin_frame(&ctx);
         self.library.poll(&ctx);
 
@@ -1181,6 +1183,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.ai = Ai::default();
         self.prefs.save();
         self.library.save();
         self.files.forget_recovery();

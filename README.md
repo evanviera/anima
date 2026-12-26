@@ -16,6 +16,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
 - **Imports** TVPaint projects and Photoshop files as real layers.
 - **Exports** PNG sequences and GIF, and MP4 and ProRes 4444 if [ffmpeg](https://ffmpeg.org) is installed.
+- **AI apps** such as Claude can help with everything around the drawing, if you turn that on: setting up shots, finding what is left to do, laying out an animatic.
 - One program file for Windows, macOS and Linux. Nothing to install besides it.
 
 ## Get it running
@@ -188,6 +189,25 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
+## AI apps
+
+Anima has a built-in [MCP](https://modelcontextprotocol.io) server. With it an AI app such as Claude can work in the project you have open. It is off until you turn it on under *View*, *Connect AI apps…*. The dialog then adds Anima to the Claude app, and has the command for Claude Code and the settings for other apps.
+
+Things to ask for:
+
+- "Set up twelve shots from this list, each with Ink, Colour and BG layers."
+- "Which drawings are still marked *To fix*?"
+- "Lay out the storyboard in this folder as an animatic to the music, two seconds a panel, with a dissolve at the end."
+- "Look at shot 4. Does the timing of the jump feel right?"
+- "Export the film, and every shot as a PNG sequence."
+
+It can look at frames, set up and change shots, layers, timing and marks, work on the edit, import, export and save. **It cannot draw or paint.**
+
+- You see at the bottom of the picture what it does, and **each change is one step that you can undo**. It can only undo its own last one.
+- Nothing changes while your pen is down. You can go on drawing in the meantime.
+- It cannot close a project with unsaved work. It replaces a file only when it says so explicitly, and it is told to ask you before that.
+- It reaches Anima on this computer only. But an AI app gets to see what it asks for, pictures of your frames too, and usually sends that to the company that runs it.
+
 ## Importing
 
 Open files with *File › Open*, drop them on the window, or name them on the command line. If something could not be carried over, Anima tells you what and where.
@@ -228,6 +248,8 @@ Paint lives in 128-pixel tiles that are shared until they change. Undo steps, he
 ```bash
 cargo test --workspace
 ```
+
+`anima mcp` is what AI apps start. It speaks MCP over its input and output and passes each action on to the open window, over a connection on this computer with a password that changes every time. What the actions do is in `anima-core/src/api`, the rest in `anima-app/src/ai`.
 
 `ANIMA_STATS=1` prints how long frames take, `RUST_LOG=info` prints more about everything, and `ANIMA_HOME` moves the settings folder.
 

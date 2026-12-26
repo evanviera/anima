@@ -23,6 +23,7 @@
 
 pub mod abr;
 mod adobe;
+pub mod api;
 pub mod blend;
 pub mod brush;
 pub mod camera;

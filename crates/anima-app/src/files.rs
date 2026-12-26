@@ -6,6 +6,7 @@ use crate::dialogs::{After, Dialog};
 use crate::{film, keys, prefs};
 use anima_core::export::Progress;
 use anima_core::film::movie;
+use anima_core::geom::IRect;
 use anima_core::history::Cursor;
 use anima_core::sound::{self, Clip, Sound};
 use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
@@ -65,8 +66,8 @@ pub fn workers() -> &'static rayon::ThreadPool {
 }
 
 pub const PICTURES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-const PHOTOSHOP: [&str; 2] = ["psd", "psb"];
-const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
+pub const PHOTOSHOP: [&str; 2] = ["psd", "psb"];
+pub const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
 
 /// A project made from another program's file, and what got lost on the way.
 fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), String> {
@@ -97,6 +98,45 @@ fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), S
     p.background = None;
     p.shot_mut(0).set_layers(i.layers.into_iter().map(Arc::new).collect());
     Ok((p, i.notes))
+}
+
+/// Layers of a Photoshop file for a canvas of another size, in a folder if
+/// there are several.
+pub fn read_photoshop(path: &Path, canvas: IRect) -> Result<(Vec<Layer>, Vec<String>), String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let i = psd::import(&data).map_err(|e| e.to_string())?;
+    let (dx, dy) = ((canvas.width() - i.width as i32) / 2, (canvas.height() - i.height as i32) / 2);
+    let mut layers = i.layers;
+    if (dx, dy) != (0, 0) {
+        for inst in layers.iter_mut().flat_map(|l| &mut l.instances) {
+            inst.image = Arc::new(inst.image.translated(dx, dy));
+        }
+    }
+    if layers.len() > 1 {
+        layers.iter_mut().for_each(|l| l.depth = l.depth.saturating_add(1));
+        layers.push(Layer::folder(stem(path)));
+    }
+    Ok((layers, i.notes))
+}
+
+/// A file that was read as a project.
+pub struct Opened {
+    pub project: Project,
+    /// It came from another program: what got lost on the way.
+    pub converted: Option<Vec<String>>,
+}
+
+pub fn read_project(path: &Path, progress: &Progress) -> Result<Opened, String> {
+    if is_foreign(path) {
+        return convert(path, progress).map(|(project, notes)| Opened { project, converted: Some(notes) });
+    }
+    file::load(path).map(|project| Opened { project, converted: None }).map_err(|e| e.to_string())
+}
+
+/// A project of another program.
+fn is_foreign(path: &Path) -> bool {
+    let ext = extension(path);
+    TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str())
 }
 
 impl Files {
@@ -154,7 +194,7 @@ pub fn extension(path: &Path) -> String {
     path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
-fn stem(path: &Path) -> String {
+pub fn stem(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -262,8 +302,7 @@ impl App {
 
     /// Opens a file as the project; `others` are imported once it is there.
     pub fn open_project(&mut self, path: PathBuf, others: Vec<PathBuf>) {
-        let ext = extension(&path);
-        if TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str()) {
+        if is_foreign(&path) {
             return self.open_converted(path, others);
         }
         self.files.task(format!("Opening {}", stem(&path)), None, move || {
@@ -302,7 +341,7 @@ impl App {
     }
 
     /// Makes a project that came from elsewhere count as unsaved.
-    fn needs_saving(&mut self) {
+    pub fn needs_saving(&mut self) {
         self.saved = Arc::new(Project::clone(&self.project));
     }
 
@@ -354,14 +393,7 @@ impl App {
             let r = file::save(&project, &path);
             Box::new(move |app| match r {
                 Ok(()) => {
-                    app.toast(format!("Saved {}", stem(&path)));
-                    app.prefs.add_recent(&path);
-                    app.path = Some(path);
-                    app.saved = project;
-                    app.files.recovery = None;
-                    if let Some(old) = app.files.recovered.take() {
-                        Recovery::delete(&old);
-                    }
+                    app.was_saved(path, project);
                     if let Some(after) = after {
                         app.ask_then(after);
                     }
@@ -369,6 +401,17 @@ impl App {
                 Err(e) => app.error(format!("Could not save {}: {e}", path.display())),
             })
         });
+    }
+
+    pub fn was_saved(&mut self, path: PathBuf, project: Arc<Project>) {
+        self.toast(format!("Saved {}", stem(&path)));
+        self.prefs.add_recent(&path);
+        self.path = Some(path);
+        self.saved = project;
+        self.files.recovery = None;
+        if let Some(old) = self.files.recovered.take() {
+            Recovery::delete(&old);
+        }
     }
 
     // ---- Import -------------------------------------------------------------
@@ -421,23 +464,7 @@ impl App {
     pub fn import_photoshop(&mut self, path: PathBuf) {
         let (canvas, shot) = (self.project.canvas(), self.project.shots[self.cursor.shot].id);
         self.files.task(format!("Importing {}", stem(&path)), None, move || {
-            let r = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|data| psd::import(&data).map_err(|e| e.to_string()))
-                .map(|i| {
-                    let (dx, dy) = ((canvas.width() - i.width as i32) / 2, (canvas.height() - i.height as i32) / 2);
-                    let mut layers = i.layers;
-                    if (dx, dy) != (0, 0) {
-                        for inst in layers.iter_mut().flat_map(|l| &mut l.instances) {
-                            inst.image = Arc::new(inst.image.translated(dx, dy));
-                        }
-                    }
-                    if layers.len() > 1 {
-                        layers.iter_mut().for_each(|l| l.depth = l.depth.saturating_add(1));
-                        layers.push(Layer::folder(stem(&path)));
-                    }
-                    (layers, i.notes)
-                });
+            let r = read_photoshop(&path, canvas);
             Box::new(move |app| match r {
                 Ok((layers, notes)) => {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };

@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::files::{Pick, PickKind};
 use crate::film;
 use crate::prefs::NewProject;
-use crate::{presets, shortcuts, theme, timing};
+use crate::{ai, presets, shortcuts, theme, timing};
 use anima_core::export::{self, Progress, Range, Still};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -85,6 +85,7 @@ pub enum Dialog {
     Repeat(timing::Repeat),
     Stretch(timing::Stretch),
     Speed(film::Speed),
+    ConnectAi(ai::Setup),
     /// A report to read, such as what an import had to leave out.
     Notes {
         title: String,
@@ -128,6 +129,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Repeat(r) => timing::repeat_dialog(ui, r, app),
             Dialog::Stretch(s) => timing::stretch_dialog(ui, s, app),
             Dialog::Speed(s) => film::speed_dialog(ui, s, app),
+            Dialog::ConnectAi(s) => ai::setup_dialog(ui, s, app),
             Dialog::Notes { title, lines } => notes(ui, title, lines),
         }
     });
@@ -253,7 +255,7 @@ fn settings(ui: &mut Ui, s: &mut Settings, app: &App) -> Outcome {
                     }
                     p.fps = n.fps;
                     p.background = n.background;
-                    App::resize_canvas(p, n.width, n.height);
+                    p.resize_canvas(n.width, n.height);
                 });
                 app.selection = None;
                 app.canvas.fit = true;

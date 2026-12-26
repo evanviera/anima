@@ -144,6 +144,7 @@ pub enum Cmd {
     /// Several commands in one, by the number of the set.
     Chain(u32),
     Shortcuts,
+    ConnectAi,
     /// Between drawing and editing the film.
     EditMode,
     /// Something that is done to the film.
@@ -359,6 +360,7 @@ pub const TABLE: &[Section] = &[
             (FullScreen, "Full screen", &[k(N, Key::F11)]),
             (EditMode, "Switch between Draw and Edit", &[k(S, Key::Tab)]),
             (Shortcuts, "Keyboard shortcuts…", &[k(N, Key::F1)]),
+            (ConnectAi, "Connect AI apps…", &[]),
         ],
     ),
     (
@@ -525,7 +527,7 @@ impl Cmd {
             Film(_) => Place::Edit,
             New | Open | Save | SaveAs | Export | ImportTvpaint | ProjectSettings | Quit => Place::Both,
             Undo | Redo | Cut | Copy | Paste | SelectAll | Deselect | Cancel => Place::Both,
-            HidePanels | FullScreen | Shortcuts | EditMode => Place::Both,
+            HidePanels | FullScreen | Shortcuts | ConnectAi | EditMode => Place::Both,
             _ => Place::Draw,
         }
     }

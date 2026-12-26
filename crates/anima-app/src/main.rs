@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod audio;
 mod camera;
@@ -44,15 +45,27 @@ const TILE_BUDGET: usize = 512 << 20;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == "mcp").is_some() {
+        // Settings that are not in the usual place.
+        if let Some(home) = args.next() {
+            std::env::set_var("ANIMA_HOME", home);
+        }
+        ai::server::run();
+        return Ok(());
+    }
     let mut open: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
+    for arg in args {
         match arg.to_str() {
             Some("--version" | "-V") => {
                 println!("Anima {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             Some("--help" | "-h") => {
-                println!("Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr, picture and sound files.");
+                println!(
+                    "Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr, picture and sound files.\n\n\
+                     anima mcp\nWhat AI apps start to work with the window that is open. See View, Connect AI apps."
+                );
                 return Ok(());
             }
             _ => open.push(std::path::absolute(&arg).unwrap_or(arg.into())),
