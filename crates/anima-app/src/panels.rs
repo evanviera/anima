@@ -88,7 +88,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
 /// The switch between drawing and editing.
 fn modes(app: &mut App, ui: &mut Ui) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
         for (name, on, tip) in
             [("Edit", true, "Cut the film together from the shots"), ("Draw", false, "Draw and animate the shots")]
         {
@@ -108,6 +108,12 @@ fn modes(app: &mut App, ui: &mut Ui) {
             let key = Cmd::EditMode.shortcut(ui.ctx());
             if b.on_hover_text(format!("{tip} ({key})")).clicked() {
                 app.set_editing(on);
+            }
+        }
+        if let Some(news) = app.updates.news() {
+            ui.add_space(gap + 6.0);
+            if ui.button(egui::RichText::new(news).color(theme::ACCENT)).clicked() {
+                app.show_updates();
             }
         }
     });

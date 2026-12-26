@@ -29,6 +29,8 @@ mod player;
 mod prefs;
 mod presets;
 mod preview;
+#[cfg(target_os = "macos")]
+mod quit;
 mod repeat;
 mod rough;
 mod shortcuts;
@@ -41,6 +43,7 @@ mod thumbs;
 mod timeline;
 mod timing;
 mod transform_tool;
+mod update;
 
 use std::path::PathBuf;
 
@@ -55,17 +58,25 @@ fn main() -> eframe::Result {
         ai::server::run();
         return Ok(());
     }
+    if args.next_if(|a| a == "update").is_some() {
+        if let Err(e) = update::from_command_line(args.next().is_some_and(|a| a == "--again")) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let mut open: Vec<PathBuf> = Vec::new();
     for arg in args {
         match arg.to_str() {
             Some("--version" | "-V") => {
-                println!("Anima {}", env!("CARGO_PKG_VERSION"));
+                println!("Anima {}", update::VERSION);
                 return Ok(());
             }
             Some("--help" | "-h") => {
                 println!(
                     "Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr, picture and sound files.\n\n\
-                     anima mcp\nWhat AI apps start to work with the window that is open. See View, Connect AI apps."
+                     anima mcp\nWhat AI apps start to work with the window that is open. See View, Connect AI apps.\n\n\
+                     anima update [--again]\nInstalls the newest version, with --again even if it is there already."
                 );
                 return Ok(());
             }
@@ -110,6 +121,8 @@ fn main() -> eframe::Result {
             let kept = gpu.frames();
             render.renderer.write().callback_resources.insert(gpu);
             tablet::init(cc);
+            #[cfg(target_os = "macos")]
+            quit::init(&cc.egui_ctx);
             let mut app = app::App::new(cc, open);
             app.reel.kept = kept;
             Ok(Box::new(app))

@@ -40,6 +40,10 @@ The first build takes a few minutes; after that it is seconds. There are no othe
 
 **Making a macOS release:** raise `version` in `Cargo.toml`, then run the workflow *Release for macOS* under *Actions*. It builds, signs and notarizes Anima and puts the disk image into a draft release, for you to look at and publish. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of a *Developer ID Application* certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text). `scripts/add-signing-secrets.sh`, run on the Mac that has the certificate, asks for what it needs and puts them all there.
 
+**Updates:** once a day Anima asks GitHub whether there is a newer release, and offers it at the top right of the window. *Look for updates…* in the *View* menu does so at once, and has the switch to turn it off. Nothing about you or your work is sent. The new version loads while you go on working and takes the place of the old one when you quit. On macOS this happens in the app; other systems are not part of the releases yet.
+
+A release describes its update in `update.json`. The app takes that file only with a signature by the update key of Anima, the download only if it is the file that is described there, and the new app only if Apple's tools say that it comes from the same developer. The private half of the key is in the repository secret `ANIMA_UPDATE_KEY`. `scripts/make-update-key.sh` makes it once, keeps it in a file of your choice and puts it there. The public half is in `crates/anima-app/src/update-key.txt`; the release workflow says so if the two do not belong together. **Keep a backup of the file:** every copy of Anima trusts the key it was built with and no other, so without it nobody gets updates any more. `anima update` in a terminal does the same without a window, and `ANIMA_UPDATES=<address>` looks somewhere else, to try things out.
+
 ## The basics
 
 | | |

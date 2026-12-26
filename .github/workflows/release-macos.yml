@@ -46,6 +46,16 @@ jobs:
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: scripts/check-signing-secrets.sh
 
+      - name: Update key
+        env:
+          ANIMA_UPDATE_KEY: ${{ secrets.ANIMA_UPDATE_KEY }}
+        run: |
+          public=$(scripts/sign-update.sh public)
+          if [ "$public" != "$(cat crates/anima-app/src/update-key.txt)" ]; then
+            echo "::error::Anima is built for another update key. The public half of yours is $public and belongs into crates/anima-app/src/update-key.txt."
+            exit 1
+          fi
+
   # Compiles other people's code, so it gets no secrets.
   build:
     needs: check
@@ -77,7 +87,7 @@ jobs:
 
   # Has the secrets, so it compiles nothing.
   sign:
-    needs: build
+    needs: [check, build]
     runs-on: macos-latest
     timeout-minutes: 150
     steps:
@@ -99,11 +109,21 @@ jobs:
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: scripts/sign-macos.sh Anima.zip dist
 
+      - name: Sign the update
+        env:
+          ANIMA_UPDATE_KEY: ${{ secrets.ANIMA_UPDATE_KEY }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: scripts/sign-update.sh "$VERSION" dist
+
       - uses: actions/upload-artifact@v6
         with:
           name: Anima-macOS-signed
           path: dist
           if-no-files-found: error
+
+      # After the upload, so that nothing it does can end up in there.
+      - name: Try the update
+        run: scripts/try-update.sh dist
 
   release:
     needs: [check, sign]
@@ -128,5 +148,5 @@ jobs:
           else
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Anima ${TAG#v}" --generate-notes
           fi
-          gh release upload "$TAG" dist/*.dmg --clobber
+          gh release upload "$TAG" dist/*.dmg dist/*-update.zip dist/update.json dist/update.sig --clobber
           echo "The draft is under Releases. Publish it there when you are happy with it." >> "$GITHUB_STEP_SUMMARY"

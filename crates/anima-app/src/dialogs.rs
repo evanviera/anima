@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::files::{Pick, PickKind};
 use crate::film;
 use crate::prefs::NewProject;
-use crate::{ai, motion_tool, presets, shortcuts, theme, timing};
+use crate::{ai, motion_tool, presets, shortcuts, theme, timing, update};
 use anima_core::export::{self, Progress, Range, Still};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -18,6 +18,8 @@ pub enum After {
     /// A project, and files to import into it. None to ask for one.
     Open(Vec<PathBuf>),
     Quit,
+    /// Quit, and start the new version.
+    Restart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,7 @@ pub enum Dialog {
     Speed(film::Speed),
     Bake(motion_tool::Bake),
     ConnectAi(ai::Setup),
+    Update,
     /// A report to read, such as what an import had to leave out.
     Notes {
         title: String,
@@ -132,6 +135,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Speed(s) => film::speed_dialog(ui, s, app),
             Dialog::Bake(b) => motion_tool::bake_dialog(ui, b, app),
             Dialog::ConnectAi(s) => ai::setup_dialog(ui, s, app),
+            Dialog::Update => update::dialog(ui, app),
             Dialog::Notes { title, lines } => notes(ui, title, lines),
         }
     });
@@ -165,7 +169,7 @@ pub fn buttons(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
 }
 
 /// Lays out buttons from the right.
-fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let size = egui::vec2(ui.min_rect().width(), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add).inner
 }

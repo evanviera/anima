@@ -160,7 +160,7 @@ fn find_program<'a>(places: &[&'a str]) -> Option<&'a str> {
 }
 
 /// A program to start, without a window of its own on Windows.
-pub(crate) fn program(name: &str) -> Command {
+pub fn program(name: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(name);
     #[cfg(windows)]

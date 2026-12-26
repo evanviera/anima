@@ -241,6 +241,7 @@ pub struct Prefs {
     pub pen_pressure: bool,
     /// AI apps on this computer may work with the project.
     pub ai: bool,
+    pub updates: crate::update::UpdatePrefs,
 }
 
 impl Default for Prefs {
@@ -271,6 +272,7 @@ impl Default for Prefs {
             autosave: 3.0,
             pen_pressure: true,
             ai: false,
+            updates: Default::default(),
         }
     }
 }
