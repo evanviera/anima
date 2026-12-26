@@ -38,7 +38,7 @@ cargo run --release
 
 The first build takes a few minutes; after that it is seconds. There are no other dependencies on Windows and macOS. On Linux you need a C compiler (`build-essential` or your system's equivalent), working Vulkan or OpenGL drivers, and a desktop portal or `zenity` for the file dialogs.
 
-**Making a macOS release:** raise `version` in `Cargo.toml`, then run the workflow *Release for macOS* under *Actions*. It builds, signs and notarizes Anima and puts the disk image into a draft release, for you to look at and publish. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of a *Developer ID Application* certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text).
+**Making a macOS release:** raise `version` in `Cargo.toml`, then run the workflow *Release for macOS* under *Actions*. It builds, signs and notarizes Anima and puts the disk image into a draft release, for you to look at and publish. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of a *Developer ID Application* certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text). `scripts/add-signing-secrets.sh`, run on the Mac that has the certificate, asks for what it needs and puts them all there.
 
 ## The basics
 
