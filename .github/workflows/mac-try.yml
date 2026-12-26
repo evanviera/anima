@@ -1,78 +1,26 @@
 name: Try on a Mac
 on:
   push:
-    branches: [mac-try-never-merged, "claude/**"]
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
+    branches: ["claude/**"]
 jobs:
   try:
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: macos-latest-${{ hashFiles('Cargo.lock') }}
-          restore-keys: macos-latest-
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked -p anima-app -- update quit kept_recovery
-      - run: cargo build --release --locked
-      - name: Run it
-        run: |
-          set -x
-          mkdir -p shots Try/Anima.app/Contents/MacOS
-          cp target/release/anima Try/Anima.app/Contents/MacOS/anima
-          cat > Try/Anima.app/Contents/Info.plist <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <plist version="1.0"><dict><key>CFBundleName</key><string>Anima</string>
-          <key>CFBundleIdentifier</key><string>app.anima.Anima</string>
-          <key>CFBundleExecutable</key><string>anima</string><key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>0.2.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>
-          PLIST
-          codesign --force --sign - Try/Anima.app
-          export ANIMA_HOME=$PWD/home ANIMA_STATS=1
-          app=$PWD/Try/Anima.app/Contents/MacOS/anima
-          tell() { osascript -e "tell application \"System Events\" to $1" || echo "no: $1"; }
-          shot() { screencapture -x "shots/$1.png" || echo "no picture"; }
-          alive() { if kill -0 $pid 2>/dev/null; then echo "$1: RUNNING"; else echo "$1: ENDED"; fi; }
-          quit_key() { tell 'set frontmost of (first process whose unix id is '$pid') to true'; sleep 1; tell 'keystroke "q" using command down'; sleep 4; }
-          echo "=== nothing unsaved"
-          $app > log1.txt 2>&1 & pid=$!
-          sleep 25; shot start; alive started
-          quit_key; alive "quit with nothing unsaved"; ls -R home || true
-          kill $pid 2>/dev/null || true
-          cat > drag.swift <<'SWIFT'
-          import CoreGraphics
-          import Foundation
-          func at(_ k: Double) -> CGPoint { CGPoint(x: 150 + 400 * k, y: 230 + 70 * sin(k * 9)) }
-          func send(_ t: CGEventType, _ p: CGPoint) {
-            CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-            usleep(12000)
-          }
-          send(.mouseMoved, at(0)); usleep(300000); send(.leftMouseDown, at(0))
-          for i in 1...80 { send(.leftMouseDragged, at(Double(i) / 80)) }
-          send(.leftMouseUp, at(1))
-          SWIFT
-          swiftc -o drag drag.swift
-          echo "=== something unsaved"
-          $app > log2.txt 2>&1 & pid=$!
-          sleep 15; tell 'set frontmost of (first process whose unix id is '$pid') to true'; sleep 1
-          ./drag; sleep 1; shot stroke
-          tell 'keystroke "n"'; sleep 1; tell 'keystroke "d"'; sleep 2; shot dirty
-          quit_key; shot asked; alive "quit with unsaved work"
-          osascript -e 'ignoring application responses' -e 'tell application id "app.anima.Anima" to quit' -e 'end ignoring' || true
-          sleep 4; shot asked2; alive "quit from outside with unsaved work"; ls -R home || true
-          kill $pid 2>/dev/null || true
-          cat log1.txt log2.txt | grep -v "^canvas" | tail -40
       - name: The key script
-        if: always()
         run: |
           mkdir -p shots bin; T=$PWD/keytest; mkdir -p $T; export T
+          cat > click.swift <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+          let p = CGPoint(x: Double(CommandLine.arguments[1])!, y: Double(CommandLine.arguments[2])!)
+          for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(200000)
+          }
+          SWIFT
+          swiftc -o click click.swift
           hdiutil create -size 20m -fs HFS+ -volname "App Signing" -quiet k.dmg && hdiutil attach -quiet k.dmg
           mkdir "/Volumes/App Signing/locked"; chmod 000 "/Volumes/App Signing/locked"
           cat > bin/gh <<'GH'
@@ -83,14 +31,14 @@ jobs:
           esac
           GH
           chmod +x bin/gh; export PATH=$PWD/bin:$PATH
-          /bin/bash --version | head -1
           (/bin/bash scripts/make-update-key.sh > key1.txt 2>&1; echo "exit $?" >> key1.txt) &
           sleep 6; screencapture -x shots/key.png
           osascript -e 'tell application "System Events" to key code 36' || echo "no key"; sleep 4
           screencapture -x shots/key2.png
+          if ! grep -q exit key1.txt; then echo "Return did nothing, clicking Save"; ./click 639 366; sleep 4; screencapture -x shots/key3.png; fi
           cat key1.txt; ls -la "/Volumes/App Signing"
           echo "--- again"; (/bin/bash scripts/make-update-key.sh; echo "exit $?") & sleep 5
-          cmp <(grep -v '^#' "/Volumes/App Signing/Anima update key.txt" | tr -d '\n') $T/set && echo "the key arrived"
+          cmp <(grep -v '^#' "/Volumes/App Signing/"Anima* | tr -d '\n') $T/set && echo "the key arrived"
           ANIMA_UPDATE_KEY=$(cat $T/set) scripts/sign-update.sh public | wc -c
           killall osascript || true
       - name: Pictures
