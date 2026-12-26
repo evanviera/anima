@@ -1,7 +1,7 @@
 //! The window for looking up and changing keys.
 
 use crate::app::App;
-use crate::commands::{Cmd, HELD, TABLE};
+use crate::commands::{Cmd, Place, Section, HELD, TABLE};
 use crate::keys::{self, Chain, KeyPrefs, Keymap, Layout};
 use crate::theme::{self, Icon};
 use egui::{vec2, Key, KeyboardShortcut, Modifiers, RichText, Ui};
@@ -176,6 +176,23 @@ fn list(app: &mut App, ui: &mut Ui, e: &mut Editor) {
         let names = || map.of(cmd).iter().any(|k| keys::shown(k, ui.ctx()).to_lowercase() == search);
         search.is_empty() || label.to_lowercase().contains(&search) || names()
     };
+    // While editing, the keys for that come first.
+    let of_film = |s: &&Section| s.1.iter().any(|(cmd, ..)| cmd.place() == Place::Edit);
+    let (film, others): (Vec<&Section>, Vec<&Section>) = TABLE.iter().partition(of_film);
+    let show = |app: &mut App, ui: &mut Ui, e: &mut Editor, (section, list): &Section| {
+        let rows: Vec<_> =
+            list.iter().filter(|(cmd, label, _)| *cmd != Cmd::Confirm && found(ui, *cmd, label)).collect();
+        if !rows.is_empty() {
+            ui.add_space(6.0);
+            theme::title(ui, if *section == HELD { "While the key is held" } else { section });
+            for (cmd, label, _) in rows {
+                row(ui, label, |ui| e.keys.show(app, ui, *cmd));
+            }
+        }
+    };
+    if app.film.on {
+        film.iter().for_each(|s| show(app, ui, e, s));
+    }
     let sets: Vec<Chain> = app.prefs.keys.chains.clone();
     let sets: Vec<Chain> = sets
         .into_iter()
@@ -194,17 +211,9 @@ fn list(app: &mut App, ui: &mut Ui, e: &mut Editor) {
             app.set_keys(keys);
         }
     }
-    for (section, list) in TABLE {
-        let rows: Vec<_> =
-            list.iter().filter(|(cmd, label, _)| *cmd != Cmd::Confirm && found(ui, *cmd, label)).collect();
-        if !rows.is_empty() {
-            ui.add_space(6.0);
-            theme::title(ui, if *section == HELD { "While the key is held" } else { section });
-            for (cmd, label, _) in rows {
-                row(ui, label, |ui| e.keys.show(app, ui, *cmd));
-            }
-        }
-        if *section != "Layer" {
+    for section in others {
+        show(app, ui, e, section);
+        if section.0 != "Layer" {
             continue;
         }
         let presets: Vec<_> = app.prefs.layers.list.iter().map(|p| Cmd::Preset(p.id)).collect();
@@ -214,6 +223,9 @@ fn list(app: &mut App, ui: &mut Ui, e: &mut Editor) {
                 row(ui, &label, |ui| e.keys.show(app, ui, cmd));
             }
         }
+    }
+    if !app.film.on {
+        film.iter().for_each(|s| show(app, ui, e, s));
     }
 }
 

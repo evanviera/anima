@@ -183,9 +183,11 @@ const fn k(m: Modifiers, key: Key) -> KeyboardShortcut {
 
 use Cmd::*;
 
+pub type Section = (&'static str, &'static [(Cmd, &'static str, &'static [KeyboardShortcut])]);
+
 /// (section, commands). Copy, cut and paste arrive as system events and are
 /// listed here only for display.
-pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
+pub const TABLE: &[Section] = &[
     (
         "File",
         &[
@@ -379,8 +381,8 @@ pub const TABLE: &[(&str, &[(Cmd, &str, &[KeyboardShortcut])])] = &[
         "Clip",
         &[
             (Film(Do::Draw), "Draw on this shot", &[k(N, Key::Enter)]),
-            (Film(Do::Split), "Cut here", &[k(C, Key::K)]),
-            (Film(Do::SplitAll), "Cut all tracks here", &[k(CS, Key::K)]),
+            (Film(Do::Split), "Split here", &[k(C, Key::K)]),
+            (Film(Do::SplitAll), "Split all tracks here", &[k(CS, Key::K)]),
             (Film(Do::TrimStart), "Trim the start to the playhead", &[k(N, Key::Q)]),
             (Film(Do::TrimEnd), "Trim the end to the playhead", &[k(N, Key::W)]),
             (Film(Do::Extend), "Bring the selected edge to the playhead", &[k(N, Key::E)]),
