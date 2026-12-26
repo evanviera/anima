@@ -1,0 +1,248 @@
+//! Pictures and movies in and out.
+
+use crate::color::unpremultiply;
+use crate::doc::{Instance, Layer, Project};
+use crate::geom::IRect;
+use crate::image::{Image, Px};
+use crate::render;
+use image::ImageEncoder;
+use rayon::prelude::*;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+/// Shared with the UI thread while an export runs in the background.
+#[derive(Default)]
+pub struct Progress {
+    pub done: AtomicU32,
+    pub total: AtomicU32,
+    pub cancel: AtomicBool,
+}
+
+impl Progress {
+    fn step(&self) -> Result<(), String> {
+        self.done.fetch_add(1, Ordering::Relaxed);
+        if self.cancel.load(Ordering::Relaxed) {
+            Err("Export cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Range {
+    Shot(usize),
+    Project,
+}
+
+/// (shot, frame) for every picture in playback order.
+fn frames(p: &Project, range: Range) -> Vec<(usize, u32)> {
+    let shots = match range {
+        Range::Shot(i) => i..i + 1,
+        Range::Project => 0..p.shots.len(),
+    };
+    shots.flat_map(|s| p.shots[s].range().map(move |f| (s, f))).collect()
+}
+
+/// Straight-alpha bytes of one frame.
+fn frame_rgba(p: &Project, shot: usize, frame: u32, background: bool) -> Vec<u8> {
+    let mut px = render::compose(p, &p.shots[shot], frame, background);
+    px.iter_mut().for_each(|p| *p = unpremultiply(*p));
+    px.into_flattened()
+}
+
+pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| err(&e))?);
+    PngEncoder::new_with_quality(f, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| err(&e))
+}
+
+pub fn export_frame(p: &Project, shot: usize, frame: u32, background: bool, path: &Path) -> Result<(), String> {
+    write_png(path, p.width, p.height, &frame_rgba(p, shot, frame, background))
+}
+
+/// Writes `prefix.0001.png`, `prefix.0002.png`, ... into `dir`.
+pub fn export_sequence(
+    p: &Project,
+    range: Range,
+    background: bool,
+    dir: &Path,
+    prefix: &str,
+    progress: &Progress,
+) -> Result<(), String> {
+    let list = frames(p, range);
+    progress.total.store(list.len() as u32, Ordering::Relaxed);
+    list.par_iter().enumerate().try_for_each(|(i, (shot, frame))| {
+        let path = dir.join(format!("{prefix}.{:04}.png", i + 1));
+        export_frame(p, *shot, *frame, background, &path)?;
+        progress.step()
+    })
+}
+
+pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<(), String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let list = frames(p, range);
+    progress.total.store(list.len() as u32, Ordering::Relaxed);
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(f), 10);
+    enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+    let delay = image::Delay::from_numer_denom_ms((1000.0 * 100.0 / p.fps) as u32, 100);
+    for (shot, frame) in list {
+        let buf = image::RgbaImage::from_raw(p.width, p.height, frame_rgba(p, shot, frame, true)).unwrap();
+        enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
+        progress.step()?;
+    }
+    Ok(())
+}
+
+/// True if an `ffmpeg` executable is on the PATH.
+pub fn has_ffmpeg() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension.
+pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<(), String> {
+    let list = frames(p, range);
+    progress.total.store(list.len() as u32, Ordering::Relaxed);
+    let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
+        .args(["-s", &format!("{}x{}", p.width, p.height), "-r", &p.fps.to_string(), "-i", "-"]);
+    if mov {
+        cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
+    } else {
+        // H.264 needs even dimensions.
+        cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-crf", "16"]);
+        cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    }
+    let mut child = cmd
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+    let mut pipe = child.stdin.take().unwrap();
+    // Render a few frames ahead in parallel, then feed them in order.
+    let mut fed = Ok(());
+    'feed: for chunk in list.chunks(8) {
+        let ready: Vec<_> = chunk.par_iter().map(|(s, f)| frame_rgba(p, *s, *f, !mov)).collect();
+        for px in ready {
+            if pipe.write_all(&px).is_err() {
+                break 'feed; // ffmpeg stopped; its own message says why
+            }
+            fed = progress.step();
+            if fed.is_err() {
+                break 'feed;
+            }
+        }
+    }
+    drop(pipe);
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    fed?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Reads a picture, centred on the canvas and scaled down if it is larger.
+pub fn import_picture(path: &Path, canvas: IRect) -> Result<Image, String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let pic = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| err(&e))?
+        .decode()
+        .map_err(|e| err(&e))?;
+    let (cw, ch) = (canvas.width() as u32, canvas.height() as u32);
+    let pic = if pic.width() > cw || pic.height() > ch {
+        pic.resize(cw, ch, image::imageops::FilterType::CatmullRom)
+    } else {
+        pic
+    };
+    let rgba = pic.to_rgba8();
+    let (w, h) = (rgba.width() as i32, rgba.height() as i32);
+    let (x, y) = ((canvas.width() - w) / 2, (canvas.height() - h) / 2);
+    let px: Vec<Px> = rgba.pixels().map(|p| crate::color::premultiply(p.0)).collect();
+    Ok(Image::from_pixels(IRect::new(x, y, x + w, y + h), &px))
+}
+
+/// Imports pictures as one layer, one drawing per file, in natural order.
+pub fn import_sequence(paths: &[PathBuf], canvas: IRect, start: u32) -> Result<Layer, String> {
+    let mut paths = paths.to_vec();
+    paths.sort_by_key(|p| natural_key(&p.file_name().unwrap_or_default().to_string_lossy()));
+    let images = paths.par_iter().map(|p| import_picture(p, canvas)).collect::<Result<Vec<_>, _>>()?;
+    if images.is_empty() {
+        return Err("No pictures selected".into());
+    }
+    let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
+    let name = stem.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(['.', '_', '-', ' ']);
+    let name = if name.is_empty() || images.len() == 1 { &stem } else { name };
+    Ok(Layer::with_instances(name, start, images.into_iter().map(|i| Instance::new(Arc::new(i), 1)).collect()))
+}
+
+/// Sort key that puts `a2` before `a10`.
+fn natural_key(s: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    while chars.peek().is_some() {
+        let mut text = String::new();
+        while let Some(c) = chars.next_if(|c| !c.is_ascii_digit()) {
+            text.extend(c.to_lowercase());
+        }
+        let mut n = 0u64;
+        while let Some(c) = chars.next_if(|c| c.is_ascii_digit()) {
+            n = n.saturating_mul(10).saturating_add(c as u64 - 48);
+        }
+        out.push((0, text));
+        out.push((n, String::new()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["a10.png", "a2.png", "A1.png", "b1.png"];
+        v.sort_by_key(|s| natural_key(s));
+        assert_eq!(v, ["A1.png", "a2.png", "a10.png", "b1.png"]);
+    }
+
+    #[test]
+    fn sequence_round_trip() {
+        let dir = std::env::temp_dir().join(format!("anima-seq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = Project::new("p", 40, 30, 24.0);
+        let img = Image::from_pixels(IRect::new(5, 5, 15, 15), &[[200, 100, 50, 255]; 100]);
+        p.shot_mut(0).layer_mut(0).instances = vec![Instance::new(Arc::new(img), 2), Instance::blank(1)];
+        let progress = Progress::default();
+        export_sequence(&p, Range::Project, false, &dir, "x", &progress).unwrap();
+        assert_eq!(progress.done.load(Ordering::Relaxed), 3);
+        let files: Vec<_> = (1..=3).map(|i| dir.join(format!("x.{i:04}.png"))).collect();
+        let l = import_sequence(&files, p.canvas(), 4).unwrap();
+        assert_eq!((l.name.as_str(), l.start, l.instances.len()), ("x", 4, 3));
+        assert_eq!(l.instances[1].image.get(7, 7), [200, 100, 50, 255]);
+        assert!(l.instances[2].image.is_blank());
+        export_gif(&p, Range::Shot(0), &dir.join("x.gif"), &Progress::default()).unwrap();
+        assert!(std::fs::metadata(dir.join("x.gif")).unwrap().len() > 100);
+        progress.cancel.store(true, Ordering::Relaxed);
+        assert!(export_sequence(&p, Range::Project, true, &dir, "y", &progress).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,0 +1,35 @@
+//! Anima core: everything that is not a window.
+//!
+//! * [`image`]   sparse copy-on-write tiled bitmaps
+//! * [`doc`]     project / shot / layer / instance model and timeline edits
+//! * [`brush`]   brush presets and the stroke engine
+//! * [`abr`]     Photoshop `.abr` import
+//! * [`render`]  CPU compositor used for export, fills and thumbnails
+//! * [`file`]    the `.anima` project format
+//!
+//! The whole document is structurally shared through `Arc`s, so cloning a
+//! project is effectively free. Undo, autosave and background export all rely
+//! on that: they simply hold on to a clone.
+
+pub mod abr;
+pub mod blend;
+pub mod brush;
+pub mod color;
+pub mod doc;
+pub mod export;
+pub mod file;
+pub mod fill;
+pub mod geom;
+pub mod history;
+pub mod image;
+pub mod mask;
+pub mod render;
+pub mod transform;
+
+pub use blend::BlendMode;
+pub use brush::{Brush, InputSample, Stroke, StrokeMode, StrokeParams};
+pub use doc::{Behavior, Instance, Layer, Project, Shot};
+pub use geom::IRect;
+pub use history::History;
+pub use image::{Image, Px, Tile, TILE};
+pub use mask::Mask;

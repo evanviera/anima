@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/anima-core", "crates/anima-app"]
+default-members = ["crates/anima-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+# `cargo run` must feel fast out of the box: the pixel engine and every
+# dependency are optimised even in dev builds, only the UI shell is not.
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.dev.package.anima-core]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

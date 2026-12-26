@@ -1,0 +1,122 @@
+//! Bitmap brush tips and texture patterns.
+
+use base64::prelude::{Engine, BASE64_STANDARD};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Greyscale brush tip, 255 = full paint, with a prebuilt mip chain so small
+/// sizes stay smooth and large ones stay fast.
+#[derive(Debug)]
+pub struct TipBitmap {
+    levels: Vec<Level>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Level {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+}
+
+impl TipBitmap {
+    pub fn new(w: usize, h: usize, data: Vec<u8>) -> Self {
+        assert!(w > 0 && h > 0 && data.len() == w * h);
+        let mut levels = vec![Level { w, h, data }];
+        while let Some(l) = levels.last().filter(|l| l.w > 1 || l.h > 1) {
+            let (nw, nh) = (l.w.div_ceil(2), l.h.div_ceil(2));
+            // Texels past an odd edge count as empty, which keeps the shape
+            // centred on the same scale at every level.
+            let at = |x: usize, y: usize| if x < l.w && y < l.h { l.data[y * l.w + x] as u32 } else { 0 };
+            let mut data = Vec::with_capacity(nw * nh);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let s = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                    data.push(((s + 2) / 4) as u8);
+                }
+            }
+            levels.push(Level { w: nw, h: nh, data });
+        }
+        Self { levels }
+    }
+
+    pub fn width(&self) -> usize {
+        self.levels[0].w
+    }
+    pub fn height(&self) -> usize {
+        self.levels[0].h
+    }
+    pub fn data(&self) -> &[u8] {
+        &self.levels[0].data
+    }
+
+    /// Mip level for drawing at `scale` (output pixels per tip pixel), and the
+    /// number of tip pixels one of its texels covers.
+    pub(crate) fn level(&self, scale: f32) -> (&Level, f32) {
+        let i = (1.0 / scale.max(1e-4)).log2().floor().max(0.0) as usize;
+        let i = i.min(self.levels.len() - 1);
+        (&self.levels[i], (1u32 << i) as f32)
+    }
+}
+
+/// Greyscale repeating pattern used by brush textures.
+#[derive(Debug)]
+pub struct Pattern {
+    pub id: String,
+    pub name: String,
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packed {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    w: usize,
+    h: usize,
+    /// base64(lz4(pixels))
+    data: String,
+}
+
+impl Packed {
+    fn pack(id: &str, name: &str, w: usize, h: usize, data: &[u8]) -> Self {
+        let data = BASE64_STANDARD.encode(lz4_flex::block::compress(data));
+        Packed { id: id.into(), name: name.into(), w, h, data }
+    }
+    fn unpack(&self) -> Result<Vec<u8>, String> {
+        let n = self.w.checked_mul(self.h).filter(|n| (1..=100_000_000).contains(n)).ok_or("bad bitmap size")?;
+        let raw = BASE64_STANDARD.decode(&self.data).map_err(|e| e.to_string())?;
+        let out = lz4_flex::block::decompress(&raw, n).map_err(|e| e.to_string())?;
+        if out.len() == n {
+            Ok(out)
+        } else {
+            Err("bitmap data is truncated".into())
+        }
+    }
+}
+
+impl Serialize for TipBitmap {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Packed::pack("", "", self.width(), self.height(), self.data()).serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for TipBitmap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let p = Packed::deserialize(d)?;
+        let data = p.unpack().map_err(serde::de::Error::custom)?;
+        Ok(TipBitmap::new(p.w, p.h, data))
+    }
+}
+impl Serialize for Pattern {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Packed::pack(&self.id, &self.name, self.w, self.h, &self.data).serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Pattern {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let p = Packed::deserialize(d)?;
+        let data = p.unpack().map_err(serde::de::Error::custom)?;
+        Ok(Pattern { id: p.id, name: p.name, w: p.w, h: p.h, data })
+    }
+}
