@@ -262,6 +262,7 @@ impl App {
         self.commit_float();
         self.timeline.range = None;
         self.timeline.scroll = egui::Vec2::ZERO;
+        self.timeline.reveal_shot = true;
         self.cursor = Cursor { shot, layer: 0, frame: self.project.shots[shot].range().start };
         self.cursor.layer = self.first_paint_layer();
     }
