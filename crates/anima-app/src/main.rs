@@ -1,2 +1,5 @@
+#![allow(dead_code)]
 mod gpu;
-fn main() {}
+mod tablet;
+fn main() { }
+pub fn x(cc: &eframe::CreationContext) { tablet::init(cc) }
