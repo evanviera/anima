@@ -2,6 +2,7 @@
 //! It takes the place of the brushes beside the canvas, so that the picture
 //! and the timeline stay in reach.
 
+pub mod dropper;
 mod graph;
 mod values;
 
@@ -108,6 +109,7 @@ impl App {
 
     pub fn toggle_node_editor(&mut self) {
         let open = !self.nodes.open;
+        dropper::stop(&self.files.ctx);
         self.nodes = Nodes {
             open,
             clipboard: self.nodes.clipboard.take(),

@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::camera::ease_list;
 use crate::keyrows::diamond;
+use crate::nodes::dropper;
 use crate::theme::{self, Icon};
 use anima_core::color::to_u8;
 use anima_core::comp::{curve_at, gradient_at, Curve, Gradient, Kind, Node, Param, Source, Unit, Value, What};
@@ -77,7 +78,7 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
             label(ui, line, param);
             let at =
                 Rect::from_min_max(pos2(line.right() - 62.0, line.top()), pos2(line.right() - 20.0, line.bottom()));
-            if let Some(c) = swatch(app, ui, at, k.at(frame).map(to_u8)) {
+            if let Some(c) = swatch(app, ui, at, 0, k.at(frame).map(to_u8)) {
                 let mut k = k.clone();
                 k.set(frame, c.map(|c| c as f32 / 255.0));
                 out = Some(Value::Colour(k));
@@ -110,7 +111,7 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
                     x += w;
                     r
                 };
-                if let Some(c) = swatch(app, ui, next(42.0), *from) {
+                if let Some(c) = swatch(app, ui, next(42.0), i * 2, *from) {
                     (*from, changed) = (c, true);
                 }
                 next(20.0);
@@ -120,7 +121,7 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
                 p.line_segment([c - vec2(4.0, 0.0), tip], line);
                 p.line_segment([tip - vec2(3.0, 3.0), tip], line);
                 p.line_segment([tip - vec2(3.0, -3.0), tip], line);
-                if let Some(c) = swatch(app, ui, next(42.0), *to) {
+                if let Some(c) = swatch(app, ui, next(42.0), i * 2 + 1, *to) {
                     (*to, changed) = (c, true);
                 }
                 next(28.0);
@@ -133,7 +134,7 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
                 changed = true;
             }
             let last = Rect::from_min_size(pos2(rect.left(), rect.bottom() - ROW + 1.0), vec2(rect.width(), ROW - 2.0));
-            let tip = "Adds a pair that begins with the colour of the brush. Pick it from the drawing first";
+            let tip = "Adds a pair of colours: the one to look for and the one to put in its place";
             if ui.put(last, egui::Button::new("Add a colour")).on_hover_text(tip).clicked() {
                 let c = app.prefs.fg.map(to_u8);
                 p.push((c, c));
@@ -164,18 +165,30 @@ fn small(ui: &mut Ui, at: Rect, id: impl std::hash::Hash + std::fmt::Debug, icon
     r.on_hover_text(tip).clicked()
 }
 
-/// A colour to click on, and next to it a button that takes the one of the
-/// brush.
-fn swatch(app: &App, ui: &mut Ui, at: Rect, c: [u8; 3]) -> Option<[u8; 3]> {
+/// A colour to click on, and next to it a dropper. `slot` tells the colours of
+/// one value apart.
+fn swatch(app: &App, ui: &mut Ui, at: Rect, slot: usize, c: [u8; 3]) -> Option<[u8; 3]> {
     let mut new = c;
     ui.scope_builder(egui::UiBuilder::new().max_rect(at.shrink2(vec2(2.0, 1.0))), |ui| {
         ui.spacing_mut().interact_size = at.shrink2(vec2(2.0, 1.0)).size();
         ui.color_edit_button_srgb(&mut new);
     });
-    let take = Rect::from_min_size(at.right_top(), vec2(20.0, at.height()));
-    let id = ("take", at.left() as i32, at.top() as i32);
-    if small(ui, take, id, Icon::Picker, "Takes the colour of the brush") {
-        new = app.prefs.fg.map(to_u8);
+    let id = ui.scope_id().with(("dropper", slot));
+    let at = Rect::from_center_size(at.right_center() + vec2(10.0, 0.0), vec2(18.0, 18.0));
+    let r = ui.interact(at, id, Sense::click());
+    let ctx = ui.ctx().clone();
+    theme::paint_icon_button(ui, Icon::Picker, at, &r, dropper::waits(&ctx, id));
+    let tip =
+        "Takes a colour from the drawing: click here, then on the canvas. With Alt it takes the colour of the brush";
+    if r.on_hover_text(tip).clicked() {
+        if ctx.input(|i| i.modifiers.alt) {
+            new = app.prefs.fg.map(to_u8);
+        } else {
+            dropper::toggle(&ctx, id);
+        }
+    }
+    if let Some(c) = dropper::take(&ctx, id) {
+        new = c;
     }
     (new != c).then_some(new)
 }
@@ -498,7 +511,7 @@ fn gradient(app: &App, ui: &mut Ui, rect: Rect, stops: &Gradient) -> Option<Grad
     // The chosen step in detail.
     let line = Rect::from_min_max(pos2(rect.left(), rect.top() + 36.0), rect.max);
     let i = held.min(new.len() - 1);
-    if let Some(c) = swatch(app, ui, Rect::from_min_size(line.min, vec2(50.0, 20.0)), new[i].1.map(to_u8)) {
+    if let Some(c) = swatch(app, ui, Rect::from_min_size(line.min, vec2(50.0, 20.0)), i, new[i].1.map(to_u8)) {
         new[i].1 = c.map(|c| c as f32 / 255.0);
     }
     let mut percent = new[i].0 * 100.0;

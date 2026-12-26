@@ -5,6 +5,7 @@ use crate::camera;
 use crate::commands::Cmd;
 use crate::gpu::{self, CanvasCallback, DrawItem, Job, Op, ViewUniform};
 use crate::keys::Keymap;
+use crate::nodes::dropper;
 use crate::repeat::{stroke_label, Action};
 use crate::theme::{self, Icon};
 use crate::transform_tool::{Float, Grab};
@@ -412,14 +413,19 @@ impl App {
         }
     }
 
-    fn pick_color(&mut self, x: f32, y: f32) {
+    /// The colour of the drawing at a point, if there is any.
+    fn color_at(&self, x: f32, y: f32) -> Option<[u8; 3]> {
         let (x, y) = (x.floor() as i32, y.floor() as i32);
         // The paper has no end while the camera can move over it.
         let paper = self.project.background.filter(|_| self.camera_in_use() || self.project.canvas().contains(x, y));
         let steps = render::steps(&self.shot().layers, self.cursor.frame, None, &|i| self.colored(i));
         let p = unpremultiply(render::sample(&steps, x, y, paper));
-        if p[3] > 0 {
-            self.set_color([p[0], p[1], p[2]].map(|c| c as f32 / 255.0));
+        (p[3] > 0).then_some([p[0], p[1], p[2]])
+    }
+
+    fn pick_color(&mut self, x: f32, y: f32) {
+        if let Some(c) = self.color_at(x, y) {
+            self.set_color(c.map(|c| c as f32 / 255.0));
         }
     }
 
@@ -482,6 +488,14 @@ impl App {
         }
         if keys.size {
             self.canvas.gesture = Gesture::Size { start: m.pos, size: self.active_brush().shape.size };
+            return;
+        }
+        if dropper::waiting(&self.files.ctx) {
+            // The other button is a way out.
+            match button {
+                PointerButton::Primary => dropper::give(&self.files.ctx, self.color_at(at.0, at.1)),
+                _ => dropper::stop(&self.files.ctx),
+            }
             return;
         }
         self.stop();
@@ -894,6 +908,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         rotate: !typing && map.held(i, Cmd::Rotate),
         size: !typing && map.held(i, Cmd::Size),
     });
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        dropper::stop(&ctx);
+    }
     if ctx.input(|i| i.key_pressed(Key::Escape)) && app.canvas.busy() {
         app.canvas.gesture = Gesture::None;
     }
@@ -1118,7 +1135,8 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(app.canvas.show_brush_until - now + 0.01));
     }
     let panning = keys.pan || keys.zoom || app.tool == Tool::Hand || matches!(app.canvas.gesture, Gesture::Pan);
-    let picking = app.tool == Tool::Picker || (keys.alt && picks(app.tool));
+    let taking = dropper::waiting(ui.ctx());
+    let picking = taking || app.tool == Tool::Picker || (keys.alt && picks(app.tool));
     let shape = &app.active_brush().shape;
     let k = (m.det().abs()).sqrt();
     let radius = shape.size * k * 0.5;
@@ -1150,6 +1168,7 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, m: &Affine, respo
             _ if panning => CursorIcon::Grab,
             _ if keys.rotate => CursorIcon::AllScroll,
             _ if sized.is_some() || keys.size => CursorIcon::ResizeHorizontal,
+            _ if taking => CursorIcon::Crosshair,
             Tool::Transform => app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m)),
             Tool::Camera => app.camera_cursor(p, m),
             Tool::Pegs => peg.map_or(CursorIcon::Grab, |(_, rig)| rig.cursor(p, m)),
