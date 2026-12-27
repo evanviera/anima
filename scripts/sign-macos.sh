@@ -3,57 +3,81 @@
 # into a disk image, and into a zip file for updates:
 # scripts/sign-macos.sh Anima.zip FOLDER
 #
-# Takes the names of the GitHub secrets from the environment. With
-# WITHOUT_NOTARIZING=1 it stops short of asking Apple, to try out the rest.
+# With ANIMA_NOTARY_PROFILE it uses the certificate in the keychain of this Mac
+# and the Apple account that notarytool keeps there under that name. Without it
+# everything comes from the environment, by the names of the GitHub secrets.
+# WITHOUT_NOTARIZING=1 stops short of asking Apple, to try out the rest.
 set -euo pipefail
 zip=${1:?usage: $0 ANIMA.ZIP FOLDER}
 out=${2:?usage: $0 ANIMA.ZIP FOLDER}
-: "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_TEAM_ID:?}" "${KEYCHAIN_PASSWORD:?}"
+: "${APPLE_TEAM_ID:?}"
 notarize=true
-if [ "${WITHOUT_NOTARIZING:-}" = 1 ]; then notarize=false; else : "${APPLE_ID:?}" "${APPLE_PASSWORD:?}"; fi
+if [ "${WITHOUT_NOTARIZING:-}" = 1 ]; then notarize=false; fi
+profile=${ANIMA_NOTARY_PROFILE:-}
+if [ -z "$profile" ]; then
+  : "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${KEYCHAIN_PASSWORD:?}"
+  if $notarize; then : "${APPLE_ID:?}" "${APPLE_PASSWORD:?}"; fi
+fi
 
 fail() { echo "::error::$*" >&2; exit 1; }
 mkdir -p "$out"
 work=$(mktemp -d)
-keychain=$work/signing.keychain-db
-before=$(security list-keychains -d user | tr -d '"')
-clean_up() {
+trap 'rm -rf "$work"' EXIT
+# Which keychain to look into. Empty for the ones of this Mac.
+in_keychain=()
+
+# Puts the certificate and the account of the secrets into a keychain that is
+# gone afterwards.
+own_keychain() {
+  keychain=$work/signing.keychain-db
+  before=$(security list-keychains -d user | tr -d '"')
+  clean_up() {
+    # shellcheck disable=SC2086
+    security list-keychains -d user -s $before || true
+    security delete-keychain "$keychain" 2>/dev/null || true
+    rm -rf "$work"
+  }
+  trap clean_up EXIT
+  security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+  security set-keychain-settings -lut 21600 "$keychain"
+  security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+  (umask 077; base64 --decode <<< "$APPLE_CERTIFICATE" > "$work/certificate.p12")
+  security import "$work/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+  rm "$work/certificate.p12"
+  # Apple's certificate between theirs and ours, in case it was not exported.
+  if curl -fsS --retry 3 -o "$work/apple.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer; then
+    security import "$work/apple.cer" -k "$keychain" >/dev/null 2>&1 || true
+  fi
+  security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
   # shellcheck disable=SC2086
-  security list-keychains -d user -s $before || true
-  security delete-keychain "$keychain" 2>/dev/null || true
-  rm -rf "$work"
+  security list-keychains -d user -s "$keychain" $before
+  in_keychain=(--keychain "$keychain")
+  profile=anima
+  if $notarize; then
+    # Checks the account before anything takes long.
+    xcrun notarytool store-credentials anima --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+      --team-id "$APPLE_TEAM_ID" --keychain "$keychain" >/dev/null ||
+      fail "Apple does not accept APPLE_ID, APPLE_PASSWORD (an app-specific password) and APPLE_TEAM_ID together."
+  fi
 }
-trap clean_up EXIT
 
 echo "== The certificate"
-security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
-security set-keychain-settings -lut 21600 "$keychain"
-security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
-(umask 077; base64 --decode <<< "$APPLE_CERTIFICATE" > "$work/certificate.p12")
-security import "$work/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -T /usr/bin/codesign
-rm "$work/certificate.p12"
-# Apple's certificate between theirs and ours, in case it was not exported.
-if curl -fsS --retry 3 -o "$work/apple.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer; then
-  security import "$work/apple.cer" -k "$keychain" >/dev/null 2>&1 || true
-fi
-security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
-# shellcheck disable=SC2086
-security list-keychains -d user -s "$keychain" $before
-identity=$(security find-identity -v -p codesigning "$keychain" |
+if [ -z "$profile" ]; then own_keychain; fi
+identity=$(security find-identity -v -p codesigning ${keychain:+"$keychain"} |
   awk -v team="($APPLE_TEAM_ID)" '/"Developer ID Application: / && index($0, team) { print $2; exit }')
-[ -n "$identity" ] || fail "There is no valid Developer ID Application certificate of this team in APPLE_CERTIFICATE."
-if $notarize; then
-  # Checks the account before anything takes long.
-  xcrun notarytool store-credentials anima --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" --keychain "$keychain" >/dev/null ||
-    fail "Apple does not accept APPLE_ID, APPLE_PASSWORD (an app-specific password) and APPLE_TEAM_ID together."
-fi
+[ -n "$identity" ] || fail "There is no valid Developer ID Application certificate of the team $APPLE_TEAM_ID."
 
-sign() { codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$@"; }
+# The bash of macOS takes an empty list for a missing one, hence the "+".
+sign() { codesign --force --timestamp ${in_keychain[@]+"${in_keychain[@]}"} --sign "$identity" "$@"; }
+notarytool() {
+  local what=$1
+  shift
+  xcrun notarytool "$what" "$@" --keychain-profile "$profile" ${in_keychain[@]+"${in_keychain[@]}"}
+}
 
 notarized() {
   local answer id status
-  answer=$(xcrun notarytool submit "$1" --keychain-profile anima --keychain "$keychain" \
+  answer=$(notarytool submit "$1" \
     --wait --timeout 60m --output-format json) || true
   id=$(plutil -extract id raw -o - - <<< "$answer" 2>/dev/null) || id=
   status=$(plutil -extract status raw -o - - <<< "$answer" 2>/dev/null) || status=
@@ -61,7 +85,7 @@ notarized() {
   [ "$status" = Accepted ] && return
   echo "$answer"
   if [ -n "$id" ]; then
-    xcrun notarytool log "$id" --keychain-profile anima --keychain "$keychain" || true
+    notarytool log "$id" || true
   fi
   fail "Apple did not notarize $(basename "$1"). Its reasons are above."
 }

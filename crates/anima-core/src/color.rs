@@ -43,6 +43,12 @@ pub fn rgb_to_hsv([r, g, b]: Rgb) -> [f32; 3] {
     [h / 6.0, if max > 0.0 { d / max } else { 0.0 }, max]
 }
 
+/// Greys have no hue and black has no saturation: those stay as in `old`.
+pub fn rgb_to_hsv_near(rgb: Rgb, old: [f32; 3]) -> [f32; 3] {
+    let [h, s, v] = rgb_to_hsv(rgb);
+    [if s > 0.0 { h } else { old[0] }, if v > 0.0 { s } else { old[1] }, v]
+}
+
 pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> Rgb {
     let h = h.rem_euclid(1.0) * 6.0;
     let f = |n: f32| {

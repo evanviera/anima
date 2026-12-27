@@ -24,7 +24,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 
 **macOS releases** (Intel and Apple Silicon) are signed and checked by Apple: download the disk image from *Releases*, open it and drag Anima to *Applications*.
 
-**Newest builds for every system:** open the latest run of the *Build* workflow under *Actions* and download the one for your system at the bottom of the page (you have to be signed in to GitHub). These are not signed, so the system asks before the first start:
+**Builds for every system:** start the *Build* workflow under *Actions* with *Run workflow*, and download the one for your system at the bottom of the page of its run (you have to be signed in to GitHub). These are not signed, so the system asks before the first start:
 
 - **macOS** (Intel and Apple Silicon): unzip, move Anima to *Applications* and open it. When macOS refuses, click *Done*, then go to *System Settings › Privacy & Security*, scroll down and click *Open Anyway*.
 - **Windows:** click *More info*, then *Run anyway*.
@@ -38,11 +38,19 @@ cargo run --release
 
 The first build takes a few minutes; after that it is seconds. There are no other dependencies on Windows and macOS. On Linux you need a C compiler (`build-essential` or your system's equivalent), working Vulkan or OpenGL drivers, and a desktop portal or `zenity` for the file dialogs.
 
-**Making a macOS release:** raise `version` in `Cargo.toml` and say what is new in `release-notes.md`, then run the workflow *Release for macOS* under *Actions*. It builds, signs and notarizes Anima and puts the disk image into a draft release, for you to look at and publish. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of a *Developer ID Application* certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text). `scripts/add-signing-secrets.sh`, run on the Mac that has the certificate, asks for what it needs and puts them all there.
+**Making a release:** releases are for macOS, and are built on a Mac. Raise `version` in `Cargo.toml`, say what is new in `release-notes.md`, commit and push that, then:
+
+```bash
+scripts/release-macos.sh
+```
+
+It tests and builds Anima for both kinds of Mac, signs it, has Apple check it, tries out the update and publishes the release. `--draft` leaves it as a draft for you to look at. It needs [rustup](https://rustup.rs), `gh`, and a *Developer ID Application* certificate in the keychain. For the Apple account and the file with the update key it asks once; `--check` does only that.
+
+Without a Mac, the workflow *Release for macOS* under *Actions* does the same on GitHub's and leaves a draft. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of the certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text). `scripts/add-signing-secrets.sh`, run on the Mac that has the certificate, asks for what it needs and puts them all there.
 
 **Updates:** once a day Anima asks GitHub whether there is a newer release, and offers it at the top right of the window. *Look for updates…* in the *View* menu does so at once, and has the switch to turn it off. Nothing about you or your work is sent. The new version loads while you go on working and takes the place of the old one when you quit. On macOS this happens in the app; other systems are not part of the releases yet.
 
-A release describes its update in `update.json`. The app takes that file only with a signature by the update key of Anima, the download only if it is the file that is described there, and the new app only if Apple's tools say that it comes from the same developer. The private half of the key is in the repository secret `ANIMA_UPDATE_KEY`. `scripts/make-update-key.sh` makes it once, keeps it in a file of your choice and puts it there. The public half is in `crates/anima-app/src/update-key.txt`; the release workflow says so if the two do not belong together. **Keep a backup of the file:** every copy of Anima trusts the key it was built with and no other, so without it nobody gets updates any more. `anima update` in a terminal does the same without a window, and `ANIMA_UPDATES=<address>` looks somewhere else, to try things out.
+A release describes its update in `update.json`. The app takes that file only with a signature by the update key of Anima, the download only if it is the file that is described there, and the new app only if Apple's tools say that it comes from the same developer. The private half of the key is in the repository secret `ANIMA_UPDATE_KEY`. `scripts/make-update-key.sh` makes it once, keeps it in a file of your choice and puts it there. The public half is in `crates/anima-app/src/update-key.txt`; a release stops if the two do not belong together. **Keep a backup of the file:** every copy of Anima trusts the key it was built with and no other, so without it nobody gets updates any more. `anima update` in a terminal does the same without a window, and `ANIMA_UPDATES=<address>` looks somewhere else, to try things out.
 
 ## The basics
 
@@ -77,6 +85,7 @@ These are the keys of Anima's own layout. For another one press `F1` and choose 
 - **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
 - **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
 - A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
+- The **colour picker** comes as a square with a hue bar, a triangle or a square in a hue ring, a colour wheel, or sliders. Right-click it, or use the small triangle next to the recent colours or *View › Colour picker*, to choose.
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.

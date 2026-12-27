@@ -564,9 +564,7 @@ impl App {
 
     pub fn set_color(&mut self, rgb: [f32; 3]) {
         self.prefs.fg = rgb;
-        let [h, s, v] = anima_core::color::rgb_to_hsv(rgb);
-        // Greys have no hue and black has no saturation: keep the old ones.
-        self.hsv = [if s > 0.0 { h } else { self.hsv[0] }, if v > 0.0 { s } else { self.hsv[1] }, v];
+        self.hsv = anima_core::color::rgb_to_hsv_near(rgb, self.hsv);
     }
 
     // ---- Messages ---------------------------------------------------------

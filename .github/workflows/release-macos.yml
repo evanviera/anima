@@ -1,6 +1,7 @@
 name: Release for macOS
 
-# Started by hand: Actions > Release for macOS > Run workflow. Puts a signed
+# For when there is no Mac at hand: releases are usually made on one, with
+# scripts/release-macos.sh. Started by hand: Actions > Release for macOS > Run workflow. Puts a signed
 # and notarized disk image into a draft release for the version in Cargo.toml.
 on:
   workflow_dispatch:
