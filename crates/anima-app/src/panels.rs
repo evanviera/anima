@@ -4,11 +4,11 @@ use crate::app::{App, Form, Tool};
 use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::library::{OWN, PREVIEW};
-use crate::{camera, light_table, motion_tool, presets, rough, theme};
+use crate::{camera, light_table, motion_tool, picker, presets, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, Mark, StrokeMode};
-use egui::{pos2, vec2, Align2, Color32, FontId, Mesh, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use egui::{vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
 
 pub fn menu_bar(app: &mut App, ui: &mut Ui) {
@@ -74,6 +74,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     if *section == "View" && !app.film.on {
+                        ui.menu_button("Colour picker", |ui| picker::menu(&mut app.prefs.picker, ui));
                         let changed = ui.checkbox(&mut app.prefs.pen_pressure, "Use pen pressure").changed();
                         if changed {
                             ui.close();
@@ -438,65 +439,9 @@ pub fn side_panel(app: &mut App, ui: &mut Ui) {
 
 fn color_picker(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width();
-    let height = (w * 0.62).clamp(110.0, 190.0);
-    let (all, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
-    let square = Rect::from_min_max(all.min, pos2(all.right() - 26.0, all.bottom()));
-    let bar = Rect::from_min_max(pos2(all.right() - 18.0, all.top()), all.max);
-    let [h, s, v] = app.hsv;
-    let mut hsv = app.hsv;
-
-    let r = ui.interact(square, ui.scope_id().with("sv"), Sense::click_and_drag());
-    if let Some(p) = r.interact_pointer_pos() {
-        hsv[1] = ((p.x - square.left()) / square.width()).clamp(0.0, 1.0);
-        hsv[2] = (1.0 - (p.y - square.top()) / square.height()).clamp(0.0, 1.0);
+    if picker::show(&mut app.prefs.picker, &mut app.hsv, ui) {
+        app.prefs.fg = hsv_to_rgb(app.hsv);
     }
-    let r = ui.interact(bar, ui.scope_id().with("hue"), Sense::click_and_drag());
-    if let Some(p) = r.interact_pointer_pos() {
-        hsv[0] = ((p.y - bar.top()) / bar.height()).clamp(0.0, 0.9999);
-    }
-    if hsv != app.hsv {
-        app.hsv = hsv;
-        app.prefs.fg = hsv_to_rgb(hsv);
-    }
-
-    let p = ui.painter();
-    const N: usize = 24;
-    let mut mesh = Mesh::default();
-    for y in 0..=N {
-        for x in 0..=N {
-            let (a, b) = (x as f32 / N as f32, y as f32 / N as f32);
-            let at = square.min + square.size() * vec2(a, b);
-            mesh.colored_vertex(at, rgb(hsv_to_rgb([h, a, 1.0 - b])));
-        }
-    }
-    let quad = |mesh: &mut Mesh, i: usize, row: usize| {
-        let i = i as u32;
-        let row = row as u32;
-        mesh.add_triangle(i, i + 1, i + row);
-        mesh.add_triangle(i + 1, i + row, i + row + 1);
-    };
-    for y in 0..N {
-        (0..N).for_each(|x| quad(&mut mesh, y * (N + 1) + x, N + 1));
-    }
-    p.add(Shape::mesh(mesh));
-    let mut mesh = Mesh::default();
-    for i in 0..=36 {
-        let t = i as f32 / 36.0;
-        let y = bar.top() + bar.height() * t;
-        let c = rgb(hsv_to_rgb([t.min(0.9999), 1.0, 1.0]));
-        mesh.colored_vertex(pos2(bar.left(), y), c);
-        mesh.colored_vertex(pos2(bar.right(), y), c);
-    }
-    (0..36).for_each(|i| quad(&mut mesh, i * 2, 2));
-    p.add(Shape::mesh(mesh));
-
-    let at = square.min + square.size() * vec2(s, 1.0 - v);
-    p.circle(at, 6.0, rgb(app.prefs.fg), Stroke::new(2.5, Color32::from_black_alpha(140)));
-    p.circle_stroke(at, 6.0, Stroke::new(1.5, Color32::WHITE));
-    let y = bar.top() + bar.height() * h;
-    let mark = Rect::from_center_size(pos2(bar.center().x, y), vec2(bar.width() + 4.0, 5.0));
-    p.rect_stroke(mark, 2.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
-
     ui.horizontal(|ui| {
         swatches(app, ui, 26.0);
         // While typing, keep what was typed.
@@ -516,28 +461,32 @@ fn color_picker(app: &mut App, ui: &mut Ui) {
                 app.set_color(c.map(|c| c as f32 / 255.0));
             }
         }
-        for (i, name) in ["R", "G", "B"].into_iter().enumerate() {
+        // The sliders have these next to them.
+        let numbers = if app.prefs.picker.style == picker::Style::Sliders { 0 } else { 3 };
+        for (i, name) in ["R", "G", "B"].into_iter().enumerate().take(numbers) {
             let mut c = app.prefs.fg.map(to_u8);
             if ui.add(egui::DragValue::new(&mut c[i]).speed(0.7)).on_hover_text(name).changed() {
                 app.set_color(c.map(|c| c as f32 / 255.0));
             }
         }
     });
-    if !app.prefs.palette.is_empty() {
-        let n = ((w + 3.0) / 19.0).floor().max(1.0) as usize;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for c in app.prefs.palette.clone().into_iter().take(n) {
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                let edge = if resp.hovered() { Color32::WHITE } else { theme::RAISED };
-                let fill = Color32::from_rgb(c[0], c[1], c[2]);
-                ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
-                if resp.on_hover_text("Recent colour").clicked() {
-                    app.set_color(c.map(|c| c as f32 / 255.0));
-                }
+    let n = ((w - 22.0) / 19.0).floor().max(1.0) as usize;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for c in app.prefs.palette.clone().into_iter().take(n) {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+            let edge = if resp.hovered() { Color32::WHITE } else { theme::RAISED };
+            let fill = Color32::from_rgb(c[0], c[1], c[2]);
+            ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+            if resp.on_hover_text("Recent colour").clicked() {
+                app.set_color(c.map(|c| c as f32 / 255.0));
             }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let b = theme::icon_button(ui, theme::Icon::Triangle, 18.0, false, "Change the colour picker");
+            egui::Popup::menu(&b).show(|ui| picker::menu(&mut app.prefs.picker, ui));
         });
-    }
+    });
 }
 
 fn parse_hex(s: &str) -> Option<[u8; 3]> {

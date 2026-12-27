@@ -211,6 +211,7 @@ pub struct Prefs {
     pub palette: Vec<[u8; 3]>,
     pub fg: [f32; 3],
     pub bg: [f32; 3],
+    pub picker: crate::picker::PickerPrefs,
     /// The keys in use, and other sets that people have made.
     pub keys: KeyPrefs,
     pub key_sets: Vec<KeyPrefs>,
@@ -255,6 +256,7 @@ impl Default for Prefs {
             palette: Vec::new(),
             fg: [0.1, 0.1, 0.11],
             bg: [1.0; 3],
+            picker: Default::default(),
             keys: KeyPrefs::default(),
             key_sets: Vec::new(),
             wheel_resizes: false,

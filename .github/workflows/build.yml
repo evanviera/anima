@@ -1,7 +1,11 @@
 name: Build
 
+# Every push is checked on Linux, which is quick. Programs for all systems are
+# only built by hand: Actions > Build > Run workflow. Releases for macOS are made
+# on a Mac, with scripts/release-macos.sh.
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -17,9 +21,38 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  build:
+  check:
     # A pull request from this repository is already built by its push.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ hashFiles('Cargo.lock') }}
+
+      - name: A software graphics driver for the tests
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+
+      - run: cargo fmt --all --check
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - run: cargo test --workspace --locked
+
+  build:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -35,7 +68,7 @@ jobs:
 
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup toolchain install stable --profile minimal
           rustup default stable
 
       - uses: actions/cache@v5
@@ -49,12 +82,6 @@ jobs:
       - name: A software graphics driver for the tests
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-
-      - name: Lint
-        if: runner.os == 'Linux'
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - run: cargo test --workspace --locked
 

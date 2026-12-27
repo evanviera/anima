@@ -27,6 +27,7 @@ mod motion_tool;
 mod nodes;
 mod panels;
 mod pegs;
+mod picker;
 mod player;
 mod prefs;
 mod presets;

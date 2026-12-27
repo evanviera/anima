@@ -2,6 +2,8 @@
 # Lets a signed Anima update itself, on macOS, from the files in a folder:
 # scripts/try-update.sh FOLDER
 set -euo pipefail
+# With it, cd says where it went, and that ends up in the path below.
+unset CDPATH
 folder=$(cd "${1:?usage: $0 FOLDER}" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
