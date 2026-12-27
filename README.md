@@ -391,12 +391,14 @@ Things to ask for:
 - "Which drawings are still marked *To fix*?"
 - "Lay out the storyboard in this folder as an animatic to the music, two seconds a panel, with a dissolve at the end."
 - "Look at shot 4. Does the timing of the jump feel right?"
+- "Clean up the rough in shot 2 on a new layer, with thin black lines."
 - "Let the cloud layer drift slowly to the left over the whole shot."
 - "Export the film, and every shot as a PNG sequence."
 
-It can look at frames, set up and change shots, layers, timing and marks, move layers with keys, work on the edit, import, export and save. **It cannot draw or paint.**
+It can look at frames, set up and change shots, layers, timing and marks, move layers with keys, draw, work on the edit, import, export and save.
 
 - You see at the bottom of the picture what it does, and **each change is one step that you can undo**. It can only undo its own last one.
+- **It draws only on layers of its own.** It follows a rough well, so clean-up, corrections and notes are what to ask for. Poses it has to make up tend to be stiff, even with a model sheet. A drawing that you change becomes yours, and it leaves it alone from then on. The same goes for all its drawings once the project has been opened again.
 - Nothing changes while your pen is down. You can go on drawing in the meantime.
 - It cannot close a project with unsaved work. It replaces a file only when it says so explicitly, and it is told to ask you before that.
 - It reaches Anima on this computer only. But an AI app gets to see what it asks for, pictures of your frames too, and usually sends that to the company that runs it.

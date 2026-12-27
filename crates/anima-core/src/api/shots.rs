@@ -543,7 +543,7 @@ struct Timed {
     mark: Option<String>,
 }
 
-fn unlocked(l: &Layer) -> Result<(), String> {
+pub(super) fn unlocked(l: &Layer) -> Result<(), String> {
     match (l.locked, l.folder) {
         (true, _) => Err(format!("The layer “{}” is locked", l.name)),
         (_, true) => Err(format!("“{}” is a folder. It has no drawings of its own", l.name)),

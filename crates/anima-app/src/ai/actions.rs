@@ -540,7 +540,7 @@ impl App {
                 let n = &self.prefs.new;
                 let mut p = Project::new("Untitled", n.width, n.height, n.fps);
                 p.background = n.background;
-                api::change(&mut p, "change_project", new, &Default::default())?;
+                api::change(&mut p, "change_project", new, &Default::default(), &mut Default::default())?;
                 self.show_project(p, None);
                 self.toast(format!("{client} started a new project"));
                 Ok(Answer::Now(Ok(self.told_for_ai().into())))

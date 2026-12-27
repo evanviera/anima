@@ -4,6 +4,7 @@ use super::*;
 use crate::doc::{Behavior, Instance, Mark};
 use crate::export::{frame_rgba, Movies, Still};
 use crate::film::{Align, Title};
+use crate::geom::IRect;
 use crate::image::Px;
 use crate::{render, timing::Timing};
 use image::imageops::FilterType;
@@ -60,9 +61,11 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "view_frames",
             title: "Look at frames",
-            about: "Shows pictures of a shot or of the film. One frame comes large, several on one sheet with their \
+            about:
+                "Shows pictures of a shot or of the film. One frame comes large, several on one sheet with their \
                     frame numbers. Use it to see what is drawn, to check a change, or to judge an animation from \
-                    frames that follow each other. Pictures are the finished ones, with camera and effects.",
+                    frames that follow each other. Pictures are the finished ones, with camera and effects. With \
+                    region or grid they show the canvas itself instead, to look closely and to find positions for draw.",
             kind: Kind::Looks,
             takes: json!({
                 "shot": { "type": "string", "description": "Id or name of a shot. Leave it out for the film" },
@@ -73,6 +76,12 @@ pub fn tools() -> Vec<Tool> {
                 },
                 "count": { "type": "integer", "description": "How many to spread evenly, if there are no frames given. 6 if left out" },
                 "layer": { "type": "string", "description": "Of a shot: only this layer, by id or name, without camera and effects" },
+                "region": {
+                    "type": "array",
+                    "items": { "type": "number" },
+                    "description": "Of a shot: only this part of the canvas, enlarged. [x, y, width, height] in pixels",
+                },
+                "grid": { "type": "boolean", "description": "Of a shot: lines and numbers that show the pixels of the canvas" },
             }),
             needs: &[],
         },
@@ -297,12 +306,21 @@ pub struct ViewFrames {
     frames: Option<Vec<Frame>>,
     count: Option<u32>,
     layer: Option<String>,
+    region: Option<Vec<f32>>,
+    #[serde(default)]
+    grid: bool,
 }
 
 /// Longest side of a sheet. More would only be made smaller again by those who
 /// look at it.
 const SHEET: u32 = 1536;
 const MOST_FRAMES: usize = 24;
+/// Small parts are not made larger than this many times.
+const CLOSEST: f32 = 8.0;
+/// Room for the numbers of the grid, left and above.
+const RULER: (u32, u32) = (44, 18);
+/// Lines of the grid are at least this far apart.
+const LINES: f32 = 45.0;
 
 pub fn frames(p: &Project, a: ViewFrames) -> Result<Found, String> {
     let shot = a.shot.as_deref().map(|s| find_shot(p, s)).transpose()?;
@@ -311,6 +329,11 @@ pub fn frames(p: &Project, a: ViewFrames) -> Result<Found, String> {
         (Some(_), None) => return Err("Say of which shot the layer is".into()),
         _ => None,
     };
+    let canvas = a.grid || a.region.is_some();
+    if canvas && shot.is_none() {
+        return Err("Say of which shot. The film has no canvas of its own".into());
+    }
+    let part = a.region.map_or(Ok(p.canvas()), |r| region(p, &r))?;
     let film = p.film();
     let (range, end, title) = match shot {
         Some(s) => (p.shots[s].range(), p.shots[s].len(), p.shots[s].name.clone()),
@@ -332,26 +355,36 @@ pub fn frames(p: &Project, a: ViewFrames) -> Result<Found, String> {
     if let Some(f) = list.iter().find(|f| **f >= end) {
         return Err(format!("There is no frame {}. “{title}” ends with frame {end}", f + 1));
     }
-    let columns = columns(list.len() as u32, p.width as f32 / p.height as f32);
+    let (own_w, own_h) = (part.width() as u32, part.height() as u32);
+    let ruler = if a.grid { RULER } else { (0, 0) };
+    let columns = columns(list.len() as u32, own_w as f32 / own_h as f32);
     let rows = (list.len() as u32).div_ceil(columns);
     let label = if list.len() > 1 { 26 } else { 0 };
     let gap = if list.len() > 1 { 6 } else { 0 };
     let fit =
-        |all: u32, n: u32, own: u32| ((all - gap * (n - 1)) as f32 / n as f32 - label as f32).max(16.0) / own as f32;
-    let k = ((SHEET - gap * (columns - 1)) as f32 / columns as f32 / p.width as f32).min(fit(SHEET, rows, p.height));
-    let k = k.min(1.0);
-    let (w, h) = (((p.width as f32 * k) as u32).max(1), ((p.height as f32 * k) as u32).max(1));
+        |n: u32, less: u32, own: u32| ((SHEET - gap * (n - 1)) as f32 / n as f32 - less as f32).max(16.0) / own as f32;
+    let k = fit(columns, ruler.0, own_w).min(fit(rows, label + ruler.1, own_h));
+    let k = k.min(if part == p.canvas() { 1.0 } else { CLOSEST });
+    let (pw, ph) = (((own_w as f32 * k) as u32).max(1), ((own_h as f32 * k) as u32).max(1));
+    let (w, h) = (pw + ruler.0, ph + ruler.1);
     let small = |f: &u32| -> RgbImage {
         let rgba = match (shot, layer) {
             (Some(s), Some(l)) => one_layer(p, &p.shots[s], l, *f),
+            (Some(s), None) if canvas => on_canvas(p, &p.shots[s], *f),
             (Some(s), None) => frame_rgba(p, Still::Shot(s, *f), true),
             (None, _) => frame_rgba(p, Still::Film(*f), true),
         };
-        let pic = on_grey(p.width, p.height, &rgba);
-        if (w, h) == (p.width, p.height) {
-            pic
+        let mut pic = on_grey(p.width, p.height, &rgba);
+        if part != p.canvas() {
+            pic = image::imageops::crop_imm(&pic, part.x0 as u32, part.y0 as u32, own_w, own_h).to_image();
+        }
+        if (pw, ph) != (own_w, own_h) {
+            pic = image::imageops::resize(&pic, pw, ph, FilterType::Triangle);
+        }
+        if a.grid {
+            with_grid(&pic, part, ruler)
         } else {
-            image::imageops::resize(&pic, w, h, FilterType::Triangle)
+            pic
         }
     };
     let _movies = Movies(p);
@@ -371,7 +404,11 @@ pub fn frames(p: &Project, a: ViewFrames) -> Result<Found, String> {
         image::imageops::replace(&mut sheet, pic, x as i64, (y + label) as i64);
     }
     let what = if shot.is_some() { "shot" } else { "film" };
-    let value = json!({ what: title, "frames": list.iter().map(|f| f + 1).collect::<Vec<_>>() });
+    let mut value = json!({ what: title, "frames": list.iter().map(|f| f + 1).collect::<Vec<_>>() });
+    if canvas {
+        value["region"] = json!([part.x0, part.y0, own_w, own_h]);
+        value["canvas"] = json!([p.width, p.height]);
+    }
     Ok(Found { value, pictures: vec![encode(&sheet)?] })
 }
 
@@ -395,9 +432,61 @@ fn one_layer(p: &Project, s: &Shot, idx: usize, frame: u32) -> Vec<u8> {
             (l.visible, l.clip, l.opacity, l.blend) = (true, false, 1.0, BlendMode::Normal);
         }
     }
-    let mut px: Vec<Px> = render::compose(p, &alone, frame, true);
+    on_canvas(p, &alone, frame)
+}
+
+/// All layers on the paper, without camera and effects.
+fn on_canvas(p: &Project, s: &Shot, frame: u32) -> Vec<u8> {
+    let mut px: Vec<Px> = render::compose(p, s, frame, true);
     px.iter_mut().for_each(|p| *p = crate::color::unpremultiply(*p));
     px.into_flattened()
+}
+
+/// A part of the canvas as [x, y, width, height].
+fn region(p: &Project, r: &[f32]) -> Result<IRect, String> {
+    let [x, y, w, h] = r[..] else {
+        return Err("A region is [x, y, width, height]".into());
+    };
+    let part = IRect::new(x.floor() as i32, y.floor() as i32, (x + w).ceil() as i32, (y + h).ceil() as i32);
+    let part = part.intersect(&p.canvas());
+    if part.is_empty() {
+        return Err(format!("Nothing of that is on the canvas, which is {} × {} pixels", p.width, p.height));
+    }
+    Ok(part)
+}
+
+/// Lines over a picture of `part` of the canvas, and beside it the pixels of
+/// the canvas they stand for. Every hundred is red.
+fn with_grid(pic: &RgbImage, part: IRect, ruler: (u32, u32)) -> RgbImage {
+    let (w, h) = pic.dimensions();
+    let mut out = RgbImage::from_pixel(w + ruler.0, h + ruler.1, Rgb([40, 40, 42]));
+    image::imageops::replace(&mut out, pic, ruler.0 as i64, ruler.1 as i64);
+    let k = (w as f32 / part.width() as f32, h as f32 / part.height() as f32);
+    let steps = [5, 10, 25, 50, 100, 200, 500, 1000, 2000];
+    let step = steps.into_iter().find(|s| *s as f32 * k.0.min(k.1) >= LINES).unwrap_or(5000);
+    let lines = |from: i32, to: i32| (from..to).filter(move |v| v % step == 0);
+    let mut tint = |x: u32, y: u32, v: i32| {
+        let c = if v % 100 == 0 { [235, 60, 60] } else { [70, 150, 240] };
+        let at = out.get_pixel_mut(x + ruler.0, y + ruler.1);
+        at.0 = std::array::from_fn(|i| ((at.0[i] as u16 + c[i] as u16) / 2) as u8);
+    };
+    let place = |v: i32, from: i32, k: f32, most: u32| (((v - from) as f32 * k) as u32).min(most - 1);
+    for v in lines(part.x0, part.x1) {
+        (0..h).for_each(|y| tint(place(v, part.x0, k.0, w), y, v));
+    }
+    for v in lines(part.y0, part.y1) {
+        (0..w).for_each(|x| tint(x, place(v, part.y0, k.1, h), v));
+    }
+    // Each number begins at its line.
+    for v in lines(part.x0, part.x1) {
+        let x = place(v, part.x0, k.0, w) + ruler.0;
+        write(&mut out, x, 0, ruler.0.min(w + ruler.0 - x), ruler.1, &v.to_string());
+    }
+    for v in lines(part.y0, part.y1) {
+        let y = place(v, part.y0, k.1, h) + ruler.1;
+        write(&mut out, 0, y, ruler.0, ruler.1.min(h + ruler.1 - y), &v.to_string());
+    }
+    out
 }
 
 /// Projects without paper get a grey one, on which dark and light lines show.

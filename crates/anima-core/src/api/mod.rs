@@ -6,6 +6,7 @@
 //! as they do on the screen. Things are named by ids such as `s12` for a shot,
 //! `l15` for a layer, `d40` for a drawing and `c7` for a clip of the film.
 
+mod draw;
 mod film;
 mod look;
 mod motion;
@@ -13,6 +14,7 @@ mod shots;
 #[cfg(test)]
 mod tests;
 
+pub use draw::{paint, put, Mine, Painted};
 pub use film::files_in;
 pub use look::overview;
 
@@ -54,7 +56,7 @@ impl Tool {
 
 /// Everything that can be done with nothing but a project.
 pub fn tools() -> Vec<Tool> {
-    let lists = [look::tools(), shots::tools(), motion::tools(), film::tools()];
+    let lists = [look::tools(), shots::tools(), draw::tools(), motion::tools(), film::tools()];
     lists.into_iter().flatten().collect()
 }
 
@@ -95,8 +97,10 @@ pub fn look(p: &Project, tool: &str, args: Value) -> Found_ {
 }
 
 /// Changes the project. If this fails, it may be half done: work on a copy.
-/// `files` has what is in the files that [`files_in`] asked for.
-pub fn change(p: &mut Project, tool: &str, args: Value, files: &HashMap<String, Source>) -> Done_ {
+/// `files` has what is in the files that [`files_in`] asked for, `mine` what
+/// was drawn before. Drawing can take a while: [`paint`] and [`put`] do it in
+/// two steps.
+pub fn change(p: &mut Project, tool: &str, args: Value, files: &HashMap<String, Source>, mine: &mut Mine) -> Done_ {
     match tool {
         "change_project" => shots::project(p, parse(args)?),
         "add_shots" => shots::add(p, parse(args)?),
@@ -105,6 +109,7 @@ pub fn change(p: &mut Project, tool: &str, args: Value, files: &HashMap<String, 
         "change_layers" => shots::change_layers(p, parse(args)?),
         "set_timing" => shots::set_timing(p, parse(args)?),
         "change_drawings" => shots::change_drawings(p, parse(args)?),
+        "draw" => put(p, paint(p, args, mine)?, mine),
         "move_layers" => motion::change(p, parse(args)?),
         "bake_motion" => motion::bake(p, parse(args)?),
         "delete" => shots::delete(p, parse(args)?),

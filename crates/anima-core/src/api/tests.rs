@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 /// Does something and returns what is said about it.
 fn run(p: &mut Project, tool: &str, args: Value) -> Value {
-    change(p, tool, args, &HashMap::new()).unwrap_or_else(|e| panic!("{tool}: {e}")).value
+    change(p, tool, args, &HashMap::new(), &mut Mine::default()).unwrap_or_else(|e| panic!("{tool}: {e}")).value
 }
 
 fn fails(p: &Project, tool: &str, args: Value) -> String {
-    change(&mut p.clone(), tool, args, &HashMap::new()).expect_err("should not work")
+    change(&mut p.clone(), tool, args, &HashMap::new(), &mut Mine::default()).expect_err("should not work")
 }
 
 fn see(p: &Project, tool: &str, args: Value) -> Value {
@@ -52,7 +52,7 @@ fn every_tool_is_described_and_can_be_called() {
         // Whatever it says about nothing, it knows the action.
         let said = match t.kind {
             Kind::Looks => look(&p, t.name, json!({})).err(),
-            _ => change(&mut p.clone(), t.name, json!({}), &HashMap::new()).err(),
+            _ => change(&mut p.clone(), t.name, json!({}), &HashMap::new(), &mut Mine::default()).err(),
         };
         assert!(!said.is_some_and(|e| e.starts_with("There is no action")), "{}", t.name);
     }
@@ -82,7 +82,7 @@ fn schemas_say_what_is_understood() {
         let args = fill(&t.schema());
         let r = match t.kind {
             Kind::Looks => look(&p, t.name, args).map(|_| ()),
-            _ => change(&mut p.clone(), t.name, args, &HashMap::new()).map(|_| ()),
+            _ => change(&mut p.clone(), t.name, args, &HashMap::new(), &mut Mine::default()).map(|_| ()),
         };
         with_all.push((t.name, r));
     }
@@ -210,7 +210,7 @@ fn things_are_deleted() {
     let a = see(&p, "get_shot", json!({ "shot": "A" }));
     let d = id(&a["layers"][0]["drawings"][0]).to_owned();
     let b = format!("s{}", p.shots[1].id);
-    let done = change(&mut p, "delete", json!({ "ids": [d, b] }), &HashMap::new()).unwrap();
+    let done = change(&mut p, "delete", json!({ "ids": [d, b] }), &HashMap::new(), &mut Mine::default()).unwrap();
     assert_eq!(done.label, "Delete 1 shot, 1 drawing");
     assert_eq!((p.shots.len(), p.shots[0].layers[0].instances.len()), (1, 2));
     assert!(fails(&p, "delete", json!({ "ids": ["A"] })).contains("not an id"));
@@ -304,7 +304,7 @@ fn files_come_into_the_film_once() {
     let source = Source::read(&dir.join("card.png")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let files = HashMap::from([("/x/card.png".to_owned(), source)]);
-    let done = change(&mut p, "add_clips", args.clone(), &files).unwrap();
+    let done = change(&mut p, "add_clips", args.clone(), &files, &mut Mine::default()).unwrap();
     assert_eq!((&done.value["added"][0]["length"], &done.value["added"][1]["at"]), (&json!(72), &json!(95)));
     assert_eq!(p.media.len(), 1);
     assert!(fails(&p, "add_clips", args).contains("has not been read"));
@@ -410,4 +410,169 @@ fn motion_becomes_drawings() {
     let keys = json!([{ "frame": 1, "x": 5 }]);
     assert!(fails(&p, "move_layers", json!({ "layers": [{ "layer": "Line", "shot": "A", "keys": keys }] }))
         .contains("locked"));
+}
+
+/// `draw` by someone who remembers what they drew.
+fn draw(p: &mut Project, mine: &mut Mine, args: Value) -> Result<Value, String> {
+    let mut copy = p.clone();
+    let done = change(&mut copy, "draw", args, &HashMap::new(), mine)?;
+    *p = copy;
+    Ok(done.value)
+}
+
+fn alpha(p: &Project, layer: usize, i: usize, x: i32, y: i32) -> u8 {
+    p.shots[0].layers[layer].instances[i].image.get(x, y)[3]
+}
+
+#[test]
+fn strokes_go_on_a_layer_of_their_own() {
+    let (mut p, mut mine) = (sample(), Mine::default());
+    let before = p.shots[0].layers[0].clone();
+    let line = json!({ "points": [[5, 10, 1], [30, 10, 1], [60, 10, 1]], "size": 4, "colour": "#ff0000" });
+    let said = draw(&mut p, &mut mine, json!({ "shot": "A", "name": "Clean", "drawings": [{ "strokes": [line] }] }));
+    let said = said.unwrap();
+    assert_eq!((&said["strokes"], &said["drawn_on"][0]["name"]), (&json!(1), &json!("Clean")));
+    assert_eq!(said["drawn_on"][0]["drawings"][0]["length"], 12, "held for the whole shot");
+    let layers = &p.shots[0].layers;
+    assert_eq!((layers.len(), layers[1].name.as_str()), (2, "Clean"));
+    assert!(Arc::ptr_eq(&layers[0], &before), "that of the user is as it was");
+    assert_eq!(layers[1].instances[0].image.get(30, 10), [255, 0, 0, 255]);
+    assert_eq!(alpha(&p, 1, 0, 30, 25), 0, "see-through where nothing is drawn");
+
+    // A drawing for each frame, in any order.
+    let at = |frame: u32, y: f32| json!({ "frame": frame, "strokes": [{ "points": [[5, y], [60, y]], "size": 6 }] });
+    let args = json!({ "shot": "A", "name": "Tween", "drawings": [at(7, 20.0), at(3, 10.0)] });
+    draw(&mut p, &mut mine, args).unwrap();
+    let l = &p.shots[0].layers[2];
+    assert_eq!((l.start, l.instances.iter().map(|i| i.len).collect::<Vec<_>>()), (2, vec![4, 6]));
+    assert!(alpha(&p, 2, 0, 30, 10) > 200 && alpha(&p, 2, 1, 30, 20) > 200);
+    assert_eq!(p.shots[0].len(), 12);
+}
+
+#[test]
+fn only_what_was_drawn_here_is_drawn_on() {
+    let (mut p, mut mine) = (sample(), Mine::default());
+    let line = |y: f32| json!([{ "points": [[5, y], [60, y]], "size": 6 }]);
+    let on = |p: &Project, l: usize, i: usize| format!("d{}", p.shots[0].layers[l].instances[i].id);
+    // Neither the drawings of the user nor the empty ones between them.
+    for i in [0, 2] {
+        let args = json!({ "drawings": [{ "drawing": on(&p, 0, i), "strokes": line(10.0) }] });
+        assert!(draw(&mut p, &mut mine, args).unwrap_err().contains("not a layer that draw has made"));
+    }
+    draw(&mut p, &mut mine, json!({ "shot": "A", "name": "Mine", "drawings": [{ "strokes": line(10.0) }] })).unwrap();
+    let d = on(&p, 1, 0);
+    draw(&mut p, &mut mine, json!({ "drawings": [{ "drawing": d, "strokes": line(20.0) }] })).unwrap();
+    assert!(alpha(&p, 1, 0, 30, 10) > 200 && alpha(&p, 1, 0, 30, 20) > 200);
+    let gone = json!([{ "points": [[0, 10, 1], [64, 10, 1]], "size": 12, "erase": true }]);
+    draw(&mut p, &mut mine, json!({ "drawings": [{ "drawing": d, "strokes": gone }] })).unwrap();
+    assert!(alpha(&p, 1, 0, 30, 10) == 0 && alpha(&p, 1, 0, 30, 20) > 200);
+    draw(&mut p, &mut mine, json!({ "drawings": [{ "drawing": d, "replace": true, "strokes": line(30.0) }] })).unwrap();
+    assert!(alpha(&p, 1, 0, 30, 20) == 0 && alpha(&p, 1, 0, 30, 30) > 200);
+
+    // New drawings on that layer are free to be drawn on.
+    let l = format!("l{}", p.shots[0].layers[1].id);
+    run(&mut p, "set_timing", json!({ "layer": l, "drawings": [{ "drawing": d, "length": 6 }, { "length": 6 }] }));
+    let next = on(&p, 1, 1);
+    draw(&mut p, &mut mine, json!({ "drawings": [{ "drawing": next, "strokes": line(10.0) }] })).unwrap();
+
+    // What the user does while it is being painted is not lost.
+    let again = json!({ "drawings": [{ "drawing": next, "strokes": line(20.0) }] });
+    let painted = paint(&p, again.clone(), &mine).unwrap();
+    draw(&mut p, &mut mine, again).unwrap();
+    let there = p.shots[0].layers[1].clone();
+    assert!(put(&mut p, painted, &mut mine).unwrap_err().contains("in the meantime"));
+    assert!(Arc::ptr_eq(&there, &p.shots[0].layers[1]));
+
+    let args = json!({ "shot": "A", "name": "Late", "drawings": [{ "strokes": line(10.0) }] });
+    let painted = paint(&p, args, &mine).unwrap();
+    assert!(put(&mut sample(), painted, &mut mine).is_err(), "another project was opened");
+
+    // Once the user has changed it, it is theirs. After an undo it is not.
+    let args = json!({ "drawings": [{ "drawing": d, "strokes": line(5.0) }] });
+    let before = p.clone();
+    let i = &mut p.shot_mut(0).layer_mut(1).instances[0];
+    i.image = Arc::new(i.image.translated(1, 0));
+    assert!(draw(&mut p, &mut mine, args.clone()).unwrap_err().contains("theirs now"));
+    draw(&mut before.clone(), &mut mine, args.clone()).unwrap();
+    let mut locked = before;
+    locked.shot_mut(0).layer_mut(1).locked = true;
+    assert!(draw(&mut locked, &mut mine, args).unwrap_err().contains("locked"));
+}
+
+#[test]
+fn strokes_follow_their_points() {
+    let mut p = Project::new("Test", 200, 200, 24.0);
+    let mut mine = Mine::default();
+    let shot = p.shots[0].name.clone();
+    let mut stroke = |s: Value| {
+        let args = json!({ "shot": shot, "name": "x", "brush": "Clean-up Line", "drawings": [{ "strokes": [s] }] });
+        draw(&mut p, &mut mine, args).unwrap();
+        p.shots[0].layers.last().unwrap().instances[0].image.clone()
+    };
+    // Through every point, also if they are at uneven distances.
+    let points = [[20, 20], [30, 22], [150, 60], [155, 150], [40, 180]];
+    let curve = stroke(json!({ "points": points }));
+    assert!(points.iter().all(|[x, y]| curve.get(*x, *y)[3] > 100));
+    let corner = stroke(json!({ "points": [[20, 20], [180, 20], [180, 180]], "straight": true }));
+    assert!([[100, 20], [178, 21], [180, 100]].iter().all(|[x, y]| corner.get(*x, *y)[3] > 100));
+    // A ring closes where it began, and stays outside of its middle.
+    let ring = stroke(json!({ "points": [[100, 40], [160, 100], [100, 160], [40, 100], [100, 40]] }));
+    assert!([[100, 40], [137, 62], [62, 62]]
+        .iter()
+        .all(|[x, y]| ring.read_rect(IRect::new(x - 3, y - 3, x + 4, y + 4)).iter().any(|p| p[3] > 100)));
+    assert_eq!(ring.get(100, 100)[3], 0);
+    let dot = stroke(json!({ "points": [[50, 50]], "size": 10 }));
+    assert!(dot.get(50, 50)[3] > 200 && dot.content_bounds().width() < 16);
+}
+
+#[test]
+fn odd_drawing_is_refused() {
+    let p = sample();
+    let shot = |strokes: Value| json!({ "shot": "A", "name": "x", "drawings": [{ "strokes": strokes }] });
+    let one = |s: Value| fails(&p, "draw", shot(json!([s])));
+    assert!(one(json!({ "points": [] })).contains("needs points"));
+    assert!(one(json!({ "points": [[1]] })).contains("[x, y]"));
+    assert!(one(json!({ "points": [[1e30, 5]] })).contains("too far"));
+    assert!(one(json!({ "points": [[500, 500], [600, 600]] })).contains("64 × 36"));
+    assert!(one(json!({ "points": [[5, 5]], "size": 1e9 })).contains("size"));
+    assert!(one(json!({ "points": [[5, 5]], "brush": "Crayon" })).contains("Ink Pen"));
+    let far: Vec<Value> = (0..100).map(|i| json!([if i % 2 == 0 { -90_000 } else { 90_000 }, 5])).collect();
+    assert!(one(json!({ "points": far })).contains("too much at once"));
+    let wide: Vec<Value> = (0..10).map(|i| json!([if i % 2 == 0 { -40_000 } else { 40_000 }, 5])).collect();
+    assert!(one(json!({ "points": wide, "size": 500 })).contains("large"));
+    let dot = json!([{ "points": [[5, 5]] }]);
+    assert!(fails(&p, "draw", json!({ "shot": "A", "drawings": [{ "strokes": dot }] })).contains("name"));
+    let two = |a: Value, b: Value| json!({ "shot": "A", "name": "x", "drawings": [{ "frame": a, "strokes": dot }, { "frame": b, "strokes": dot }] });
+    assert!(fails(&p, "draw", two(json!(3), json!(3))).contains("two drawings for frame 3"));
+    assert!(fails(&p, "draw", two(json!(3), Value::Null)).contains("a frame each"));
+    assert!(fails(&p, "draw", two(json!(3), json!(13))).contains("ends with frame 12"));
+    let many: Vec<Value> = (0..2001).map(|_| dot[0].clone()).collect();
+    assert!(fails(&p, "draw", shot(json!(many))).contains("At most"));
+}
+
+#[test]
+fn parts_of_the_canvas_are_shown_with_a_grid() {
+    let mut p = Project::new("Test", 400, 200, 24.0);
+    let dot = Image::from_pixels(IRect::new(100, 50, 110, 60), &[[0, 0, 0, 255]; 100]);
+    p.shot_mut(0).layer_mut(0).instances[0].image = Arc::new(dot);
+    let shot = p.shots[0].name.clone();
+    let view = |more: Value| {
+        let mut args = json!({ "shot": shot, "frames": [1] });
+        more.as_object().unwrap().iter().for_each(|(k, v)| args[k] = v.clone());
+        let f = look(&p, "view_frames", args)?;
+        Ok::<_, String>((image::load_from_memory(&f.pictures[0]).unwrap().to_rgb8(), f.value))
+    };
+    // 8 times as large, and what is off the canvas is left out.
+    let (pic, said) = view(json!({ "region": [90, 40, 50, 25] })).unwrap();
+    assert_eq!((pic.dimensions(), &said["region"]), ((400, 200), &json!([90, 40, 50, 25])));
+    assert_eq!((pic.get_pixel(120, 120).0, pic.get_pixel(40, 40).0), ([0; 3], [255; 3]));
+    assert_eq!(view(json!({ "region": [350, 150, 100, 100] })).unwrap().1["region"], json!([350, 150, 50, 50]));
+    // The line for 100 is where the drawing begins.
+    let (pic, _) = view(json!({ "grid": true })).unwrap();
+    assert_eq!(pic.dimensions(), (444, 218));
+    let red = |x: u32, y: u32| pic.get_pixel(x, y).0[0] as i32 > pic.get_pixel(x, y).0[2] as i32 + 60;
+    assert!(red(44 + 100, 18 + 20) && red(44 + 20, 18 + 100) && !red(44 + 120, 18 + 20));
+    assert!((44 + 100..44 + 144).any(|x| (0..18).any(|y| pic.get_pixel(x, y).0[1] > 200)), "its number is above it");
+    assert!(view(json!({ "region": [1, 2] })).is_err() && view(json!({ "region": [900, 0, 9, 9] })).is_err());
+    assert!(look(&p, "view_frames", json!({ "grid": true })).unwrap_err().contains("which shot"));
 }
