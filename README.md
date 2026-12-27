@@ -185,6 +185,8 @@ Every shot has a camera. Until you move it, it shows the whole paper, and nothin
 
 With the camera tool, drag inside the frame to pan, a corner to zoom and just outside a corner to turn. The first key is set with `Shift+D` or in the camera row of the timeline; from then on every change sets one. Drag the keys in that row to move them; easing and the rest are in their right-click menu.
 
+While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: position, zoom and turn. A key of the camera holds all of them, so dragged in time they go together, and dragged up or down only the value you grab changes. How it gets from key to key is chosen with `T`; there are no handles to bend.
+
 Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is dimmed, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
 ## Layer motion

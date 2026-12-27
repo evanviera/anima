@@ -165,6 +165,19 @@ impl<T: Between> Keyed<T> {
         }
     }
 
+    /// The value at any moment, also between frames.
+    pub fn at_time(&self, time: f32) -> T {
+        let i = self.keys.partition_point(|k| k.frame as f32 <= time);
+        match (i.checked_sub(1).map(|i| &self.keys[i]), self.keys.get(i)) {
+            (Some(a), Some(b)) if a.frame as f32 != time => {
+                let t = (time - a.frame as f32) / (b.frame as f32 - a.frame as f32);
+                T::between(&a.value, &b.value, a.ease.apply(t))
+            }
+            (Some(k), _) | (None, Some(k)) => k.value.clone(),
+            (None, None) => self.value.clone(),
+        }
+    }
+
     /// Changes the value: for all time without keys, otherwise with a key at
     /// `frame`.
     pub fn set(&mut self, frame: i32, value: T) {
@@ -254,6 +267,9 @@ mod tests {
         assert_eq!(v.at(12), 20.0);
         v.set_ease(10, Ease::Hold);
         assert_eq!((v.at(19), v.at(20)), (0.0, 100.0));
+        assert!((-5..99).all(|f| v.at_time(f as f32) == v.at(f)));
+        v.set_ease(10, Ease::Linear);
+        assert_eq!((v.at_time(12.5), v.at_time(-0.5), v.at_time(20.5)), (25.0, 0.0, 100.0));
         assert_eq!((v.prev_key(15), v.next_key(15), v.next_key(20)), (Some(10), Some(20), None));
         for e in Ease::ALL {
             assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));

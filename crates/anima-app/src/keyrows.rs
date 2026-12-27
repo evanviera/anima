@@ -245,6 +245,11 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
             commands::item(app, ui, Cmd::CameraKey);
             commands::item(app, ui, Cmd::PrevCameraKey);
             commands::item(app, ui, Cmd::NextCameraKey);
+            if ui.button("Show in the graph").clicked() {
+                app.run(Cmd::Use(Tool::Camera), ui.ctx());
+                app.graph.open = true;
+                ui.close();
+            }
             ui.separator();
             if ui.add_enabled(app.shot().camera.is_keyed(), egui::Button::new("Remove all keys")).clicked() {
                 app.edit_shot("Remove camera keys", |s, _| s.camera.clear_keys(frame));
@@ -261,7 +266,7 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
                 commands::item(app, ui, c);
             }
             ui.separator();
-            if app.graph_motion().is_keyed() {
+            if app.shot().layers[app.lead_mover()].motion.is_keyed() {
                 for (after, name) in [(false, "Before the first key"), (true, "After the last key")] {
                     ui.menu_button(name, |ui| {
                         if let Some(b) = beyond_choices(ui, app.motion_beyond(after), false) {

@@ -1,10 +1,9 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
-**Two handles on each drawing in the timeline**, to change how long it is held:
+**The graph shows the camera** while the camera tool is in hand: its position, zoom and turn, with all of its keys. Before, it only ever showed the selected layer.
 
-- **The upper one,** where the drawing begins, goes over the drawings before it. Nothing else moves. What you went over is back when you drag back before letting go.
-- **The lower one,** where it ends, holds the drawing longer or shorter, and the drawings after it move along.
+- **Drag a key sideways** to move it in time. A key of the camera holds position, zoom and turn, so they go together.
+- **Drag it up or down** to change only the value you grabbed.
+- **Press `T`** for how the camera gets to the next key. Moving, scaling, copying and deleting work as they do for layers. There are no handles to bend.
 
-They are on the selected layers and on the one under the pointer. Zoom in if the drawings are too narrow for them.
-
-**Keys can be read again.** The signs for Shift, Command, Option and Control were empty boxes in the menus. Hints and help also say Cmd and Option now, as the keys of a Mac do, instead of Ctrl and Alt.
+*Show in the graph* is also in the right-click menu of the camera's row in the timeline. If a key is out of sight, `Home` over the graph shows all of them.

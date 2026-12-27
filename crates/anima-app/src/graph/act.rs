@@ -140,13 +140,13 @@ fn frames_of(list: &[Spot], c: Channel) -> Vec<i32> {
 }
 
 /// The middle between the smallest and the largest.
-fn middle(list: impl Iterator<Item = f32>) -> f32 {
+pub(super) fn middle(list: impl Iterator<Item = f32>) -> f32 {
     let r = list.fold(None, |r: Option<(f32, f32)>, v| Some(r.map_or((v, v), |r| (r.0.min(v), r.1.max(v)))));
     r.map_or(0.0, |r| (r.0 + r.1) / 2.0)
 }
 
 /// Around the middle of the keys, in time and in value.
-fn scaled(before: &Motion, list: &[Spot], by: (f32, f32)) -> (Motion, Vec<Spot>) {
+pub(super) fn scaled(before: &Motion, list: &[Spot], by: (f32, f32)) -> (Motion, Vec<Spot>) {
     let (mut m, mut now) = (before.clone(), Vec::new());
     let time = middle(list.iter().map(|s| s.1 as f32));
     for c in Channel::ALL {
@@ -164,6 +164,9 @@ impl App {
     /// Keys that work on the curves while the pointer is over them. The others
     /// go on to the rest of the program.
     pub fn graph_keys(&mut self, ctx: &egui::Context) {
+        if self.graph.open {
+            super::tidy(self);
+        }
         let busy = self.graph.free.is_some() || self.graph.ask.is_some();
         let here = self.graph.hovered || busy;
         if !self.graph.open || !here || self.film.on || ctx.egui_wants_keyboard_input() {
@@ -220,8 +223,13 @@ impl App {
         self.graph.boxing = false;
         match act {
             Act::Interpolation if self.has_graph_keys() => ask(self, Ask::Ease),
+            Act::Handles if self.graph.on_camera() => {
+                let key = Cmd::Curve(Act::Interpolation).key_or_name(ctx);
+                self.toast(format!("The camera has no handles. {key} chooses how it goes on to the next key"));
+            }
             Act::Handles if self.has_graph_keys() => ask(self, Ask::Handles),
             Act::Interpolation | Act::Handles => {}
+            Act::Beyond if self.graph.on_camera() => self.toast("The camera stays where its first and last keys are"),
             Act::Beyond if self.looped().is_empty() => self.toast("There are no keys yet"),
             Act::Beyond => ask(self, Ask::Beyond),
             Act::Move => self.take_keys(ctx, How::Move),
@@ -290,6 +298,11 @@ impl App {
             list.push(self.graph.active);
         }
         let homes: Vec<Spot> = list.iter().map(|c| (*c, m.curve(*c).home(now))).collect();
+        if self.graph.on_camera() {
+            self.key_camera(now);
+            self.graph.selected = self.graph.order().map(|c| (c, now)).collect();
+            return;
+        }
         self.edit_graph("Add keys", 0, |m| list.iter().for_each(|c| super::key_on(m.curve_mut(*c), now)));
         self.graph.selected = homes;
     }
@@ -297,20 +310,20 @@ impl App {
     // ---- Moving without a button ------------------------------------------
 
     fn take_keys(&mut self, ctx: &egui::Context, how: How) {
-        if !self.has_graph_keys() || self.refuse_locked(&[self.graph_layer()]) {
+        if !self.has_graph_keys() || self.refuse_graph() {
             return;
         }
         let list = self.graph.selected.clone();
         let held = *list.iter().find(|s| s.0 == self.graph.active).unwrap_or(&list[0]);
         let from = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(self.graph.area.center());
         self.stop();
-        self.canvas.at_home = false;
+        self.see_graph_moves();
         // Not in one step with what was done before.
         self.history.seal();
         self.graph.active = held.0;
         self.graph.free = Some(Free {
             how,
-            before: self.graph_motion().clone(),
+            before: self.graph_motion(),
             list,
             held,
             from,
@@ -367,7 +380,7 @@ impl App {
             let k = typed.unwrap_or_else(|| (far(p) / far(f.from) * 100.0).round() / 100.0);
             let by =
                 (if f.only == Some(Way::Value) { 1.0 } else { k }, if f.only == Some(Way::Time) { 1.0 } else { k });
-            let (new, now) = scaled(&f.before, &f.list, by);
+            let (new, now) = self.with_scaled(&f.before, &f.list, by);
             (new, now, format!("Scale  {k:.2}"))
         } else {
             let mut d = p - f.from;
@@ -391,10 +404,10 @@ impl App {
             };
             let shown = more(f.held.0) * u.shown();
             let what = if f.how == How::Copy { "Duplicate" } else { "Move" };
-            let (new, now) = moved(&f.before, &f.list, by, more, f.how == How::Copy);
+            let (new, now) = self.with_moved(&f.before, &f.list, by, more, f.how == How::Copy);
             (new, now, format!("{what}  {by:+} frames, {}{}", trimmed(shown), u.suffix()))
         };
-        let changed = new != *self.graph_motion();
+        let changed = new != self.graph_motion();
         if changed {
             let label = ["Move keys", "Duplicate keys", "Scale keys"][f.how as usize];
             self.edit_graph(label, DRAG, |m| {

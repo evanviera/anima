@@ -1,17 +1,20 @@
-//! The graph: how a layer moves, as curves over time. It lies below the
-//! timeline and scrolls and zooms along with it.
+//! The graph: how a layer moves, or the camera while its tool is in hand, as
+//! curves over time. It lies below the timeline and scrolls and zooms along
+//! with it.
 
 mod act;
+mod camera;
 
 pub use act::{beyond_choices, ease_choices, Act};
 
-use crate::app::App;
+use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
 use crate::glide::{closer, Step, View};
 use crate::keyrows::diamond;
 use crate::theme::{self, Icon};
 use crate::timeline::{scrub_to, zoom_cells, Grid, HEADER};
-use act::{ask, beyond_menu, handle_choices, hint, moved, Ask, Ends, Free};
+use act::{ask, beyond_menu, handle_choices, hint, Ask, Ends, Free};
+use anima_core::camera::Camera;
 use anima_core::keyed::Ease;
 use anima_core::motion::{Beyond, Channel, Curve, Key, Motion, Side};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui};
@@ -166,6 +169,13 @@ enum Drag {
     },
 }
 
+/// What the curves are about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Of {
+    Layer(u64),
+    Camera,
+}
+
 pub struct Graph {
     pub open: bool,
     /// The pointer is over it, and keys are about the curves.
@@ -174,8 +184,10 @@ pub struct Graph {
     /// The channel in hand. Its values are beside the curves.
     active: Channel,
     selected: Vec<Spot>,
-    /// The layer all this is about.
-    of: u64,
+    of: Of,
+    /// What was hidden and in hand for layers while this is about the camera,
+    /// and the other way round.
+    aside: (Vec<Channel>, Channel),
     scales: [Scale; 3],
     drag: Option<Drag>,
     /// The press that is going on has been dealt with.
@@ -205,7 +217,8 @@ impl Default for Graph {
             hidden: Vec::new(),
             active: Channel::X,
             selected: Vec::new(),
-            of: 0,
+            of: Of::Layer(0),
+            aside: (Vec::new(), Channel::X),
             scales: [Scale { low: 0.0, high: 0.0, fixed: false }; 3],
             drag: None,
             pressed: false,
@@ -228,9 +241,26 @@ impl Graph {
     fn shows(&self, c: Channel) -> bool {
         !self.hidden.contains(&c)
     }
+    fn on_camera(&self) -> bool {
+        self.of == Of::Camera
+    }
+    fn channels(&self) -> &'static [Channel] {
+        if self.on_camera() {
+            &camera::CHANNELS
+        } else {
+            &Channel::ALL
+        }
+    }
+    fn label(&self, c: Channel) -> &'static str {
+        if self.on_camera() {
+            camera::label(c)
+        } else {
+            c.label()
+        }
+    }
     /// The channels to look at, the one in hand first.
     fn order(&self) -> impl Iterator<Item = Channel> + '_ {
-        let rest = Channel::ALL.into_iter().filter(|c| *c != self.active);
+        let rest = self.channels().iter().copied().filter(|c| *c != self.active);
         std::iter::once(self.active).chain(rest).filter(|c| self.shows(*c))
     }
 }
@@ -240,6 +270,8 @@ struct Plot<'a> {
     rect: Rect,
     g: &'a Grid,
     scales: [Scale; 3],
+    /// Its way from key to key is its own: a zoom goes straight at its goal.
+    camera: Option<Camera>,
 }
 
 impl Plot<'_> {
@@ -247,12 +279,19 @@ impl Plot<'_> {
         pos2(self.g.x(frame + 0.5), self.scales[unit(c) as usize].y(value, self.rect))
     }
 
+    fn value(&self, c: Channel, curve: &Curve, frame: f32) -> f32 {
+        self.camera.as_ref().map_or_else(|| curve.at(frame), |v| camera::value(&v.at_time(frame), c))
+    }
+
     fn key(&self, c: Channel, k: &Key) -> Pos2 {
         self.at(c, k.frame as f32, k.value)
     }
 
-    /// The end of a handle.
+    /// The end of a handle. The camera has none.
     fn handle(&self, c: Channel, curve: &Curve, i: usize, side: Side) -> Option<Pos2> {
+        if self.camera.is_some() {
+            return None;
+        }
         let (k, h) = (&curve.keys()[i], curve.handle(i, side)?);
         Some(self.at(c, k.frame as f32 + h.0, k.value + h.1))
     }
@@ -274,13 +313,13 @@ impl Plot<'_> {
                 continue;
             }
             match w[0].ease {
-                Ease::Linear => {}
+                Ease::Linear if self.camera.is_none() => {}
                 Ease::Hold => out.push(pos2(b.x, a.y)),
                 _ => {
                     let n = ((b.x - a.x) / 3.0).ceil().clamp(2.0, 400.0) as i32;
                     let span = (w[1].frame - w[0].frame) as f32;
                     let frame = |i: i32| w[0].frame as f32 + span * i as f32 / n as f32;
-                    out.extend((1..n).map(|i| self.at(c, frame(i), curve.at(frame(i)))));
+                    out.extend((1..n).map(|i| self.at(c, frame(i), self.value(c, curve, frame(i)))));
                 }
             }
         }
@@ -390,17 +429,72 @@ impl App {
     fn graph_layer(&self) -> usize {
         self.lead_mover()
     }
-    pub fn graph_motion(&self) -> &Motion {
-        &self.shot().layers[self.graph_layer()].motion
+    /// The curves to look at.
+    fn graph_motion(&self) -> Motion {
+        match self.graph.of {
+            Of::Camera => camera::motion_of(&self.shot().camera),
+            Of::Layer(_) => self.shot().layers[self.graph_layer()].motion.clone(),
+        }
+    }
+    fn graph_camera(&self) -> Option<Camera> {
+        self.graph.on_camera().then(|| self.shot().camera.clone())
+    }
+
+    /// Tells about it if nothing can be changed.
+    fn refuse_graph(&mut self) -> bool {
+        !self.graph.on_camera() && self.refuse_locked(&[self.graph_layer()])
+    }
+    /// Layers have to be seen where they go while that is being changed.
+    fn see_graph_moves(&mut self) {
+        self.canvas.at_home &= self.graph.on_camera();
+    }
+
+    /// The motion with keys moved or copied, and where these are then.
+    fn with_moved(
+        &self,
+        before: &Motion,
+        list: &[Spot],
+        by: i32,
+        more: impl Fn(Channel) -> f32,
+        copy: bool,
+    ) -> (Motion, Vec<Spot>) {
+        if !self.graph.on_camera() {
+            return act::moved(before, list, by, more, copy);
+        }
+        let (m, now) = camera::moved_together(before, list, by, more, copy);
+        (self.as_camera(&m), now)
+    }
+    fn with_scaled(&self, before: &Motion, list: &[Spot], by: (f32, f32)) -> (Motion, Vec<Spot>) {
+        if !self.graph.on_camera() {
+            return act::scaled(before, list, by);
+        }
+        let (m, now) = camera::scaled_together(before, list, by);
+        (self.as_camera(&m), now)
+    }
+    /// What becomes of curves when the camera takes them on.
+    fn as_camera(&self, m: &Motion) -> Motion {
+        camera::motion_of(&camera::camera_of(m, &self.shot().camera))
     }
 
     fn edit_graph(&mut self, label: &str, key: u64, f: impl Fn(&mut Motion)) {
+        if let Some(old) = self.graph_camera() {
+            let mut m = camera::motion_of(&old);
+            f(&mut m);
+            let new = camera::camera_of(&m, &old);
+            if new != old {
+                self.edit_keyed(label, key, |p, c| p.shot_mut(c.shot).camera = new);
+            }
+            return;
+        }
         self.edit_motion(label, key, &[self.graph_layer()], |_, m| f(m));
     }
 
     /// Changes the selected keys, curve by curve.
     fn edit_graph_keys(&mut self, label: &str, f: impl Fn(&mut Curve, i32)) {
-        let list = self.graph.selected.clone();
+        let mut list = self.graph.selected.clone();
+        if self.graph.on_camera() {
+            list = camera::whole(&list);
+        }
         if !list.is_empty() {
             self.edit_graph(label, 0, |m| list.iter().for_each(|(c, frame)| f(m.curve_mut(*c), *frame)));
         }
@@ -436,6 +530,10 @@ impl App {
         if list.iter().all(|k| k.0 == from) && unit(from) == unit(to) {
             list.iter_mut().for_each(|k| k.0 = to);
         }
+        list.retain(|k| self.graph.channels().contains(&k.0));
+        if list.is_empty() {
+            return self.toast("The camera has nothing like the copied keys");
+        }
         list.iter_mut().for_each(|k| k.1.frame += now);
         self.edit_graph("Paste keys", 0, |m| list.iter().for_each(|(c, k)| m.curve_mut(*c).insert(*k)));
         self.graph.selected = list.iter().map(|(c, k)| (*c, k.frame)).collect();
@@ -443,14 +541,28 @@ impl App {
 
     /// A key on a curve where there is none. The curve keeps its shape.
     fn add_graph_key(&mut self, c: Channel, frame: i32) {
+        if self.graph.on_camera() {
+            self.key_camera(frame);
+            (self.graph.active, self.graph.selected) = (c, vec![(c, frame)]);
+            return;
+        }
         let home = self.graph_motion().curve(c).home(frame);
         self.edit_graph("Add key", 0, |m| key_on(m.curve_mut(c), frame));
         (self.graph.active, self.graph.selected) = (c, vec![(c, home)]);
     }
 
+    /// Puts a key where the camera is at `frame`, if there is none yet.
+    fn key_camera(&mut self, frame: i32) {
+        let c = &self.shot().camera;
+        if c.key_at(frame).is_none() {
+            let pose = c.at(frame);
+            self.edit_shot("Camera key", |s, _| s.camera.add_key(frame, pose));
+        }
+    }
+
     /// Brings all curves into view, or only the selected keys.
     pub fn frame_graph(&mut self, only_selected: bool) {
-        let m = self.graph_motion().clone();
+        let m = self.graph_motion();
         let picked = self.graph.selected.clone();
         if only_selected && !picked.is_empty() {
             for u in Unit::ALL {
@@ -495,16 +607,32 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 /// Forgets keys that are gone, and everything about another layer.
 fn tidy(app: &mut App) {
-    let id = app.shot().layers[app.graph_layer()].id;
-    if app.graph.of != id {
-        app.graph.of = id;
+    let of = match app.tool {
+        Tool::Camera => Of::Camera,
+        _ => Of::Layer(app.shot().layers[app.graph_layer()].id),
+    };
+    if app.graph.of != of {
+        let other = app.graph.on_camera() != (of == Of::Camera);
+        app.graph.of = of;
+        if other {
+            let g = &mut app.graph;
+            std::mem::swap(&mut g.hidden, &mut g.aside.0);
+            std::mem::swap(&mut g.active, &mut g.aside.1);
+        }
+        if other && of == Of::Camera {
+            // What it does is of more interest than what it does not.
+            let m = app.graph_motion();
+            let moves = |c: Channel| m.curve(c).range().0 != m.curve(c).range().1;
+            let next = app.graph.order().find(|c| moves(*c));
+            app.graph.active = next.unwrap_or(app.graph.active);
+        }
         app.graph.selected.clear();
         app.graph.drag = None;
         app.graph.free = None;
         app.graph.ask = None;
         app.graph.scales.iter_mut().for_each(|s| s.fixed = false);
     }
-    let m = app.graph_motion().clone();
+    let m = app.graph_motion();
     let shown = app.graph.hidden.clone();
     app.graph.selected.retain(|(c, f)| !shown.contains(c) && m.curve(*c).key_at(*f).is_some());
 }
@@ -522,19 +650,23 @@ fn channels(app: &mut App, ui: &mut Ui, area: Rect) {
         app.frame_graph(false);
     }
     top.add_space(4.0);
-    commands::icon(app, &mut top, Cmd::NextMotionKey, Icon::Next, 21.0);
-    commands::icon(app, &mut top, Cmd::MotionKey, Icon::Key, 21.0);
-    commands::icon(app, &mut top, Cmd::PrevMotionKey, Icon::Prev, 21.0);
+    let [next, key, prev] = match app.graph.on_camera() {
+        true => [Cmd::NextCameraKey, Cmd::CameraKey, Cmd::PrevCameraKey],
+        false => [Cmd::NextMotionKey, Cmd::MotionKey, Cmd::PrevMotionKey],
+    };
+    commands::icon(app, &mut top, next, Icon::Next, 21.0);
+    commands::icon(app, &mut top, key, Icon::Key, 21.0);
+    commands::icon(app, &mut top, prev, Icon::Prev, 21.0);
     let room = bar.with_max_x(top.min_rect().left() - 4.0);
     let p = ui.painter().with_clip_rect(room);
-    let name = &app.shot().layers[app.graph_layer()].name;
+    let name = if app.graph.on_camera() { "Camera" } else { &app.shot().layers[app.graph_layer()].name };
     p.text(bar.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.0), theme::TEXT);
     ui.painter().hline(area.x_range(), bar.bottom(), Stroke::new(1.0, theme::LINE));
 
     let list = area.with_min_y(bar.bottom());
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(list));
     egui::ScrollArea::vertical().id_salt("channels").auto_shrink([false, false]).show(&mut ui, |ui| {
-        Channel::ALL.into_iter().for_each(|c| channel(app, ui, c));
+        app.graph.channels().iter().for_each(|c| channel(app, ui, *c));
     });
 }
 
@@ -557,16 +689,22 @@ fn channel(app: &mut App, ui: &mut Ui, c: Channel) {
     }
     let text = if shown && curve.is_keyed() || active { theme::TEXT } else { theme::DIM };
     let at = rect.left_center() + vec2(28.0, 0.0);
-    ui.painter().text(at, Align2::LEFT_CENTER, c.label(), FontId::proportional(12.0), text);
+    ui.painter().text(at, Align2::LEFT_CENTER, app.graph.label(c), FontId::proportional(12.0), text);
 
-    let mut value = c.sane(curve.at(frame as f32)) * unit.shown();
+    let now = app.graph_camera().map_or_else(|| curve.at(frame as f32), |v| camera::value(&v.at(frame), c));
+    let mut value = c.sane(now) * unit.shown();
     let field = egui::DragValue::new(&mut value).suffix(unit.suffix()).max_decimals(1);
     let field = field.speed(if unit == Unit::Pixels { 1.0 } else { 0.3 });
     let place = Rect::from_center_size(pos2(rect.right() - 62.0, rect.center().y), vec2(66.0, ROW - 4.0));
     if ui.put(place, field).changed() {
-        app.canvas.at_home = false;
+        app.see_graph_moves();
         app.graph.active = c;
-        app.edit_graph("Move layer", FIELD, |m| m.curve_mut(c).set(frame, c.sane(value / unit.shown())));
+        let v = c.sane(value / unit.shown());
+        if app.graph.on_camera() {
+            app.set_pose(camera::with(app.pose(), c, v), FIELD);
+        } else {
+            app.edit_graph("Move layer", FIELD, |m| m.curve_mut(c).set(frame, v));
+        }
     }
 
     let here = curve.key_at(frame).is_some();
@@ -579,9 +717,16 @@ fn channel(app: &mut App, ui: &mut Ui, c: Channel) {
     };
     diamond(ui.painter(), key.rect.center(), 5.0, fill, Stroke::new(1.0, line));
     let taken = eye.contains_pointer() || key.contains_pointer();
-    if key.on_hover_text(if here { "Remove this key" } else { "Set a key for this value only" }).clicked() {
+    let tip = match (here, app.graph.on_camera()) {
+        (true, _) => "Remove this key",
+        (false, true) => "Set a key for the camera",
+        (false, false) => "Set a key for this value only",
+    };
+    if key.on_hover_text(tip).clicked() {
         app.stop();
-        if here {
+        if app.graph.on_camera() {
+            app.toggle_camera_key();
+        } else if here {
             app.edit_graph("Remove key", 0, |m| {
                 m.curve_mut(c).remove_key(frame);
             });
@@ -618,7 +763,7 @@ fn fit(app: &mut App, ui: &Ui) {
     if app.graph.drag.is_some() {
         return;
     }
-    let m = app.graph_motion().clone();
+    let m = app.graph_motion();
     for u in Unit::ALL {
         let list = Channel::ALL.into_iter().filter(|c| unit(*c) == u);
         let seen = list.filter(|c| app.graph.shows(*c) && (m.curve(*c).is_keyed() || *c == app.graph.active));
@@ -650,7 +795,7 @@ fn curves(app: &mut App, ui: &mut Ui, area: Rect) {
     navigate(app, ui, area, rect);
     let g = Grid::bare(rect, &app.timeline);
     input(app, ui, &g, area, ruler, rect);
-    let plot = Plot { rect, g: &g, scales: app.graph.scales };
+    let plot = Plot { rect, g: &g, scales: app.graph.scales, camera: app.graph_camera() };
     paint(app, ui, &plot, ruler);
     hint(app, ui, rect);
 }
@@ -708,8 +853,8 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, rect: Rect) {
 
 fn input(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, ruler: Rect, rect: Rect) {
     let r = ui.interact(area, Id::unique("graph-curves"), Sense::click_and_drag());
-    let m = app.graph_motion().clone();
-    let plot = Plot { rect, g, scales: app.graph.scales };
+    let m = app.graph_motion();
+    let plot = Plot { rect, g, scales: app.graph.scales, camera: app.graph_camera() };
     if app.graph.free.is_some() {
         if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
             app.move_freely(&plot, p);
@@ -795,7 +940,6 @@ fn press(
     numbers: bool,
 ) -> Option<Drag> {
     let found = hit(&app.graph, m, plot, o);
-    let locked = |app: &mut App| app.refuse_locked(&[app.graph_layer()]);
     match found {
         Some(Hit::Key(spot)) => {
             let chosen = app.graph.selected.contains(&spot);
@@ -810,20 +954,20 @@ fn press(
             if !chosen {
                 app.graph.selected = vec![spot];
             }
-            app.canvas.at_home = false;
+            app.see_graph_moves();
             if spot.1 >= 0 {
                 app.go_to_frame(spot.1 as u32);
             }
             let list = app.graph.selected.clone();
-            (!right && !locked(app)).then(|| Drag::Keys { before: m.clone(), list, held: spot, from: o })
+            (!right && !app.refuse_graph()).then(|| Drag::Keys { before: m.clone(), list, held: spot, from: o })
         }
         Some(Hit::Handle(spot, side)) if !right => {
             let curve = m.curve(spot.0);
             let i = curve.keys().iter().position(|k| k.frame == spot.1)?;
             let off = plot.handle(spot.0, curve, i, side)? - o;
             app.graph.active = spot.0;
-            app.canvas.at_home = false;
-            (!locked(app)).then(|| Drag::Handle { before: m.clone(), key: spot, side, off })
+            app.see_graph_moves();
+            (!app.refuse_graph()).then(|| Drag::Handle { before: m.clone(), key: spot, side, off })
         }
         Some(Hit::Line(c)) if !mods.shift => {
             app.graph.active = c;
@@ -869,8 +1013,8 @@ fn drag(app: &mut App, ui: &Ui, plot: &Plot, p: Pos2, mods: egui::Modifiers) {
             }
             let first = list.iter().map(|s| s.1).filter(|f| *f >= 0).min().unwrap_or(0);
             let by = ((d.x / plot.g.cell()).round() as i32).max(-first);
-            let (new, now) = moved(&before, &list, by, |c| plot.lift(&before, held, c, d.y), false);
-            if new != *app.graph_motion() {
+            let (new, now) = app.with_moved(&before, &list, by, |c| plot.lift(&before, held, c, d.y), false);
+            if new != app.graph_motion() {
                 app.edit_graph("Move keys", DRAG, |m| {
                     let pivot = m.pivot;
                     *m = new.clone();
@@ -898,7 +1042,7 @@ fn drag(app: &mut App, ui: &Ui, plot: &Plot, p: Pos2, mods: egui::Modifiers) {
         }
         Some(Drag::Box { from, keep, active }) => {
             let area = Rect::from_two_pos(from, p);
-            let m = app.graph_motion().clone();
+            let m = app.graph_motion();
             let inside = app.graph.order().flat_map(|c| {
                 let keys = m.curve(c).keys().iter();
                 keys.filter(move |k| area.contains(plot.key(c, k))).map(move |k| (c, k.frame))
@@ -926,24 +1070,30 @@ fn menu(app: &mut App, ui: &mut Ui) {
     let keyed = app.graph_motion().is_keyed();
     if app.graph.selected.is_empty() {
         let (c, at) = (app.graph.active, app.graph.menu_at);
-        if ui.button(format!("Add a key for {} here", c.label())).clicked() {
+        let text = match app.graph.on_camera() {
+            true => "Add a key for the camera here".to_owned(),
+            false => format!("Add a key for {} here", c.label()),
+        };
+        if ui.button(text).clicked() {
             app.add_graph_key(c, at);
             ui.close();
         }
-        commands::item(app, ui, Cmd::MotionKey);
+        commands::item(app, ui, if app.graph.on_camera() { Cmd::CameraKey } else { Cmd::MotionKey });
     } else {
         ui.menu_button(name(ui, "To the next key", Act::Interpolation), |ui| {
             if let Some(e) = ease_choices(ui, app.graph_ease(), false) {
                 app.set_graph_ease(e);
             }
         });
-        ui.menu_button(name(ui, "Handles", Act::Handles), |ui| {
-            if let Some(h) = handle_choices(ui, app.graph_handles(), false) {
-                app.set_graph_handles(h);
-            }
-        });
+        if !app.graph.on_camera() {
+            ui.menu_button(name(ui, "Handles", Act::Handles), |ui| {
+                if let Some(h) = handle_choices(ui, app.graph_handles(), false) {
+                    app.set_graph_handles(h);
+                }
+            });
+        }
     }
-    if keyed {
+    if keyed && !app.graph.on_camera() {
         ui.menu_button(name(ui, "Before and after the keys", Act::Beyond), |ui| beyond_menu(app, ui, false));
     }
     ui.separator();
@@ -1067,7 +1217,7 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
     }
     p.vline(x, rect.y_range(), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)));
     if graph.shows(graph.active) && m.curve(graph.active).key_at(now as i32).is_none() {
-        let v = m.curve(graph.active).at(now);
+        let v = plot.value(graph.active, m.curve(graph.active), now);
         p.circle(plot.at(graph.active, now, v), 3.0, color(graph.active), Stroke::new(1.0, theme::SUNKEN));
     }
     for (y, text) in labels {
@@ -1079,8 +1229,13 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
         p.rect(r, 0.0, theme::ACCENT.gamma_multiply(0.1), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
     }
     if !m.is_keyed() {
-        let key = Cmd::MotionKey.key_or_name(ui.ctx());
-        let text = format!("No keys yet. {key} sets one for the layer, here or on the canvas.");
+        let key = |c: Cmd| c.key_or_name(ui.ctx());
+        let text = if graph.on_camera() {
+            let (here, there) = (key(Cmd::Curve(Act::Add)), key(Cmd::CameraKey));
+            format!("The camera has no keys yet. {here} sets one here, {there} on the canvas.")
+        } else {
+            format!("No keys yet. {} sets one for the layer, here or on the canvas.", key(Cmd::MotionKey))
+        };
         let at = pos2(rect.center().x, rect.bottom() - rect.height() * 0.2);
         p.text(at, Align2::CENTER_CENTER, text, FontId::proportional(12.0), theme::DIM);
     }
@@ -1088,7 +1243,9 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use super::act::moved;
     use super::*;
+    use anima_core::camera::Pose;
 
     fn motion() -> Motion {
         let mut m = Motion::default();
@@ -1106,7 +1263,7 @@ mod tests {
             graph.scales[u as usize] = fitted(list.map(|c| m.curve(c)), u).unwrap();
         }
         let scales = graph.scales;
-        f(&graph, &Plot { rect, g: &g, scales })
+        f(&graph, &Plot { rect, g: &g, scales, camera: None })
     }
 
     #[test]
@@ -1163,6 +1320,30 @@ mod tests {
             assert_eq!(p.echoes(Channel::X, curve)[0], p.at(Channel::X, 20.0 + 10.0, 100.0));
         });
         assert!(first(&m, 0).iter().all(|p| p.y == first(&m, 0)[0].y));
+    }
+
+    #[test]
+    fn the_camera_is_drawn_where_it_goes() {
+        let mut c = Camera::default();
+        c.add_key(0, Pose::default());
+        c.add_key(20, Pose { x: 300.0, zoom: 4.0, ..Pose::default() });
+        c.set_ease(0, Ease::Linear);
+        let m = camera::motion_of(&c);
+        plot(&m, |_, p| {
+            let p = Plot { camera: Some(c.clone()), scales: p.scales, ..*p };
+            let graph = Graph { of: Of::Camera, selected: vec![(Channel::X, 20)], ..Graph::default() };
+            assert_eq!(graph.order().collect::<Vec<_>>(), camera::CHANNELS);
+            let curve = m.curve(Channel::X);
+            // While it zooms, the way there is no straight line.
+            let half = p.at(Channel::X, 10.0, c.at(10).x);
+            assert!((c.at(10).x - curve.at(10.0)).abs() > 20.0);
+            let line = p.line(Channel::X, curve);
+            assert!(line.windows(2).any(|w| to_line(half, w[0], w[1]) < 0.5));
+            assert_eq!(hit(&graph, &m, &p, half), Some(Hit::Line(Channel::X)));
+            let key = p.at(Channel::X, 20.0, 300.0);
+            assert_eq!(hit(&graph, &m, &p, key), Some(Hit::Key((Channel::X, 20))));
+            assert_eq!(p.handle(Channel::X, curve, 1, Side::Left), None);
+        });
     }
 
     #[test]
