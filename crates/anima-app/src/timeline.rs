@@ -29,6 +29,9 @@ pub enum Drag {
     Exposure(Vec<(usize, usize)>),
     /// Left edge of a drawing: the cut to the one before it.
     Cut(Vec<(usize, usize)>),
+    /// The same, but over the drawings before it. These come back when the
+    /// pointer does, so every move begins with the shot as it was.
+    Over(Vec<(usize, usize)>, Arc<Shot>),
     /// Whole layers in time: (layer, original start).
     Slide {
         grab: i64,
@@ -811,6 +814,7 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
         mark_keys(line);
     }
 
+    paint_handles(app, ui, &p, g);
     sounds::paint(app, ui, g);
     sounds::paint_film(app, ui, g);
 
@@ -824,6 +828,91 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
     let x = g.x(app.cursor.frame as f32);
     p.rect_filled(Rect::from_x_y_ranges(x..=x + g.cell.max(1.5), y), 0.0, theme::ACCENT.gamma_multiply(0.13));
     p.vline(x, y, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)));
+}
+
+/// The two handles of a drawing: at the top where it begins, and at the bottom
+/// where it ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    /// Goes over the drawings before it.
+    Begin,
+    /// Moves along the drawings after it.
+    End,
+}
+
+impl Handle {
+    const ALL: [Handle; 2] = [Handle::Begin, Handle::End];
+
+    /// Where it is on a drawing that takes up `r`. Very short ones have none.
+    fn rect(self, r: Rect) -> Option<Rect> {
+        let size = vec2((r.width() * 0.4).min(11.0), 9.0);
+        (size.x >= 4.0).then(|| match self {
+            Handle::Begin => Rect::from_min_size(r.min, size),
+            Handle::End => Rect::from_min_max(r.max - size, r.max),
+        })
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Handle::Begin => "Drag: begins earlier, over the drawings before it, or later",
+            Handle::End => "Drag: is held longer or shorter, and the drawings after it move along",
+        }
+    }
+}
+
+fn free_timing(l: &Layer) -> bool {
+    !l.folder && !l.locked && l.timing == Timing::Free
+}
+
+/// Places of the drawings in a row.
+fn cards<'a>(g: &'a Grid, l: &'a Layer, row: usize) -> impl Iterator<Item = Rect> + 'a {
+    let y = egui::Rangef::new(g.y(row), g.y(row) + ROW).shrink(3.0);
+    l.instances.iter().scan(l.start, move |head, i| {
+        let from = *head;
+        *head += i.len;
+        Some(Rect::from_x_y_ranges(g.x(from as f32)..=g.x(*head as f32) - 1.0, y))
+    })
+}
+
+/// Handle at a position, and the layer and the drawing it belongs to.
+fn handle_at(app: &App, g: &Grid, pos: egui::Pos2) -> Option<(usize, usize, Handle)> {
+    let row = g.row(pos.y)?;
+    let layer = g.rows[row];
+    let l = &app.shot().layers[layer];
+    if !free_timing(l) {
+        return None;
+    }
+    let near = |r: Rect| r.x_range().expand(12.0).contains(pos.x);
+    cards(g, l, row).enumerate().filter(|(_, r)| near(*r)).find_map(|(i, r)| {
+        let hit = |h: &Handle| {
+            // A little past the edge counts too.
+            let past = if *h == Handle::Begin { vec2(-3.0, -3.0) } else { vec2(3.0, 3.0) };
+            h.rect(r).is_some_and(|at| at.union(at.translate(past)).contains(pos))
+        };
+        Handle::ALL.into_iter().find(hit).map(|h| (layer, i, h))
+    })
+}
+
+/// On the layers that are selected and the one under the pointer.
+fn paint_handles(app: &App, ui: &Ui, p: &egui::Painter, g: &Grid) {
+    let pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| g.rect.contains(*p) && app.timeline.drag.is_none());
+    let under = pos.and_then(|p| g.row(p.y));
+    let hot = pos.and_then(|p| handle_at(app, g, p));
+    let drawn = app.drawn();
+    for (row, &idx) in g.rows.iter().enumerate() {
+        let l = &app.shot().layers[idx];
+        let seen = g.y(row) < g.rect.bottom() && g.y(row) + ROW > g.rect.top();
+        if !seen || !free_timing(l) || !(under == Some(row) || idx == app.cursor.layer || drawn.contains(&idx)) {
+            continue;
+        }
+        for (i, r) in cards(g, l, row).enumerate().filter(|(_, r)| r.intersects(g.rect)) {
+            for h in Handle::ALL {
+                let Some(at) = h.rect(r) else { continue };
+                let fill = if hot == Some((idx, i, h)) { theme::ACCENT } else { Color32::from_rgb(104, 108, 117) };
+                p.rect(at, 2.0, fill, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
+            }
+        }
+    }
 }
 
 /// Badge in the corner of a drawing: a circle for keys, a triangle for
@@ -935,6 +1024,10 @@ fn track_input(app: &mut App, ui: &mut Ui, g: &Grid) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
     }
+    let handle = r.hover_pos().filter(|_| app.timeline.drag.is_none()).and_then(|p| handle_at(app, g, p));
+    if let Some((_, _, h)) = handle {
+        r.clone().on_hover_text_at_pointer(h.tip());
+    }
     r.context_menu(|ui| drawing_menu(app, ui));
 }
 
@@ -950,28 +1043,35 @@ fn hit(app: &App, g: &Grid, pos: egui::Pos2) -> Option<(usize, Option<usize>)> {
 fn edge_at(app: &App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) -> Option<Drag> {
     let layer = g.rows[g.row(pos.y)?];
     let l = &app.shot().layers[layer];
-    if l.folder || l.locked || l.timing != Timing::Free {
+    if !free_timing(l) {
         return None;
     }
-    let reach = 5.0f32.min(g.cell * 0.3);
-    let b = g.boundary(pos.x);
-    if (g.x(b as f32) - pos.x).abs() > reach || b < 0 {
-        return None;
-    }
-    let b = b as u32;
+    let handle = handle_at(app, g, pos).map(|(_, i, h)| (i, h));
+    let b = match handle {
+        Some((i, Handle::Begin)) => l.head(i),
+        Some((i, Handle::End)) => l.head(i + 1),
+        None => {
+            let reach = 5.0f32.min(g.cell * 0.3);
+            let b = g.boundary(pos.x);
+            if (g.x(b as f32) - pos.x).abs() > reach || b < 0 {
+                return None;
+            }
+            b as u32
+        }
+    };
     // Edges of other selected layers at the same frame come along.
     let others: Vec<usize> = if app.is_picked(layer) { app.drawn() } else { Vec::new() };
-    let free = |i: &usize| {
-        let l = &app.shot().layers[*i];
-        *i != layer && !l.locked && l.timing == Timing::Free
-    };
+    let free = |i: &usize| *i != layer && free_timing(&app.shot().layers[*i]);
     let with = |idx: usize, at: &dyn Fn(&Layer) -> Option<usize>| -> Vec<(usize, usize)> {
         let more = others.iter().filter(|i| free(i)).filter_map(|i| Some((*i, at(&app.shot().layers[*i])?)));
         std::iter::once((layer, idx)).chain(more).collect()
     };
     let starts = |l: &Layer| (0..l.instances.len()).find(|i| l.head(*i) == b);
     let ends = |l: &Layer| (0..l.instances.len()).find(|i| l.head(*i) + l.instances[*i].len == b);
-    if b == l.start && pos.x >= g.x(b as f32) {
+    if let Some((i, Handle::Begin)) = handle {
+        return Some(Drag::Over(with(i, &starts), app.project.shots[app.cursor.shot].clone()));
+    }
+    if handle.is_none() && b == l.start && pos.x >= g.x(b as f32) {
         return Some(Drag::Cut(with(0, &starts)));
     }
     let idx = ends(l)?;
@@ -1008,6 +1108,8 @@ fn press_track(app: &mut App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) 
             let (l, idx) = (app.layer(), list[0].1);
             l.head(idx) + l.instances[idx].len - 1
         }
+        // Also from a little before it.
+        Some(Drag::Over(list, _)) => app.layer().head(list[0].1),
         _ => frame,
     };
     app.go_to_frame(frame);
@@ -1016,6 +1118,11 @@ fn press_track(app: &mut App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) 
 
 fn start_drag(app: &mut App, g: &Grid, pos: egui::Pos2, mods: egui::Modifiers) -> Option<Drag> {
     if let Some(e) = edge_at(app, g, pos, mods) {
+        if matches!(e, Drag::Over(..)) {
+            // What floats belongs to the shot that is gone back to.
+            app.commit_float();
+            return edge_at(app, g, pos, mods);
+        }
         return Some(e);
     }
     let Some((layer, inst)) = hit(app, g, pos) else { return Some(Drag::Scrub) };
@@ -1080,6 +1187,23 @@ fn drag_track(app: &mut App, ui: &Ui, g: &Grid, pos: egui::Pos2, mods: egui::Mod
                     c.frame = l.head(idx);
                 }
             });
+        }
+        Some(Drag::Over(list, before)) => {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            // Before the edit, so that layers that follow see what it does to
+            // the shot as it was.
+            let shot = app.cursor.shot;
+            Arc::make_mut(&mut app.project).shots[shot] = before;
+            app.edit_keyed("Change exposure", key, |p, c| {
+                let s = p.shot_mut(c.shot);
+                for (layer, idx) in list.into_iter().rev() {
+                    let l = s.layer_mut(layer);
+                    let at = l.begin_at(idx, line);
+                    c.frame = l.head(at);
+                }
+            });
+            // There may be fewer drawings now.
+            app.timeline.range = None;
         }
         Some(Drag::Slide { grab, starts, motions }) => {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -1621,5 +1745,20 @@ fn colouring_menu(app: &mut App, ui: &mut Ui, idx: usize) {
         let area = app.project.stage(app.shot());
         app.edit_shot("Turn into a normal layer", |s, _| s.bake_coloring(idx, area));
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_lie_in_opposite_corners() {
+        let r = Rect::from_min_size(pos2(10.0, 5.0), vec2(40.0, 28.0));
+        let [a, b] = Handle::ALL.map(|h| h.rect(r).unwrap());
+        assert_eq!((a.min, b.max), (r.min, r.max));
+        assert!(!a.intersects(b));
+        let narrow = Rect::from_min_size(r.min, vec2(8.0, 28.0));
+        assert!(Handle::ALL.iter().all(|h| h.rect(narrow).is_none()));
     }
 }

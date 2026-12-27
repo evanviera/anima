@@ -491,7 +491,7 @@ fn header(app: &mut App, ui: &mut Ui, r: Rect, source: bool, active: bool) {
     }
     text(ui, mid, Align2::LEFT_CENTER, &app.cut().name, 12.5, color);
     let hint = app.film.tool.hint();
-    let hint = ui.painter().layout_no_wrap(hint.into(), FontId::proportional(10.5), theme::DIM);
+    let hint = ui.painter().layout_no_wrap(crate::keys::in_words(hint), FontId::proportional(10.5), theme::DIM);
     if hint.size().x < r.width() - 140.0 {
         let at = Align2::RIGHT_CENTER.anchor_size(r.right_center(), hint.size());
         ui.painter().galley(at.min, hint, theme::DIM);

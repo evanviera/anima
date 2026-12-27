@@ -59,7 +59,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Draw / erase | `B` / `E`, or erase with the right mouse button |
 | Size of the brush | `[` `]`, `Shift` + wheel, or hold `C` and drag |
 | New drawing, duplicate, split | `N` `D` `K` |
-| Hold longer / shorter | `=` / `-`, or drag the edge of a drawing |
+| Hold longer / shorter | `=` / `-`, or drag the [handles](#timing) of a drawing |
 | Step through frames / drawings / keys | `←` `→` / `,` `.` / `Shift+,` `Shift+.` |
 | Flip | tap `Z`, or hold it and move the pen |
 | Play the shot / the drawings around this one | `P` / `W` |
@@ -123,6 +123,7 @@ Hold these keys and drag with the pen or the mouse, no matter what is under it:
 - **Duplicate structure** makes an empty layer with the same timing, for shadows, colour or clean-up. It *follows* the original: whatever you do to the timing there happens here as well, and each drawing stays with its counterpart. A chain by the name shows this; a click on it lets go. *Timing* in the layer's right-click menu has the other choices: a locked timing, or one that can be changed freely.
 - **Match timing** and **Follow timing**, in the same menu, are for layers that exist already.
 - While a layer is locked or follows, painting on it never splits or adds drawings. Pasted drawings go into the ones that are there.
+- **Each drawing has two handles** in the timeline, on the selected layers and the one under the pointer. The **lower** one, at its end, holds the drawing longer or shorter and moves the later ones along, as dragging its edge does. The **upper** one, at its beginning, goes over the drawings before it and moves nothing else; the other way, the drawing before is held longer. What you went over is back when you drag back before letting go. Zoom in if the drawings are too narrow for handles.
 - **Dragging drawings** moves later ones along. Hold `Shift` while you drag to drop them over what is there instead. *Timing › Paste and drop over what is there* makes that the usual way.
 - **Join identical neighbours** makes one long drawing of several that look the same.
 

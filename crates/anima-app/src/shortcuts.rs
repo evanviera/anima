@@ -574,7 +574,7 @@ fn mouse(app: &mut App, ui: &mut Ui, e: &mut Editor) {
     ui.checkbox(&mut app.prefs.pen_pressure, "Use pen pressure");
     let mut hand = app.prefs.keys.hand;
     let wheel = "The mouse wheel changes the size of the brush (then Ctrl + wheel zooms)";
-    ui.checkbox(&mut hand.wheel_resizes, wheel);
+    ui.checkbox(&mut hand.wheel_resizes, keys::in_words(wheel));
     ui.add_space(8.0);
     theme::title(ui, "Drag with a key held, to get around with the pen");
     let grid = egui::Grid::new("held").num_columns(3).spacing([16.0, 5.0]).min_col_width(190.0);
@@ -608,13 +608,13 @@ fn mouse(app: &mut App, ui: &mut Ui, e: &mut Editor) {
             "Changed how you get around".into()
         });
     }
-    ui.weak("What Alt does to a drag, such as copying, still works: press it once the drag has begun.");
+    ui.weak(keys::in_words("What Alt does to a drag, such as copying, still works: press it once the drag has begun."));
     let grid = |ui: &mut Ui, name: &str, rows: &[(String, &str)]| {
         ui.add_space(8.0);
         theme::title(ui, name);
         egui::Grid::new(name).num_columns(2).spacing([16.0, 4.0]).min_col_width(190.0).show(ui, |ui| {
             for (key, what) in rows.iter().filter(|r| !r.0.is_empty()) {
-                ui.label(RichText::new(key).size(11.5).color(theme::ACCENT));
+                ui.label(RichText::new(keys::in_words(key)).size(11.5).color(theme::ACCENT));
                 ui.label(*what);
                 ui.end_row();
             }
@@ -660,7 +660,8 @@ fn mouse(app: &mut App, ui: &mut Ui, e: &mut Editor) {
         ui,
         "In the timeline",
         &[
-            ("Drag an edge".into(), "Change how long a drawing is held"),
+            ("Drag the lower handle or an edge".into(), "Hold a drawing longer or shorter, later ones move along"),
+            ("Drag the upper handle".into(), "Begin a drawing earlier, over the ones before it"),
             ("Drag an edge, then Alt".into(), "Move only the cut"),
             ("Drag a drawing".into(), "Reorder it, or move it to another layer"),
             ("Drag a drawing, then Alt".into(), "Copy it there"),

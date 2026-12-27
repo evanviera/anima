@@ -248,6 +248,28 @@ impl Layer {
         to.zip(list).map(|(i, new)| i.image = new.image.clone()).count()
     }
 
+    /// Makes a drawing begin at `frame`. Going back it covers the ones before
+    /// it, going on the one before is held longer. Nothing else moves. Returns
+    /// its place.
+    pub fn begin_at(&mut self, idx: usize, frame: u32) -> usize {
+        let end = self.head(idx) + self.instances[idx].len;
+        let frame = frame.min(end - 1);
+        let mut head = self.start;
+        let mut kept = 0;
+        while kept < idx && head < frame {
+            head += self.instances[kept].len;
+            kept += 1;
+        }
+        // The last one that is still seen goes on until here.
+        match kept.checked_sub(1) {
+            Some(last) => self.instances[last].len = frame - self.head(last),
+            None => self.start = frame,
+        }
+        self.instances[idx].len = end - frame;
+        self.instances.drain(kept..idx);
+        kept
+    }
+
     /// Puts drawings in from `frame` on, over whatever is there. Nothing else
     /// moves. Returns their places.
     pub fn overwrite(&mut self, frame: u32, mut list: Vec<Instance>) -> Range<usize> {
@@ -689,6 +711,36 @@ mod tests {
             l.instances.iter().map(|i| i.id).collect::<std::collections::HashSet<_>>()
         };
         assert_eq!(ids.len(), 5, "both ends of a hold are drawings of their own");
+    }
+
+    #[test]
+    fn a_drawing_begins_earlier_over_the_others() {
+        let l = layer("a", 2, 1, &[2, 3, 1, 4]);
+        let to = |idx, frame| {
+            let mut l = l.clone();
+            let at = l.begin_at(idx, frame);
+            (text(&l), at)
+        };
+        assert_eq!(to(3, 8), (text(&l), 3), "where it was");
+        assert_eq!(to(3, 7), ("2: 1x2 2x3 4x5".into(), 2));
+        assert_eq!(to(3, 5), ("2: 1x2 2x1 4x7".into(), 2));
+        assert_eq!(to(3, 4), ("2: 1x2 4x8".into(), 1));
+        assert_eq!(to(3, 3), ("2: 1x1 4x9".into(), 1));
+        assert_eq!(to(3, 2), ("2: 4x10".into(), 0));
+        assert_eq!(to(2, 0), ("0: 3x8 4x4".into(), 0), "also before the first one");
+        assert_eq!(to(1, 6), ("2: 1x4 2x1 3x1 4x4".into(), 1), "the one before is held");
+        assert_eq!(to(1, 50), ("2: 1x4 2x1 3x1 4x4".into(), 1), "a frame of it stays");
+        assert_eq!(to(0, 0), ("0: 1x4 2x3 3x1 4x4".into(), 0));
+        assert_eq!(to(0, 3), ("3: 1x1 2x3 3x1 4x4".into(), 0));
+    }
+
+    #[test]
+    fn layers_that_follow_are_covered_alike() {
+        let mut s = shot(vec![layer("a", 0, 1, &[2, 2, 2]), layer("b", 0, 11, &[2, 2, 2])]);
+        s.layer_mut(1).timing = Timing::Follows(s.layers[0].id);
+        let before = s.clone();
+        s.layer_mut(0).begin_at(2, 1);
+        assert_eq!((s.follow(&before).len(), text(&s.layers[1])), (0, "0: 11x1 13x5".into()));
     }
 
     #[test]

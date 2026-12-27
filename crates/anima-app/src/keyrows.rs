@@ -272,7 +272,7 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
                 ui.separator();
             }
             commands::item(app, ui, Cmd::BakeMotion);
-            ui.weak("Drag a key to move it. Press Alt on the way to copy it.");
+            ui.weak(crate::keys::in_words("Drag a key to move it. Press Alt on the way to copy it."));
         }
         (Row::Look, Some(_)) => {
             if ui.button("Remove keys").clicked() {

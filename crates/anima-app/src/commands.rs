@@ -276,7 +276,11 @@ pub const TABLE: &[Section] = &[
             (Use(Tool::Line), "Line", &[k(N, Key::U)]),
             (Use(Tool::Shape), "Shape", &[k(N, Key::A)]),
             (Use(Tool::Fill), "Fill", &[k(N, Key::G)]),
-            (Use(Tool::Picker), "Colour picker (hold Alt)", &[k(N, Key::I)]),
+            (
+                Use(Tool::Picker),
+                if cfg!(target_os = "macos") { "Colour picker (hold Option)" } else { "Colour picker (hold Alt)" },
+                &[k(N, Key::I)],
+            ),
             (Use(Tool::Rect), "Rectangle selection", &[k(N, Key::M)]),
             (Use(Tool::Lasso), "Lasso selection", &[k(N, Key::L)]),
             (Use(Tool::Transform), "Move and transform", &[k(N, Key::V)]),

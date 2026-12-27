@@ -522,8 +522,9 @@ fn film(app: &mut App, ui: &mut Ui) {
             key(Cmd::Film(Do::Halt)),
             key(Cmd::Film(Do::Forward))
         ),
-        "Ctrl makes room for what you drop. Alt, pressed on the way, takes a copy or only one of two linked clips."
-            .to_owned(),
+        crate::keys::in_words(
+            "Ctrl makes room for what you drop. Alt, pressed on the way, takes a copy or only one of two linked clips.",
+        ),
     ] {
         ui.add(egui::Label::new(egui::RichText::new(t).color(theme::DIM)).wrap());
     }
