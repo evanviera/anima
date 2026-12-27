@@ -118,6 +118,84 @@ pub fn builtin() -> Vec<Brush> {
         b.texture = textured(&rough, MaskBlend::Height, 0.85);
     });
 
+    // For boards: lines that read at the size of a thumbnail, and tones that go
+    // down in a few strokes.
+    add("Board Pencil", "Storyboard", Shape::sampled(grainy_tip(64, 5, 0.6, 0.35, 17), 11.0, 0.16), &|b| {
+        b.dynamics.size = Dynamic::pressure(0.3);
+        b.dynamics.angle.jitter = 1.0;
+        b.flow = 0.7;
+        b.flow_dynamics = Dynamic::pressure(0.08);
+        b.smoothing = 0.12;
+        b.texture = textured(&tooth, MaskBlend::Subtract, 0.55);
+    });
+    add("Layout Pencil", "Storyboard", Shape::sampled(grainy_tip(96, 5, 0.7, 0.5, 19), 26.0, 0.1), &|b| {
+        b.dynamics.size = Dynamic::pressure(0.45);
+        b.dynamics.angle.jitter = 1.0;
+        b.flow = 0.4;
+        b.flow_dynamics = Dynamic::pressure(0.0);
+        b.opacity = 0.7;
+        b.texture = textured(&tooth, MaskBlend::Subtract, 0.45);
+    });
+    add("Thumbnail Marker", "Storyboard", Shape::round(15.0, 0.95, 0.06), &|b| {
+        b.shape.roundness = 0.75;
+        b.shape.angle = 35.0;
+        b.dynamics.size = Dynamic::pressure(0.45);
+        b.buildup = Buildup::Max;
+        b.smoothing = 0.2;
+    });
+    add("Expressive Ink", "Storyboard", Shape::round(20.0, 0.97, 0.05), &|b| {
+        b.dynamics.size = Dynamic::pressure(0.04);
+        b.buildup = Buildup::Max;
+        b.smoothing = 0.35;
+    });
+    add("Fineliner", "Storyboard", Shape::round(5.0, 1.0, 0.08), &|b| {
+        b.dynamics.size = Dynamic::pressure(0.8);
+        b.buildup = Buildup::Max;
+        b.smoothing = 0.3;
+    });
+    add("Dry Brush", "Storyboard", Shape::sampled(bristle_tip(128, 22, 37), 44.0, 0.03), &|b| {
+        b.shape.angle = 90.0;
+        b.dynamics.angle.control = Control::Direction;
+        b.dynamics.size = Dynamic::pressure(0.25);
+        b.flow = 0.85;
+        b.flow_dynamics = Dynamic::pressure(0.15);
+        b.texture = textured(&rough, MaskBlend::Height, 0.45);
+    });
+    // Each stroke lies over the one before, as with real markers.
+    add("Tone Marker", "Storyboard", Shape::round(90.0, 0.97, 0.04), &|b| {
+        b.shape.roundness = 0.4;
+        b.shape.angle = 40.0;
+        b.opacity = 0.35;
+        b.buildup = Buildup::Max;
+        b.smoothing = 0.15;
+    });
+    add("Shadow Block", "Storyboard", Shape::round(130.0, 1.0, 0.015), &|b| {
+        b.shape.roundness = 0.45;
+        b.dynamics.angle.control = Control::Direction;
+        b.shape.angle = 90.0;
+        b.buildup = Buildup::Max;
+    });
+    add("Charcoal Tone", "Storyboard", Shape::sampled(grainy_tip(128, 3, 0.7, 0.3, 29), 140.0, 0.06), &|b| {
+        b.dynamics.angle.jitter = 1.0;
+        b.flow = 0.2;
+        b.flow_dynamics = Dynamic::pressure(0.05);
+        b.opacity = 0.85;
+        b.texture = textured(&tooth, MaskBlend::Subtract, 0.7);
+    });
+    add("Atmosphere", "Storyboard", Shape::round(420.0, 0.0, 0.06), &|b| {
+        b.flow = 0.07;
+        b.flow_dynamics = Dynamic::pressure(0.0);
+        b.opacity = 0.8;
+    });
+    add("Highlight Gouache", "Storyboard", Shape::sampled(grainy_tip(96, 6, 0.5, 0.12, 43), 26.0, 0.08), &|b| {
+        b.dynamics.angle.jitter = 1.0;
+        b.dynamics.size = Dynamic::pressure(0.2).with_jitter(0.1);
+        b.flow = 0.6;
+        b.flow_dynamics = Dynamic::pressure(0.2);
+        b.smoothing = 0.15;
+        b.texture = textured(&rough, MaskBlend::Height, 0.7);
+    });
+
     add("Ink Pen", "Ink", Shape::round(9.0, 1.0, 0.08), &|b| {
         b.dynamics.size = Dynamic::pressure(0.08);
         b.buildup = Buildup::Max;

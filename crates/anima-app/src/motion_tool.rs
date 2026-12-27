@@ -5,6 +5,7 @@ use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
 use crate::dialogs::{self, Dialog, Outcome};
 use crate::graph::curve_choices;
+use crate::record;
 use crate::theme::{self, Icon};
 use crate::timing::plural;
 use crate::transform_tool::{self, Placement, Rig};
@@ -276,7 +277,7 @@ impl App {
             self.toast("Select a single layer to move its pivot");
             return None;
         }
-        let key = self.key_on_way(screen, m).filter(|_| !pivot);
+        let key = self.key_on_way(screen, m).filter(|_| !pivot && !self.record.armed);
         if let Some(f) = key {
             self.go_to_frame(f);
         }
@@ -321,27 +322,62 @@ impl App {
                 m.set_pivot(frame, to);
             });
         };
-        let last = g.rig.place.rot;
-        let mut place = g.rig.dragged(&part, at, shift, !alt);
-        place.rot = near_turn(place.rot, last);
-        if place == g.rig.place {
+        let before = g.rig.place;
+        let poses = self.poses_at(g, &part, at, shift, alt);
+        if g.rig.place == before {
             return;
         }
-        g.rig.place = place;
-        let poses: HashMap<usize, (Motion, Pose)> = match &g.start[..] {
-            [one] => [(one.layer, (one.motion.clone(), posed(&one.pose, one.pivot, &place)))].into(),
-            list => {
-                self.moving.held = Some(g.rig);
-                let m = g.rig.matrix();
-                list.iter().filter_map(|s| Some((s.layer, (s.motion.clone(), s.along(&m, &place)?)))).collect()
-            }
-        };
+        let starts = &g.start;
         self.edit_motion("Move layer", DRAG, &list, |i, m| {
-            if let Some((before, pose)) = poses.get(&i) {
-                *m = as_before(before, m);
+            let start = starts.iter().find(|s| s.layer == i);
+            if let (Some(s), Some((_, pose))) = (start, poses.iter().find(|p| p.0 == i)) {
+                *m = as_before(&s.motion, m);
                 m.set_pose(frame, pose);
             }
         });
+    }
+
+    /// Where the pointer takes each of the layers. `at` is where it is, seen
+    /// from their box.
+    fn poses_at(
+        &mut self,
+        g: &mut Grab,
+        part: &transform_tool::Grab,
+        at: (f32, f32),
+        shift: bool,
+        alt: bool,
+    ) -> Vec<(usize, Pose)> {
+        let last = g.rig.place.rot;
+        let mut place = g.rig.dragged(part, at, shift, !alt);
+        place.rot = near_turn(place.rot, last);
+        g.rig.place = place;
+        match &g.start[..] {
+            [one] => vec![(one.layer, posed(&one.pose, one.pivot, &place))],
+            list => {
+                self.moving.held = Some(g.rig);
+                let m = g.rig.matrix();
+                list.iter().filter_map(|s| Some((s.layer, s.along(&m, &place)?))).collect()
+            }
+        }
+    }
+
+    /// The same while a move is recorded: nothing is changed yet.
+    pub fn follow_motion(&mut self, g: &mut Grab, at: (f32, f32), shift: bool, alt: bool) -> Vec<(usize, Pose)> {
+        // Folders may be on their way meanwhile.
+        let (layers, frame) = (&self.shot().layers, self.cursor.frame);
+        for s in &mut g.start {
+            s.around = motion::around(layers, s.layer, frame).unwrap_or(Affine::IDENTITY);
+        }
+        if let [one] = &g.start[..] {
+            g.lies = one.around;
+        }
+        let (Some(part), Some(back)) = (g.part, g.lies.invert()) else { return Vec::new() };
+        self.poses_at(g, &part, back.apply(at.0, at.1), shift, alt)
+    }
+
+    /// The layers that a drag moves.
+    pub fn grabbed(g: &Grab) -> Vec<usize> {
+        g.start.iter().map(|s| s.layer).collect()
     }
 
     pub fn release_motion(&mut self) {
@@ -352,7 +388,7 @@ impl App {
         if pivot {
             return CursorIcon::Crosshair;
         }
-        if self.key_on_way(p, m).is_some() {
+        if !self.record.armed && self.key_on_way(p, m).is_some() {
             return CursorIcon::Grab;
         }
         let b = self.boxed();
@@ -531,6 +567,9 @@ impl App {
 // ---- Options bar --------------------------------------------------------------
 
 pub fn options(app: &mut App, ui: &mut Ui) {
+    if record::options(app, ui) {
+        return;
+    }
     let (list, lead) = (app.movers(), app.lead_mover());
     let frame = app.cursor.frame as i32;
     let old = app.shot().layers[lead].motion.pose(frame);

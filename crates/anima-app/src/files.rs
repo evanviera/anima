@@ -9,7 +9,7 @@ use anima_core::film::movie;
 use anima_core::geom::IRect;
 use anima_core::history::Cursor;
 use anima_core::sound::{self, Clip, Sound};
-use anima_core::{abr, export, file, psd, tvpaint, Layer, Project};
+use anima_core::{abr, export, file, palette, psd, tvpaint, Layer, Project};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -635,6 +635,7 @@ impl App {
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),
+                e if palette::READS.contains(&e) => self.import_palette(path),
                 keys::EXTENSION | "cfg" | "xml" | "py" => self.import_keys(path),
                 e if sound::EXTENSIONS.contains(&e) => sounds.push(path),
                 e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),

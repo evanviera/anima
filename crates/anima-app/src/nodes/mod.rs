@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::canvas::View;
 use crate::commands::{Cmd, Place};
 use crate::files::{Pick, PickKind, PICTURES};
-use crate::keys::{self, Keymap};
+use crate::keys::{self, in_words, Keymap};
 use crate::theme::{self, Icon};
 use anima_core::comp::{Backdrop, Family, File, Kind, Link, Look, Node, Spec, Value, SPECS};
 use egui::{pos2, vec2, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -159,22 +159,23 @@ impl App {
         self.nodes.zoom = (room.x / b.width()).min(room.y / b.height()).clamp(0.15, 1.0);
     }
 
-    fn new_look(&mut self) {
+    pub fn new_look(&mut self) {
         let name = self.project.free_look_name("Look");
         let look = Look::for_shot(name, self.shot());
         self.use_new_look("New look", look);
     }
 
+    /// All selected shots get it.
     fn use_new_look(&mut self, label: &str, look: Look) {
-        let id = look.id;
-        self.edit(label, |p, c| {
+        let (id, list) = (look.id, self.picked_shots());
+        self.edit(label, |p, _| {
             p.looks.push(Arc::new(look));
-            p.shot_mut(c.shot).look = Some(id);
+            list.iter().for_each(|i| p.shot_mut(*i).look = Some(id));
         });
         self.preview.kept |= self.nodes.open;
     }
 
-    /// A copy of the look that only this shot uses.
+    /// A copy of the look that only the selected shots use.
     fn own_look(&mut self) {
         let Some(look) = self.look().cloned() else { return };
         let name = self.project.free_look_name(&format!("{} {}", look.name, self.shot().name));
@@ -429,22 +430,27 @@ fn users(app: &App, id: u64) -> usize {
     app.project.shots.iter().filter(|s| s.look == Some(id)).count()
 }
 
-fn look_list(app: &mut App, ui: &mut Ui) {
-    let now = app.shot().look;
+/// All looks, to choose one for these shots.
+pub fn look_list(app: &mut App, ui: &mut Ui, shots: &[usize]) {
+    let looks = |i: &usize| app.project.shots[*i].look;
+    // None if they differ.
+    let now = shots.first().map(looks).filter(|l| shots.iter().all(|i| looks(i) == *l));
+    if shots.len() > 1 {
+        ui.weak(format!("For the {} selected shots", shots.len()));
+    }
     for l in app.project.looks.clone() {
         let n = users(app, l.id);
         let text = format!("{}   ({n} {})", l.name, if n == 1 { "shot" } else { "shots" });
-        if ui.selectable_label(now == Some(l.id), text).clicked() && now != Some(l.id) {
-            app.edit("Use look", |p, c| p.shot_mut(c.shot).look = Some(l.id));
-            app.preview.kept = true;
+        if ui.selectable_label(now == Some(Some(l.id)), text).clicked() {
+            app.give_look(shots, Some(l.id));
             ui.close();
         }
     }
     if !app.project.looks.is_empty() {
         ui.separator();
     }
-    if ui.selectable_label(now.is_none(), "No look: the layers as they are").clicked() && now.is_some() {
-        app.edit("No look", |p, c| p.shot_mut(c.shot).look = None);
+    if ui.selectable_label(now == Some(None), "No look: the layers as they are").clicked() {
+        app.give_look(shots, None);
         ui.close();
     }
 }
@@ -454,7 +460,7 @@ fn header(app: &mut App, ui: &mut Ui) {
     bar.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-            let look = app.look().cloned();
+            let (look, picked) = (app.look().cloned(), app.picked_shots());
             let name = look.as_ref().map_or("No look".to_owned(), |l| l.name.clone());
             if let Some((text, fresh)) = &mut app.nodes.rename_look {
                 let r = ui.add_sized([170.0, 22.0], egui::TextEdit::singleline(text));
@@ -472,16 +478,34 @@ fn header(app: &mut App, ui: &mut Ui) {
                     .height(500.0)
                     .selected_text(name)
                     .truncate()
-                    .show_ui(ui, |ui| look_list(app, ui))
+                    .show_ui(ui, |ui| look_list(app, ui, &picked))
                     .response
-                    .on_hover_text("The look of this shot. Several shots can share one");
+                    .on_hover_text(in_words(
+                        "The look of this shot. Several shots can share one: Ctrl+click or Shift+click them in the \
+                         strip of shots, and what you choose here is for all of them",
+                    ));
             }
-            if theme::icon_button(ui, Icon::Plus, 22.0, false, "New look for this shot").clicked() {
+            let several = picked.len() > 1;
+            let tip = if several { "New look for the selected shots" } else { "New look for this shot" };
+            if theme::icon_button(ui, Icon::Plus, 22.0, false, tip).clicked() {
                 app.new_look();
+            }
+            if several {
+                let now = app.shot().look;
+                let others = picked.iter().filter(|i| app.project.shots[**i].look != now).count();
+                let text = format!("Use in all {} selected shots", picked.len());
+                if let (Some(l), 1..) = (&look, others) {
+                    let b = egui::Button::new(text).fill(theme::ACCENT_DIM);
+                    if ui.add(b).on_hover_text(format!("Gives them “{}”", l.name)).clicked() {
+                        app.give_look(&picked, now);
+                    }
+                } else {
+                    ui.label(egui::RichText::new(format!("{} shots selected", picked.len())).color(theme::ACCENT));
+                }
             }
             if let Some(l) = &look {
                 let n = users(app, l.id);
-                if n > 1 {
+                if n > 1 && !several {
                     let tip = format!(
                         "{n} shots use this look, and changes show in all of them. Click for a copy of its own"
                     );
@@ -517,14 +541,15 @@ fn look_menu(app: &mut App, ui: &mut Ui, l: &Arc<Look>) {
         app.nodes.rename_look = Some((l.name.clone(), true));
         ui.close();
     }
-    if ui.button("Copy for this shot").on_hover_text("Changes to the copy do not show in other shots").clicked() {
+    let picked = app.picked_shots();
+    let several = picked.len() > 1;
+    let text = if several { "Copy for the selected shots" } else { "Copy for this shot" };
+    if ui.button(text).on_hover_text("Changes to the copy do not show in other shots").clicked() {
         app.own_look();
         ui.close();
     }
     if ui.button("Use in all shots").clicked() {
-        app.edit("Use look in all shots", |p, _| {
-            (0..p.shots.len()).for_each(|i| p.shot_mut(i).look = Some(l.id));
-        });
+        app.give_look(&(0..app.project.shots.len()).collect::<Vec<_>>(), Some(l.id));
         ui.close();
     }
     ui.separator();
@@ -533,8 +558,8 @@ fn look_menu(app: &mut App, ui: &mut Ui, l: &Arc<Look>) {
         ui.close();
     }
     ui.separator();
-    if ui.button("Take it off this shot").clicked() {
-        app.edit("No look", |p, c| p.shot_mut(c.shot).look = None);
+    if ui.button(if several { "Take it off the selected shots" } else { "Take it off this shot" }).clicked() {
+        app.give_look(&picked, None);
         ui.close();
     }
     let n = users(app, l.id);
@@ -552,11 +577,16 @@ fn nothing(app: &mut App, ui: &mut Ui, area: Rect) {
         ui.spacing_mut().item_spacing = vec2(6.0, 9.0);
         ui.vertical_centered(|ui| {
             ui.label("This shot has no look: its layers are shown as they are.");
-            if ui.button("New look for this shot").clicked() {
+            let picked = app.picked_shots();
+            let (new, other) = match picked.len() {
+                1 => ("New look for this shot".into(), "Use a look of another shot".into()),
+                n => (format!("New look for {n} shots"), format!("Use a look for {n} shots")),
+            };
+            if ui.button(new).clicked() {
                 app.new_look();
             }
             if !app.project.looks.is_empty() {
-                ui.menu_button("Use a look of another shot", |ui| look_list(app, ui));
+                ui.menu_button(other, |ui| look_list(app, ui, &picked));
             }
             ui.weak(
                 "Put layers into groups such as BG and Character first, and the look begins with a branch for each.",

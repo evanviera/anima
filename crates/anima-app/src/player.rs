@@ -19,6 +19,10 @@ pub struct Player {
     edit: bool,
     /// Go back to where playback was started from.
     home: Option<Cursor>,
+    /// 1 is as fast as it will be in the end.
+    speed: f32,
+    /// Waits on the last frame instead of going around.
+    once: bool,
     /// When the last pictures appeared, to measure the real frame rate.
     shown: std::collections::VecDeque<f64>,
 }
@@ -104,6 +108,8 @@ impl Player {
             part,
             edit: prefs.play_edit,
             home: None,
+            speed: 1.0,
+            once: false,
             shown: Default::default(),
         }
     }
@@ -112,7 +118,22 @@ impl Player {
     pub fn around(at: Cursor, frames: Range<u32>, now: f64) -> Player {
         let from = Cursor { frame: frames.start, ..at };
         let (part, home) = (Part::Section(at.shot, frames), Some(at));
-        Player { from, started: now, part, edit: false, home, shown: Default::default() }
+        Player { from, started: now, part, edit: false, home, speed: 1.0, once: false, shown: Default::default() }
+    }
+
+    /// Plays some frames of the shot a single time, for as long as somebody
+    /// records a move. They begin at the cursor.
+    pub fn once(at: Cursor, frames: Range<u32>, now: f64, speed: f32) -> Player {
+        Player { speed, once: true, home: None, ..Player::around(at, frames, now) }
+    }
+
+    /// When it began, by the clock of the window.
+    pub fn since(&self) -> f64 {
+        self.started
+    }
+
+    pub fn goes_around(&self, prefs: &Prefs) -> bool {
+        !self.once && (prefs.loop_playback || self.home.is_some())
     }
 
     /// Starts a little later, so that sound and picture begin together.
@@ -121,7 +142,7 @@ impl Player {
     }
 
     fn frames_since(&self, now: f64, fps: f32) -> u32 {
-        ((now - self.started).max(0.0) * fps as f64) as u32
+        ((now - self.started).max(0.0) * (fps * self.speed) as f64) as u32
     }
 
     /// The next `n` frames, with their shots.
@@ -133,8 +154,9 @@ impl Player {
 
     /// Seconds until the next frame.
     pub fn left(&self, p: &Project, now: f64) -> f64 {
-        let at = (now - self.started) * p.fps as f64;
-        (at.floor() + 1.0 - at) / p.fps.max(1.0) as f64
+        let fps = (p.fps * self.speed).max(0.01) as f64;
+        let at = (now - self.started) * fps;
+        (at.floor() + 1.0 - at) / fps
     }
 
     /// Where the playhead goes when playback is stopped.
@@ -182,7 +204,9 @@ impl App {
         let list = player.sections(p);
         let n = list.total();
         let at = player.offset(&list) + player.frames_since(now, p.fps);
-        if at >= n && !self.prefs.loop_playback && player.home.is_none() {
+        // Whoever records decides when it is over.
+        let at = if player.once { at.min(n - 1) } else { at };
+        if at >= n && !player.goes_around(&self.prefs) {
             let (shot, frame) = list.locate(n - 1);
             self.stop();
             self.cursor.shot = shot;
@@ -262,6 +286,9 @@ mod tests {
         let shot = Player::start(&p, at, 0.0, &Prefs::default());
         let (_, from, part) = shot.sound(&p, true, None);
         assert_eq!((from, part), (9.0 / 24.0, 6.0 / 24.0..18.0 / 24.0));
+        let take = Player::once(at, 9..18, 0.0, 0.5);
+        assert_eq!((take.frames_since(1.0, 24.0), take.goes_around(&Prefs::default())), (12, false));
+        assert!((take.left(&p, 1.01) - (1.0 / 12.0 - 0.01)).abs() < 1e-6);
         let near = Player::around(at, 8..12, 0.0);
         assert_eq!((near.sections(&p).total(), near.sections(&p).locate(3)), (4, (1, 11)));
         let (_, from, part) = near.sound(&p, true, None);

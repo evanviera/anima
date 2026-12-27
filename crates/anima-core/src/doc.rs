@@ -16,6 +16,7 @@ use crate::camera::{self, Camera};
 use crate::comp::Look;
 use crate::film::Cut;
 use crate::geom::IRect;
+use crate::guide::Guide;
 use crate::image::{Image, TILE};
 use crate::motion::{self, Channel, Motion};
 use crate::regions;
@@ -512,6 +513,8 @@ pub struct Shot {
     pub camera: Camera,
     /// Id of the [`Look`] in the project that finishes this shot.
     pub look: Option<u64>,
+    /// What there is to draw along. It is never part of the picture.
+    pub guide: Option<Guide>,
 }
 
 impl Shot {
@@ -525,6 +528,7 @@ impl Shot {
             sounds: Vec::new(),
             camera: Camera::default(),
             look: None,
+            guide: None,
         }
     }
 
@@ -957,6 +961,7 @@ impl Shot {
             sounds,
             camera,
             look: self.look,
+            guide: self.guide,
         })
     }
 }
@@ -1117,6 +1122,9 @@ impl Project {
         let mut done: HashMap<u64, Arc<Image>> = Default::default();
         for s in 0..self.shots.len() {
             let shot = self.shot_mut(s);
+            if let Some(g) = &mut shot.guide {
+                g.move_by(dx as f32, dy as f32);
+            }
             for l in 0..shot.layers.len() {
                 shot.layer_mut(l).motion.move_paper(dx, dy);
                 for inst in &mut shot.layer_mut(l).instances {
