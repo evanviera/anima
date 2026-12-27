@@ -79,7 +79,16 @@ fn the_list_of_nodes_is_in_order() {
             let v = Value::default_for(&p.what);
             assert_eq!(v.clone().sane(&p.what), v, "{} {}", s.id, p.key);
         }
-        assert!(!s.fades || (s.params.iter().any(|p| p.key == "strength") && s.inputs.last() == Some(&"Mask")));
+        // Everything one can point at says what it is for.
+        let sockets = s.inputs.iter().map(|i| (i.name, i.tip));
+        let texts = sockets.chain(s.params.iter().map(|p| (p.label, p.tip))).chain([(s.name, s.tip)]);
+        for (name, tip) in texts.chain((s.kind != Kind::Output).then_some(("the result", s.output))) {
+            assert!(tip.len() >= 4 && !tip.ends_with('.') && !tip.contains("  "), "{}, {name}: “{tip}”", s.name);
+        }
+        assert!(
+            !s.fades
+                || (s.params.iter().any(|p| p.key == "strength") && s.inputs.last().is_some_and(|i| i.name == "Mask"))
+        );
     }
     assert_eq!(SPECS.len(), 54, "the reroute and both nodes for groups among them");
 }
@@ -463,9 +472,9 @@ fn light_wrap_spills_over_edges() {
     let layers = || vec![paint("a", &[([40, 40, 40, 255], BLOCK)]), paint("b", &[(BLUE, rect(0, 0, 160, 100))])];
     let p = run(Kind::LightWrap, layers(), |n| n.set_number("size", 10.0));
     assert!(p.at(61, 50)[2] > 0.4 && p.at(80, 50)[2] < 0.17 && p.at(61, 50)[0] < 0.17);
-    is(&p, 20, 20, B);
-    let p = run(Kind::LightWrap, layers(), |n| n.set_number("together", 0.0));
     is(&p, 20, 20, CLEAR);
+    let p = run(Kind::LightWrap, layers(), |n| n.set_number("together", 1.0));
+    is(&p, 20, 20, B);
 }
 
 #[test]
@@ -1980,7 +1989,8 @@ fn groups_are_known_to_layers_and_looks() {
     let mut p = Project::new("p", 10, 10, 24.0);
     let id = p.groups[1].id;
     p.shot_mut(0).layer_mut(0).group = Some(id);
-    assert_eq!(Look::for_shot("x", &p.shots[0]).nodes.len(), 2);
+    // The paper, the group, both together, and the output.
+    assert_eq!(Look::for_shot("x", &p.shots[0]).nodes.len(), 4);
     p.remove_group(id);
     assert_eq!((p.groups.len(), p.shots[0].layers[0].group), (3, None));
     assert!(Group::usual()[0].same_as(&p.groups[0]));
@@ -2306,17 +2316,17 @@ fn a_look_can_be_that_of_a_shot_and_of_the_film() {
 
 #[test]
 fn the_film_has_paper_under_looks_without_any() {
-    let mut p = film(None, with(Kind::Flat, |n| n.set_colour("colour", [1.0, 0.0, 0.0])));
+    let mut p = film(None, with(Kind::Levels, |n| n.set_number("high", 50.0)));
     p.background = Some([255; 3]);
     let mut l = Look::for_shot("own", &p.shots[0]);
     l.nodes.iter_mut().for_each(|n| n.set_number("paper", 0.0));
     p.shot_mut(0).look = Some(l.id);
     p.looks.push(Arc::new(l));
     // It reaches the paper as well.
-    is(&picture(&Scene::new(&p, &p.shots[0], 0)).unwrap(), 2, 2, [1.0, 0.0, 0.0, 1.0]);
+    is(&picture(&Scene::new(&p, &p.shots[0], 0)).unwrap(), 2, 2, [0.5, 0.5, 0.5, 1.0]);
     let bare = at_frame(&p, 0);
     is(&bare, 2, 2, [0.0; 4]);
-    is(&bare, 80, 50, [1.0, 0.0, 0.0, 1.0]);
+    assert!(bare.at(80, 50)[3] == 1.0 && bare.at(80, 50)[0] <= 0.5, "{:?}", bare.at(80, 50));
 }
 
 /// A yellow lamp and a white sheet of paper on a dark wall.
@@ -2456,4 +2466,258 @@ fn a_moved_lamp_has_no_dark_edge() {
     };
     let (dim, lit) = (least(1.0), least(32.0));
     assert!(dim > 0.0 && (lit - dim).abs() < 0.01, "{dim} {lit}");
+}
+
+/// All of the shot on white paper, going through one node, as in a new look.
+fn on_paper(kind: Kind, layers: Vec<Layer>, f: impl Fn(&mut Node)) -> Pic {
+    let (p, _) = paper_project(kind, layers, f);
+    picture(&Scene::new(&p, &p.shots[0], 0)).unwrap()
+}
+fn paper_project(kind: Kind, layers: Vec<Layer>, f: impl Fn(&mut Node)) -> (Project, u64) {
+    let mut p = Project::new("p", W as u32, H as u32, 24.0);
+    p.background = Some([255; 3]);
+    p.shot_mut(0).layers = layers.into_iter().map(Arc::new).collect();
+    let mut look = Look::new("look");
+    let mut n = Node::new(kind, [200.0, 0.0]);
+    f(&mut n);
+    let id = look.add(n);
+    let (from, out) = (look.nodes[0].id, look.output().unwrap().id);
+    assert!(look.connect(from, id, 0) && look.connect(id, out, 0));
+    p.shot_mut(0).look = Some(look.id);
+    p.looks.push(Arc::new(look));
+    (p, id)
+}
+
+#[test]
+fn paint_has_edges_on_paper_too() {
+    let blue = |n: &mut Node| n.set_colour("colour", [0.0, 0.0, 1.0]);
+    let p = on_paper(Kind::Outline, block(RED), blue);
+    is(&p, 57, 50, B);
+    is(&p, 80, 50, R);
+    is(&p, 20, 20, [1.0; 4]);
+    let p = on_paper(Kind::Flat, block(RED), blue);
+    is(&p, 80, 50, B);
+    is(&p, 20, 20, [1.0; 4]);
+    let p = on_paper(Kind::Grow, block(RED), |n| n.set_number("size", 5.0));
+    is(&p, 57, 50, R);
+    is(&p, 20, 20, [1.0; 4]);
+    let p = on_paper(Kind::Rim, block(BLUE), |n| {
+        n.set_number("round", 1.0);
+        n.set_colour("colour", [1.0; 3]);
+    });
+    assert!(p.at(61, 50)[0] > 0.5 && p.at(80, 50)[0] < 0.1, "{:?}", p.at(61, 50));
+    let p = on_paper(Kind::Shadow, block(RED), |n| n.set_number("strength", 100.0));
+    assert!(p.px.iter().any(|p| p[0] < 0.3 && p[2] < 0.4), "a dark shadow on the white paper");
+    is(&p, 10, 10, [1.0; 4]);
+}
+
+#[test]
+fn white_paper_is_no_lamp() {
+    let lines = || vec![paint("a", &[([20, 20, 20, 255], rect(0, 48, 160, 52))])];
+    let set = |n: &mut Node| {
+        n.set_number("strength", 100.0);
+        n.set_number("from", 50.0);
+    };
+    for kind in [Kind::Glow, Kind::Glare, Kind::Rays] {
+        let p = on_paper(kind, lines(), set);
+        assert!(p.at(80, 50)[0] < 0.1, "{kind:?} leaves the line alone: {:?}", p.at(80, 50));
+        is(&p, 80, 20, [1.0; 4]);
+    }
+}
+
+#[test]
+fn paper_is_the_same_after_it_was_taken_apart() {
+    let layers = || {
+        let mut shade = paint("shade", &[([100, 90, 45, 130], rect(40, 20, 120, 90))]);
+        shade.blend = BlendMode::Multiply;
+        vec![paint("a", &[([60, 30, 110, 140], BLOCK), (RED, rect(0, 0, 30, 30))]), shade]
+    };
+    // An outline of no width needs the paint alone and does nothing with it.
+    let nothing = |n: &mut Node| n.set_number("width", 0.0);
+    let with = on_paper(Kind::Outline, layers(), nothing);
+    let without = on_paper(Kind::Reroute, layers(), |_| {});
+    for (a, b) in with.px.iter().zip(&without.px) {
+        assert!(near(*a, *b, 0.003), "{a:?} {b:?}");
+    }
+    // Colours that change before that change the paper as well.
+    for kind in [Kind::Levels, Kind::GradientMap, Kind::Vignette, Kind::Blur] {
+        let set = |n: &mut Node| {
+            n.set_number("low", 30.0);
+            n.set_number("size", 3.0);
+        };
+        let plain = on_paper(kind, layers(), set);
+        let (mut p, id) = paper_project(kind, layers(), set);
+        let look = p.look_mut(p.looks[0].id).unwrap();
+        let mut n = Node::new(Kind::Outline, [0.0; 2]);
+        nothing(&mut n);
+        let (line, out) = (look.add(n), look.output().unwrap().id);
+        assert!(look.connect(id, line, 0) && look.connect(line, out, 0));
+        let both = picture(&Scene::new(&p, &p.shots[0], 0)).unwrap();
+        for (a, b) in both.px.iter().zip(&plain.px) {
+            assert!(near(*a, *b, 0.004), "{kind:?}: {a:?} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn an_outline_follows_what_it_is_told_to() {
+    // The outline of a box, 2 wide, with a line across and a gap at the right.
+    let gap = |from: i32, to: i32| {
+        let bars = [rect(40, 20, 120, 22), rect(40, 78, 120, 80), rect(40, 20, 42, 80), rect(60, 48, 100, 50)];
+        let right = [rect(118, 20, 120, from), rect(118, to, 120, 80)];
+        vec![paint("a", &bars.into_iter().chain(right).map(|r| (RED, r)).collect::<Vec<_>>())]
+    };
+    let go = |layers: Vec<Layer>, follow: f32, close: f32| {
+        run(Kind::Outline, layers, |n| {
+            n.set_number("follow", follow);
+            n.set_number("gap", close);
+            n.set_number("width", 5.0);
+            n.set_colour("colour", [0.0, 0.0, 1.0]);
+        })
+    };
+    let closed = go(gap(50, 50), 0.0, 0.0);
+    is(&closed, 37, 50, B);
+    for (x, y) in [(45, 50), (80, 45), (80, 25), (117, 50)] {
+        is(&closed, x, y, CLEAR);
+    }
+    let every = go(gap(50, 50), 1.0, 0.0);
+    is(&every, 37, 50, B);
+    is(&every, 45, 50, B);
+    is(&every, 80, 45, B);
+    // Through a gap the line gets inside, unless it counts as closed.
+    is(&go(gap(46, 54), 0.0, 0.0), 45, 50, B);
+    let mended = go(gap(46, 54), 0.0, 16.0);
+    is(&mended, 45, 50, CLEAR);
+    is(&mended, 80, 45, CLEAR);
+    is(&mended, 37, 50, B);
+
+    // Where all is painted only the shapes in it are left to follow.
+    let two = || vec![paint("a", &[(RED, rect(0, 0, 80, 100)), (GREEN, rect(80, 0, 160, 100))])];
+    let (outer, shapes) = (go(two(), 0.0, 12.0), go(two(), 2.0, 12.0));
+    is(&outer, 80, 50, [0.0, 1.0, 0.0, 1.0]);
+    assert!(near(shapes.at(80, 50), B, 0.02) || near(shapes.at(79, 50), B, 0.02), "{:?}", shapes.at(80, 50));
+    is(&shapes, 70, 50, R);
+    is(&shapes, 90, 50, [0.0, 1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn pictures_without_anything_see_through_mask_by_brightness() {
+    let go = |mask: Node| {
+        let mut n = Node::new(Kind::Flat, [0.0; 2]);
+        n.set_colour("colour", [0.0, 0.0, 1.0]);
+        let mut p = setup(n, vec![paint("a", &[(RED, rect(0, 0, 160, 100))])]);
+        let look = p.look_mut(p.looks[0].id).unwrap();
+        let (flat, mask) = (look.nodes[0].id, look.add(mask));
+        assert!(look.connect(mask, flat, 1));
+        at_frame(&p, 0)
+    };
+    let colour = |a: f32, opacity: f32| {
+        let mut n = Node::new(Kind::Colour, [0.0; 2]);
+        n.set_colour("a", [a; 3]);
+        n.set_number("a_opacity", opacity);
+        n
+    };
+    is(&go(colour(0.0, 100.0)), 80, 50, R);
+    is(&go(colour(1.0, 100.0)), 80, 50, B);
+    is(&go(colour(0.5, 100.0)), 80, 50, [0.5, 0.0, 0.5, 1.0]);
+    // As soon as one can see through it, that is what counts.
+    is(&go(colour(0.0, 50.0)), 80, 50, [0.5, 0.0, 0.5, 1.0]);
+    let mut n = colour(0.0, 100.0);
+    n.set_number("type", 1.0);
+    n.set_number("angle", 0.0);
+    n.set_colour("b", [1.0; 3]);
+    let fade = go(n);
+    assert!(fade.at(3, 50)[2] < 0.1 && fade.at(156, 50)[2] > 0.9);
+    // Also a file, and after something has been done to it.
+    let mut n = Node::new(Kind::Picture, [0.0; 2]);
+    n.set("files", Value::Pictures(vec![small_picture()]));
+    let p = go(n);
+    assert!((p.at(30, 50)[2] - 0.299).abs() < 0.03 && (p.at(130, 50)[2] - 0.114).abs() < 0.03, "{:?}", p.at(30, 50));
+    let mut n = Node::new(Kind::Noise, [0.0; 2]);
+    n.set_number("solid", 1.0);
+    n.set_number("amount", 0.0);
+    is(&go(n), 80, 50, R);
+}
+
+#[test]
+fn new_looks_have_the_paper_in_them() {
+    let mut p = Project::new("p", W as u32, H as u32, 24.0);
+    p.background = Some([255; 3]);
+    let id = p.groups[1].id;
+    p.shot_mut(0).layers = block(RED).into_iter().map(Arc::new).collect();
+    p.shot_mut(0).layer_mut(0).group = Some(id);
+    let mut look = Look::for_shot("x", &p.shots[0]);
+    let mut n = Node::new(Kind::Vignette, [0.0; 2]);
+    n.set_number("strength", 100.0);
+    n.set_number("open", 20.0);
+    let (last, out) = (look.input(look.output().unwrap().id, 0).unwrap().from, look.output().unwrap().id);
+    let dark = look.add(n);
+    look.connect(last, dark, 0);
+    look.connect(dark, out, 0);
+    p.shot_mut(0).look = Some(look.id);
+    p.looks.push(Arc::new(look));
+    let pic = picture(&Scene::new(&p, &p.shots[0], 0)).unwrap();
+    assert!(pic.at(1, 1)[0] < 0.3, "the corners of the paper are dark: {:?}", pic.at(1, 1));
+    assert!(pic.at(80, 50)[0] > 0.8 && pic.at(80, 50)[1] == 0.0);
+}
+
+#[test]
+fn nodes_say_why_they_do_nothing() {
+    let full = || vec![paint("a", &[(RED, rect(0, 0, 160, 100))])];
+    let said = |kind: Kind, layers: Vec<Layer>, f: &dyn Fn(&mut Node)| {
+        let (p, id) = paper_project(kind, layers, f);
+        let all = hints(&p, &p.shots[0], 0, None);
+        all.into_iter().find(|h| h.0 == id).map_or("", |h| h.1).to_owned()
+    };
+    let has = |text: String, word: &str| assert!(text.contains(word), "“{text}” has no “{word}”");
+    has(said(Kind::Outline, full(), &|_| {}), "Shapes in the picture");
+    has(said(Kind::Rim, full(), &|_| {}), "no edge");
+    has(said(Kind::Flat, full(), &|_| {}), "one colour");
+    has(said(Kind::Glow, block([90, 0, 0, 255]), &|_| {}), "bright");
+    has(said(Kind::Displace, full(), &|_| {}), "Map");
+    has(said(Kind::LightWrap, full(), &|_| {}), "Background");
+    for (kind, layers) in [(Kind::Outline, block(RED)), (Kind::Rim, block(RED)), (Kind::Glow, block(WHITE))] {
+        assert_eq!(said(kind, layers, &|_| {}), "", "{kind:?} works");
+    }
+    assert_eq!(said(Kind::Outline, full(), &|n| n.set_number("follow", 2.0)), "");
+    // Nobody has to be told what they did on purpose.
+    assert_eq!(said(Kind::Adjust, full(), &|_| {}), "");
+    assert_eq!(said(Kind::Outline, full(), &|n| n.muted = true), "");
+
+    // Looks from before the paper was a node of its own.
+    let (mut p, id) = paper_project(Kind::Vignette, block(RED), |_| {});
+    let first = p.looks[0].nodes[0].id;
+    assert_eq!(hints(&p, &p.shots[0], 0, None), []);
+    p.look_mut(p.looks[0].id).unwrap().node_mut(first).unwrap().set_number("paper", 0.0);
+    let all = hints(&p, &p.shots[0], 0, None);
+    assert!(all.len() == 1 && all[0].0 == id && all[0].1.contains("Paper"), "{all:?}");
+
+    // A mask with nothing in it.
+    let look = p.look_mut(p.looks[0].id).unwrap();
+    let empty = look.add(Node::layers(Source::Layer("gone".into()), [0.0; 2]));
+    look.connect(empty, id, 1);
+    let all = hints(&p, &p.shots[0], 0, None);
+    assert!(all.len() == 1 && all[0].1.contains("mask is empty"), "{all:?}");
+}
+
+#[test]
+fn a_depth_picture_is_used_once_it_is_connected() {
+    let mut l = Look::empty("l");
+    let depth = l.add(Node::new(Kind::Noise, [0.0; 2]));
+    let focus = l.add(Node::new(Kind::Focus, [0.0; 2]));
+    assert!(l.join(depth, focus, 2));
+    assert_eq!(l.node(focus).unwrap().value("type"), Some(&Value::Number(Keyed::new(0.0))), "that was the mask");
+    assert!(l.join(depth, focus, 1));
+    assert_eq!(l.node(focus).unwrap().value("type"), Some(&Value::Number(Keyed::new(2.0))));
+}
+
+#[test]
+fn sockets_of_groups_say_where_they_lead() {
+    let mut p = setup(Node::new(Kind::Blur, [0.0; 2]), block(RED));
+    let (look, blur) = (p.looks[0].id, p.looks[0].nodes[0].id);
+    let id = p.make_node_group(look, &[blur], "Soft").unwrap();
+    let n = p.looks[0].node(id).unwrap();
+    let text = group::about(n, &p.node_groups, 0);
+    assert_eq!(text, "Goes to Blur inside. What gets blurred");
+    assert_eq!(group::about(&Node::new(Kind::Blur, [0.0; 2]), &p.node_groups, 0), "What gets blurred");
 }

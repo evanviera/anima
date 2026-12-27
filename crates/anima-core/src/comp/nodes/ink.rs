@@ -7,6 +7,7 @@ use super::shape::{distances, ramp_to};
 use super::{luma_scaled, Ctx};
 use crate::geom::IRect;
 use crate::pic::{blur, blur_reach, straight, with_alpha, Pic, CLEAR};
+use rayon::prelude::*;
 use std::f32::consts::TAU;
 
 /// A pattern as heights: ink runs into the lowest places first.
@@ -204,22 +205,20 @@ pub fn posterise(c: &Ctx, src: &Pic) -> Pic {
 
 pub fn outline_needs(c: &Ctx) -> IRect {
     let far = c.px("width") * (1.0 + c.part("rough")) + c.px("soft") + 3.0;
-    c.rect.inflate(far.min(1e6) as i32)
+    // What is inside of a shape only shows with all of it.
+    let r = if c.choice("follow") == 0 { c.rect.union(&c.scene.rect()) } else { c.rect };
+    r.inflate(far.min(1e6) as i32)
 }
 
 pub fn outline(c: &Ctx, src: &Pic) -> Pic {
     let (w, h) = (src.width(), src.rect.height() as usize);
-    let place = c.choice("place");
     let (width, soft) = (c.px("width"), c.px("soft"));
     let only = c.choice("show") == 1;
     if w == 0 || h == 0 || width <= 0.0 {
         return if only { Pic::new(c.rect) } else { src.cropped(c.rect) };
     }
     let colour = c.colour("colour");
-    // On both sides each gets a half.
-    let (out, into) = [(width, 0.0), (0.0, width), (width / 2.0, width / 2.0)][place.min(2)];
-    let outer = (out > 0.0).then(|| distances(w, h, |i| src.px[i][3] >= 0.5));
-    let inner = (into > 0.0).then(|| distances(w, h, |i| src.px[i][3] < 0.5));
+    let line = |a: f32| [colour[0] * a, colour[1] * a, colour[2] * a, a];
     let rough = c.part("rough");
     let step = (c.scene.frame / c.number("hold").round().max(1.0) as u32) as f32 * 5.37 + 0.5;
     let seed = c.number("seed").round() as u32;
@@ -233,12 +232,40 @@ pub fn outline(c: &Ctx, src: &Pic) -> Pic {
             + 0.5 * smooth(x as f32 / long * 2.3, y as f32 / long * 2.3, step, seed + 1);
         (1.0 + n * 1.3 * rough).max(0.0)
     };
+    let index = |x: i32, y: i32| (y - src.rect.y0) as usize * w + (x - src.rect.x0) as usize;
+
+    if c.choice("follow") == 2 {
+        let near = distances(w, h, {
+            let edges = edges(c, src);
+            move |i| edges[i]
+        });
+        return Pic::from_fn(c.rect, |x, y| {
+            if !src.rect.contains(x, y) {
+                return CLEAR;
+            }
+            let i = index(x, y);
+            let far = near[i].1 == u32::MAX;
+            let a = if far { 0.0 } else { ramp_to(near[i].0.sqrt(), width / 2.0 * hand(x, y), soft) };
+            let new = line(a);
+            let keep = if only { 0.0 } else { 1.0 - a };
+            std::array::from_fn(|c| src.px[i][c] * keep + new[c])
+        });
+    }
+
+    // On both sides each gets a half.
+    let (out, into) = [(width, 0.0), (0.0, width), (width / 2.0, width / 2.0)][c.choice("place").min(2)];
+    let shape: Vec<f32> = match c.choice("follow") {
+        0 => filled(src, c.px("gap") / 2.0),
+        _ => src.px.par_iter().map(|p| p[3]).collect(),
+    };
+    let outer = (out > 0.0).then(|| distances(w, h, |i| shape[i] >= 0.5));
+    let inner = (into > 0.0).then(|| distances(w, h, |i| shape[i] < 0.5));
     Pic::from_fn(c.rect, |x, y| {
         if !src.rect.contains(x, y) {
             return CLEAR;
         }
-        let i = (y - src.rect.y0) as usize * w + (x - src.rect.x0) as usize;
-        let p = src.px[i];
+        let i = index(x, y);
+        let (p, full) = (src.px[i], shape[i]);
         let press = hand(x, y);
         // The edge of a pixel that is only partly painted lies further in.
         let reach = |all: &[(f32, u32)], painted: bool| {
@@ -246,18 +273,141 @@ pub fn outline(c: &Ctx, src: &Pic) -> Pic {
             if at == u32::MAX {
                 return f32::MAX;
             }
-            let a = src.px[at as usize][3];
+            let a = shape[at as usize];
             d.sqrt() + if painted { 1.0 - a } else { a } - 0.5
         };
-        let behind = outer.as_ref().map_or(0.0, |o| ramp_to(reach(o, true), out * press, soft));
-        let over = inner.as_ref().map_or(0.0, |o| ramp_to(reach(o, false), into * press, soft)) * p[3];
-        let line = |a: f32| [colour[0] * a, colour[1] * a, colour[2] * a, a];
+        let behind = outer.as_ref().map_or(0.0, |o| ramp_to(reach(o, true), out * press, soft)) * (1.0 - full);
+        let over = inner.as_ref().map_or(0.0, |o| ramp_to(reach(o, false), into * press, soft));
         if only {
-            return line((behind * (1.0 - p[3])).max(over));
+            return line(behind.max(over * full));
         }
-        let behind = line(behind * (1.0 - p[3]));
-        let over_line = line(over);
-        let keep = if p[3] > 0.0 { 1.0 - over / p[3] } else { 1.0 };
-        std::array::from_fn(|c| (p[c] * keep + over_line[c] + behind[c]).min(1.0))
+        let (behind, over_line) = (line(behind), line(over * full));
+        std::array::from_fn(|c| (p[c] * (1.0 - over) + over_line[c] + behind[c]).min(1.0))
     })
+}
+
+/// How much of each pixel belongs to the shape as a whole: what is painted, and
+/// what that encloses. Lines that end within twice `gap` of each other enclose
+/// something as well.
+fn filled(src: &Pic, gap: f32) -> Vec<f32> {
+    let (w, h) = (src.width(), src.rect.height() as usize);
+    // Thin lines are faint in a small picture, and still hold.
+    let painted = |i: usize| src.px[i][3] >= 0.1;
+    let to_paint = distances(w, h, painted);
+    let blocked: Vec<bool> = to_paint.par_iter().map(|d| d.1 != u32::MAX && d.0 <= gap * gap).collect();
+    let around = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+    };
+    // From the corners. The sides will not do: somebody who is cut off by the
+    // frame is not hollow.
+    let mut todo: Vec<usize> = [0, w - 1, (h - 1) * w, h * w - 1].into_iter().filter(|i| !blocked[*i]).collect();
+    if todo.is_empty() {
+        let sides = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1]));
+        todo = sides.filter(|i| !blocked[*i]).collect();
+    }
+    let mut outside = vec![false; w * h];
+    todo.iter().for_each(|i| outside[*i] = true);
+    while let Some(i) = todo.pop() {
+        for n in around(i).into_iter().flatten().filter(|n| !blocked[*n]) {
+            if !std::mem::replace(&mut outside[n], true) {
+                todo.push(n);
+            }
+        }
+    }
+    // Up to the paint again. What cannot be reached from there lies either in a
+    // corner of the shape, or inside.
+    let to_outside = distances(w, h, |i| outside[i]);
+    let open = |i: usize| to_outside[i].1 != u32::MAX && to_outside[i].0.sqrt() <= gap + 0.75;
+    let mut hole = vec![false; w * h];
+    let mut seen = vec![false; w * h];
+    let mut part = Vec::new();
+    for start in 0..w * h {
+        if seen[start] || painted(start) || open(start) {
+            continue;
+        }
+        seen[start] = true;
+        part.clear();
+        part.push(start);
+        let (mut at, mut inside, mut touches) = (0, false, false);
+        while at < part.len() {
+            let i = part[at];
+            at += 1;
+            inside |= !blocked[i];
+            for n in around(i).into_iter().flatten().filter(|n| !painted(*n)) {
+                if open(n) {
+                    touches = true;
+                } else if !std::mem::replace(&mut seen[n], true) {
+                    part.push(n);
+                }
+            }
+        }
+        if inside || !touches {
+            part.iter().for_each(|i| hole[*i] = true);
+        }
+    }
+    // The soft side of a line that faces the inside is inside.
+    let full = |i: usize| {
+        let a = src.px[i][3];
+        if hole[i] {
+            return 1.0;
+        }
+        if a >= 1.0 || !painted(i) {
+            return a;
+        }
+        let (x, y) = (i % w, i / w);
+        let (mut inside, mut outside) = (false, false);
+        for y in y.saturating_sub(1)..(y + 2).min(h) {
+            for n in (x.saturating_sub(1)..(x + 2).min(w)).map(|x| y * w + x) {
+                inside |= hole[n];
+                outside |= !hole[n] && !painted(n);
+            }
+        }
+        if inside && !outside {
+            1.0
+        } else {
+            a
+        }
+    };
+    (0..w * h).into_par_iter().map(full).collect()
+}
+
+/// Where one colour meets another: in the middle of each change, one pixel
+/// wide.
+fn edges(c: &Ctx, src: &Pic) -> Vec<bool> {
+    let (w, h) = (src.width() as i32, src.rect.height());
+    // Fine grain and the threads of paper are no shapes.
+    let sigma = (1.2 * c.scene.scale).max(0.6);
+    let even = blur(src, sigma, sigma);
+    // As far apart in a preview as in the real thing, so that a slow change
+    // stays one.
+    let by = (2.0 * c.scene.scale).round().max(1.0) as i32;
+    let least = 0.02 + 0.6 * (1.0 - c.part("detail")).powi(2);
+    let at = |x: i32, y: i32| even.px[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let slopes: Vec<(f32, f32, f32)> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (l, r, u, d) = (at(x - by, y), at(x + by, y), at(x, y - by), at(x, y + by));
+            let each = (0..4).map(|k| (r[k] - l[k], d[k] - u[k])).map(|(a, b)| (a.hypot(b), a, b));
+            each.max_by(|a, b| a.0.total_cmp(&b.0)).expect("there are four")
+        })
+        .collect();
+    let steep = |x: i32, y: i32| slopes[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize].0;
+    (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (s, dx, dy) = slopes[i as usize];
+            if s < least {
+                return false;
+            }
+            // The steepest of its neighbours up and down the slope. Always the
+            // same way round: where red ends and green begins, one falls while
+            // the other rises.
+            let (x, y) = (i % w, i / w);
+            let (dx, dy) = ((dx / s).round() as i32, (dy / s).round() as i32);
+            let (dx, dy) = if (dx, dy) < (0, 0) { (-dx, -dy) } else { (dx, dy) };
+            s >= steep(x - dx, y - dy) && s > steep(x + dx, y + dy)
+        })
+        .collect()
 }

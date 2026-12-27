@@ -58,6 +58,9 @@ fn matters(node: &Node, key: &str, frame: i32) -> bool {
         (Kind::Distort, "hold") => is("type") == 2,
         (Kind::Halftone, "ink") => is("mode") < 2,
         (Kind::Halftone, "paper") => is("mode") != 1,
+        (Kind::Outline, "place") => is("follow") < 2,
+        (Kind::Outline, "gap") => is("follow") == 0,
+        (Kind::Outline, "detail") => is("follow") == 2,
         (Kind::Outline, "hold" | "seed") => is("rough") > 0,
         (Kind::Painterly, "hold" | "seed") => is("marks") > 0,
         (Kind::OldFilm, "size") => is("dust") > 0,
@@ -306,6 +309,8 @@ fn source(app: &App, ui: &mut Ui, line: Rect, param: &Param, now: &Source) -> Op
     let text = match now {
         Source::Shot => "The whole shot".to_owned(),
         Source::Rest => "Layers without a group".to_owned(),
+        // The node with the paper that new looks have.
+        Source::Group(0) => "Nothing but the paper".to_owned(),
         Source::Group(id) => app.project.group(*id).map_or("A group that is gone".into(), |g| g.name.clone()),
         Source::Layer(name) => format!("Layer {name}"),
     };

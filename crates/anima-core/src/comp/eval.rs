@@ -73,7 +73,7 @@ impl<'a> Scene<'a> {
     pub fn seconds(&self) -> f32 {
         self.frame as f32 / self.project.fps
     }
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
     pub fn paper_rgba(&self) -> [f32; 4] {
@@ -289,6 +289,8 @@ struct Part {
     rect: IRect,
     /// What of it can end up in the picture. The rest only has an influence.
     seen: IRect,
+    /// Something that needs it goes by what is painted: see [`nodes::paper`].
+    apart: bool,
     /// Same number, same result.
     stamp: u64,
 }
@@ -296,7 +298,7 @@ struct Part {
 impl Part {
     /// `scene` is the one of its moment.
     fn ctx<'a>(&self, scene: &'a Scene<'a>, look: &'a Look) -> Ctx<'a> {
-        Ctx { node: &look.nodes[self.spot.node], scene, rect: self.rect, seen: self.seen }
+        Ctx { node: &look.nodes[self.spot.node], scene, rect: self.rect, seen: self.seen, apart: self.apart }
     }
 }
 
@@ -304,7 +306,7 @@ const NOTHING: IRect = IRect::new(0, 0, 0, 0);
 
 /// The node whose result arrives over a link from `id`, past muted nodes and
 /// bends.
-fn source_of(look: &Look, mut id: u64) -> Option<usize> {
+pub(super) fn source_of(look: &Look, mut id: u64) -> Option<usize> {
     for _ in 0..look.nodes.len() + 1 {
         let at = look.nodes.iter().position(|n| n.id == id)?;
         let n = &look.nodes[at];
@@ -359,7 +361,8 @@ fn parts(scene: &Scene, look: &Look, target: usize) -> Vec<Part> {
     let mut open: HashMap<Spot, Way> = HashMap::new();
     let times = |s: &Spot| {
         let scene = s.scene(scene);
-        nodes::times(&Ctx { node: &look.nodes[s.node], scene: &scene, rect: NOTHING, seen: NOTHING }, look)
+        let node = &look.nodes[s.node];
+        nodes::times(&Ctx { node, scene: &scene, rect: NOTHING, seen: NOTHING, apart: false }, look)
     };
     let sources = |s: Spot, full: bool| -> Way {
         let now = (s.frame, f32::from_bits(s.off));
@@ -391,7 +394,7 @@ fn parts(scene: &Scene, look: &Look, target: usize) -> Vec<Part> {
             todo.pop();
             let inputs = from.iter().map(|i| done.get(&(*i)?).copied()).collect();
             done.insert(at, out.len());
-            out.push(Part { spot: at, inputs, of: *of, rect: NOTHING, seen: NOTHING, stamp: 0 });
+            out.push(Part { spot: at, inputs, of: *of, rect: NOTHING, seen: NOTHING, apart: false, stamp: 0 });
             continue;
         }
         let way = sources(at, open.len() > MANY);
@@ -404,21 +407,30 @@ fn parts(scene: &Scene, look: &Look, target: usize) -> Vec<Part> {
 }
 
 /// Works out what each part has to deliver and gives it its number.
-fn prepare(scene: &Scene, look: &Look, parts: &mut [Part]) {
+/// `apart` is for a result that names its paper instead of having it in it.
+fn prepare(scene: &Scene, look: &Look, parts: &mut [Part], apart: bool) {
     if let Some(last) = parts.last_mut() {
-        (last.rect, last.seen) = (scene.rect(), scene.rect());
+        (last.rect, last.seen, last.apart) = (scene.rect(), scene.rect(), apart);
     }
     for i in (0..parts.len()).rev() {
         let scene = parts[i].spot.scene(scene);
         let ctx = parts[i].ctx(&scene, look);
         let plain = if parts[i].spot.step.is_some() { 0 } else { ctx.node.kind.spec().inputs.len() };
-        for (socket, from) in parts[i].inputs.clone().into_iter().enumerate() {
-            if let Some(from) = from {
+        let inputs = parts[i].inputs.clone();
+        let linked = |socket: usize| inputs.get(socket).is_some_and(|f| f.is_some());
+        for (socket, from) in inputs.iter().enumerate() {
+            if let Some(from) = *from {
                 let ask = socket < plain;
+                let apart = match ask {
+                    true => nodes::paper::way(&ctx, socket, &linked).asks(ctx.apart),
+                    // Copies are of what is painted, everything else is as wanted.
+                    false => ctx.apart || ctx.node.kind == Kind::Echo,
+                };
                 let need = if ask { nodes::needs(&ctx, socket) } else { ctx.rect };
                 let seen = if ask { nodes::seen(&ctx, socket) } else { ctx.seen };
                 parts[from].rect = scene.afford(parts[from].rect.union(&need));
                 parts[from].seen = parts[from].seen.union(&seen);
+                parts[from].apart |= apart;
             }
         }
     }
@@ -428,7 +440,7 @@ fn prepare(scene: &Scene, look: &Look, parts: &mut [Part]) {
         let scene = parts[i].spot.scene(scene);
         let ctx = parts[i].ctx(&scene, look);
         let mut h = DefaultHasher::new();
-        (ctx.node.kind, ctx.rect, ctx.seen.intersect(&ctx.rect), scene.size()).hash(&mut h);
+        (ctx.node.kind, ctx.rect, ctx.seen.intersect(&ctx.rect), ctx.apart, scene.size()).hash(&mut h);
         ctx.hash_values(&mut h);
         match parts[i].spot.step {
             // How far away it is decides about its strength.
@@ -449,7 +461,7 @@ fn prepare(scene: &Scene, look: &Look, parts: &mut [Part]) {
 }
 
 /// The look and the place of the node to show, if there is anything to do.
-fn target<'a>(scene: &Scene<'a>) -> Option<(Cow<'a, Look>, usize)> {
+pub(super) fn target<'a>(scene: &Scene<'a>) -> Option<(Cow<'a, Look>, usize)> {
     let look = group::whole(scene.project, scene.shot)?;
     let id = match scene.node.filter(|n| look.node(*n).is_some()) {
         Some(n) => n,
@@ -469,7 +481,7 @@ pub fn stamp(scene: &Scene) -> u64 {
     match target(scene) {
         Some((look, at)) => {
             let mut parts = parts(scene, &look, at);
-            prepare(scene, &look, &mut parts);
+            prepare(scene, &look, &mut parts, false);
             parts.last().map(|p| p.stamp).hash(&mut h);
         }
         None => scene.layers_stamp(&Source::Shot, true, true).hash(&mut h),
@@ -482,8 +494,22 @@ pub fn picture(scene: &Scene) -> Option<Pic> {
     let Some((look, at)) = target(scene) else {
         return (!scene.cancelled()).then(|| scene.layers(&Source::Shot, true, true, scene.rect(), scene.rect()));
     };
-    let mut parts = parts(scene, &look, at);
-    prepare(scene, &look, &mut parts);
+    let last = result(scene, &look, at, false)?;
+    let paper = scene.paper_rgba();
+    let last = Arc::try_unwrap(last).unwrap_or_else(|p| (*p).clone());
+    if paper[3] == 0.0 {
+        return Some(last.map(limited));
+    }
+    Some(last.map(|p| {
+        let (p, k) = (limited(p), 1.0 - p[3]);
+        std::array::from_fn(|i| p[i] + paper[i] * k)
+    }))
+}
+
+/// What a node makes, as it goes into others.
+pub(super) fn result(scene: &Scene, look: &Look, at: usize, apart: bool) -> Option<Arc<Pic>> {
+    let mut parts = parts(scene, look, at);
+    prepare(scene, look, &mut parts, apart);
 
     // What is needed, starting from the end: nothing beyond what is known.
     let mut ready: Vec<Option<Arc<Pic>>> = vec![None; parts.len()];
@@ -514,7 +540,7 @@ pub fn picture(scene: &Scene) -> Option<Pic> {
             }
         }
         let now = part.spot.scene(scene);
-        let ctx = part.ctx(&now, &look);
+        let ctx = part.ctx(&now, look);
         let pic = Arc::new(if part.spot.step.is_some() { gather(&ctx, part.of, inputs) } else { run(&ctx, inputs) });
         // What is only a step on the way will not be asked for again.
         if let Some(m) = scene.memo.filter(|_| part.spot.step.is_none() && now.off == 0.0) {
@@ -525,39 +551,42 @@ pub fn picture(scene: &Scene) -> Option<Pic> {
     if scene.cancelled() {
         return None;
     }
-    let last = ready.pop()??;
-    let paper = scene.paper_rgba();
-    let last = Arc::try_unwrap(last).unwrap_or_else(|p| (*p).clone());
-    if paper[3] == 0.0 {
-        return Some(last.map(limited));
-    }
-    Some(last.map(|p| {
-        let (p, k) = (limited(p), 1.0 - p[3]);
-        std::array::from_fn(|i| p[i] + paper[i] * k)
-    }))
+    ready.pop()?
 }
 
 /// One step of putting several moments together.
 fn gather(ctx: &Ctx, (at, n): (Moment, usize), mut inputs: Vec<Option<Arc<Pic>>>) -> Pic {
     let before = inputs[0].take().map(|p| Arc::try_unwrap(p).unwrap_or_else(|p| (*p).clone()));
-    nodes::gather(ctx, at, n, before, inputs[1].as_deref())
+    let mut pic = inputs[1].take();
+    if !ctx.apart {
+        pic = pic.map(nodes::paper::together);
+    }
+    // Copies have no paper of their own.
+    let paper = pic.as_ref().and_then(|p| p.paper).filter(|_| ctx.node.kind != Kind::Echo);
+    let mut out = nodes::gather(ctx, at, n, before, pic.as_deref());
+    out.paper = paper;
+    out
 }
 
-/// A node with the fading that many of them have in common.
 fn run(ctx: &Ctx, inputs: Vec<Option<Arc<Pic>>>) -> Pic {
     if ctx.rect.is_empty() {
         return Pic::new(ctx.rect);
     }
+    nodes::paper::around(ctx, inputs, faded)
+}
+
+/// A node with the fading that many of them have in common.
+fn faded(ctx: &Ctx, inputs: &[Option<Arc<Pic>>]) -> Pic {
     let spec = ctx.node.kind.spec();
     if !spec.fades {
-        return nodes::run(ctx, &inputs);
+        return nodes::run(ctx, inputs);
     }
     let Some(before) = inputs[0].clone() else { return Pic::new(ctx.rect) };
     let (strength, mask) = (ctx.part("strength"), inputs[spec.inputs.len() - 1].clone());
     if strength <= 0.0 {
         return before.cropped(ctx.rect);
     }
-    let after = nodes::run(ctx, &inputs);
+    let after = nodes::run(ctx, inputs);
     if strength >= 1.0 && mask.is_none() {
         return after;
     }

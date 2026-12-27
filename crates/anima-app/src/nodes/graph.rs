@@ -618,7 +618,9 @@ fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: 
             let at = *at + vec2(11.0, 0.0);
             let linked = look.input(n.id, *i).is_some();
             let color = if linked { theme::TEXT } else { theme::DIM };
-            p.text(at, Align2::LEFT_CENTER, *name, FontId::proportional(11.5), color);
+            let text = p.text(at, Align2::LEFT_CENTER, *name, FontId::proportional(11.5), color);
+            let r = ui.interact(text.expand2(vec2(4.0, 2.0)), Id::unique(("about", n.id, *i)), Sense::hover());
+            explain(r, name, || group::about(n, &groups, *i));
         }
         if let (Some(o), true) = (place.output, sockets.is_empty()) {
             let at = o - vec2(11.0, 0.0);
@@ -658,8 +660,12 @@ fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: 
             _ => Color32::from_rgb(214, 190, 84),
         };
         p.circle(at, if hot { 6.0 } else { 4.5 }, color, Stroke::new(1.0, theme::LINE));
-        if let (End::To(_, i), true) = (end, n.folded) {
-            s.clone().on_hover_text(sockets.iter().find(|s| s.0 == i).map_or("", |s| s.1));
+        match end {
+            End::To(_, i) => {
+                let name = sockets.iter().find(|s| s.0 == i).map_or("", |s| s.1);
+                explain(s.clone(), if name.is_empty() { "Picture" } else { name }, || group::about(n, &groups, i))
+            }
+            End::From(_) => explain(s.clone(), "What comes out", || n.kind.spec().output.to_owned()),
         }
         if s.drag_started_by(PointerButton::Primary) {
             app.nodes.drag_id += 1;
@@ -733,6 +739,15 @@ fn show_dot(app: &mut App, ui: &Ui, look: &Look, n: &Node, this: &group::Shown, 
     }
 }
 
+/// Help for something that is pointed at: what it is called, and what it does.
+fn explain(r: egui::Response, name: &str, tip: impl FnOnce() -> String) {
+    r.on_hover_ui(|ui| {
+        ui.set_max_width(300.0);
+        ui.label(egui::RichText::new(name).strong());
+        ui.label(tip());
+    });
+}
+
 fn title(app: &mut App, ui: &mut Ui, n: &Node, head: Rect, viewed: bool) {
     let p = ui.painter().clone();
     let groups = app.project.node_groups.clone();
@@ -753,10 +768,22 @@ fn title(app: &mut App, ui: &mut Ui, n: &Node, head: Rect, viewed: bool) {
         app.edit_look("Fold node", 0, |l| l.node_mut(id).into_iter().for_each(|n| n.folded = !n.folded));
     }
     let right = if n.folded { head.left() + WIDTH * 0.8 } else { head.right() };
-    let text = Rect::from_min_max(pos2(head.left() + 23.0, head.top()), pos2(right - 26.0, head.bottom()));
+    let hint = app.nodes.hints.of(app.nodes.whole_id(id)).filter(|_| !n.muted);
+    let end = right - if hint.is_some() { 44.0 } else { 26.0 };
+    let text = Rect::from_min_max(pos2(head.left() + 23.0, head.top()), pos2(end, head.bottom()));
+    if let Some(hint) = hint {
+        let at = square(right - 34.0);
+        p.circle_filled(at.center(), 6.5, Color32::from_rgb(235, 180, 60));
+        p.text(at.center(), Align2::CENTER_CENTER, "!", FontId::proportional(11.5), Color32::from_rgb(40, 30, 10));
+        let r = ui.interact(at, Id::unique(("hint", id)), Sense::hover());
+        r.on_hover_ui(|ui| {
+            ui.set_max_width(300.0);
+            ui.label(hint);
+        });
+    }
     if !name_field(app, ui, id, text.shrink2(vec2(0.0, 3.0)), "Rename node") {
         let r = ui.interact(text, Id::unique(("title", id)), Sense::hover());
-        r.on_hover_text(n.kind.spec().tip);
+        explain(r, n.kind.spec().name, || n.kind.spec().tip.to_owned());
         let clip = p.with_clip_rect(text.intersect(p.clip_rect()));
         let color = if n.muted { theme::DIM } else { Color32::WHITE };
         clip.text(text.left_center(), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color);
@@ -891,7 +918,7 @@ fn gesture(
                         (End::From(f), End::To(t, i)) | (End::To(t, i), End::From(f)) => (f, (t, i)),
                         _ => return,
                     };
-                    let ok = app.edit_look("Connect", app.nodes.key(), |l| l.connect(from, to.0, to.1));
+                    let ok = app.edit_look("Connect", app.nodes.key(), |l| l.join(from, to.0, to.1));
                     if ok == Some(false) {
                         app.toast("That would go round in circles");
                     }

@@ -41,7 +41,7 @@ Everything listed below is done.
 | Node | What it is for | Counterpart |
 |---|---|---|
 | **Halftone** | Screentone dots and lines, by brightness | Photoshop Color Halftone |
-| **Outline** | A line around a character, outside, inside or on both sides | AE Stroke |
+| **Outline** | A line around a character, outside, inside or on both sides, or along the shapes in a finished picture | AE Stroke, Blender Freestyle |
 | **Painterly** | Turns photos and 3D renders into brushwork, to go with drawn characters | Blender Kuwahara |
 | **Posterise** | Few steps of brightness, with soft or hard edges | Blender Posterize |
 | **Film grain** | Fifteen stocks, from 65 mm to a camcorder. Each has its own size, clumps, colours and place in shadows and lights | Blender Sensor Noise and Film Grain, AE Add Grain |
@@ -66,6 +66,8 @@ Everything listed below is done.
 - **A look for the whole film,** on top of those of the shots, for the grade, the grain and the bars.
 - **LUTs** (`.cube` and Hald pictures), to match what an editor or colourist uses. Those for log footage do not fit drawings.
 - **Points on the canvas** for places and sizes, instead of numbers only.
+- **Paper apart from paint.** The paper covers the whole frame, so that an outline or a rim light would find no edge, and everything white would glow. Nodes that go by what is painted or by what gives light get the picture without it, and it goes back under the result. New looks have the paper in a node of its own.
+- **Help in place.** Nodes, sockets and values say what they are for when pointed at. A node that changes nothing where it stands has a sign that says why.
 - **Light brighter than white.** Only the *Lamps* node makes it, so that older projects look as before. Colour nodes, moves and grain pass it on. Print, paint and screens do not. What is seen in the end keeps its hue: a yellow lamp stays yellow.
 
 ## What we leave out

@@ -22,13 +22,15 @@ pub mod table;
 
 pub use eval::{final_px, picture, stamp, Memo, Scene};
 pub use group::{Dial, Use};
-pub use kinds::{Family, Kind, Param, Spec, Unit, What, SPECS};
+pub use kinds::{Family, Input, Kind, Param, Spec, Unit, What, SPECS};
+pub use nodes::hints::hints;
 pub use nodes::{curve_at, gradient_at};
 
 use crate::blend::BlendMode;
 use crate::doc::{new_id, Project, Shot};
 use crate::image::Px;
 use crate::keyed::{Ease, Key, Keyed};
+use rayon::prelude::*;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// What a "Layers" node shows.
@@ -84,6 +86,12 @@ impl File {
             0 => Err("this is not a picture that Anima can read".into()),
             _ => Ok(file),
         }
+    }
+
+    /// Whether there is nothing see-through in it.
+    pub fn is_solid(&self) -> bool {
+        let pixels = self.pixels();
+        !pixels.2.is_empty() && pixels.2.par_iter().all(|p| p[3] == 255)
     }
 
     /// The pixels, or a picture without any if the file cannot be read.
@@ -340,6 +348,13 @@ impl Node {
         n.set("source", Value::Source(source));
         n
     }
+    /// A "Layers" node with the paper and nothing on it: there is no such group.
+    pub fn paper(pos: [f32; 2]) -> Node {
+        let mut n = Node::layers(Source::Group(0), pos);
+        n.set_number("paper", 1.0);
+        n.name = "Paper".into();
+        n
+    }
     pub fn title(&self) -> &str {
         if self.name.is_empty() {
             self.kind.spec().name
@@ -425,6 +440,9 @@ pub struct Look {
     pub dials: Vec<Dial>,
 }
 
+/// What an outline followed when it was all there was: all that is painted.
+pub(crate) const OLD_OUTLINE: f32 = 1.0;
+
 /// Space from one node to the next in new looks.
 const STEP: [f32; 2] = [230.0, 150.0];
 
@@ -443,8 +461,10 @@ impl Look {
         l
     }
 
-    /// One branch for every group in the shot, put together again in the order
-    /// of the layers. Looks like the shot without a look.
+    /// The paper, and one branch for every group in the shot, put together again
+    /// in the order of the layers. Looks like the shot without a look. With the
+    /// paper by itself each branch is only what is painted, while what comes
+    /// after them reaches all of the frame.
     pub fn for_shot(name: impl Into<String>, shot: &Shot) -> Look {
         let mut sources: Vec<Source> = Vec::new();
         for i in (0..shot.layers.len()).filter(|i| !shot.layers[*i].folder && shot.shown(*i)) {
@@ -459,8 +479,10 @@ impl Look {
         let mut l = Look::empty(name);
         let mut below = None;
         let mut column = 1.0;
-        for (i, s) in sources.into_iter().enumerate() {
-            let node = l.add(Node::layers(s, [0.0, i as f32 * STEP[1]]));
+        let paper = std::iter::once(Node::paper([0.0; 2]));
+        let sources = sources.into_iter().enumerate().map(|(i, s)| Node::layers(s, [0.0, (i + 1) as f32 * STEP[1]]));
+        for (i, n) in paper.chain(sources).enumerate() {
+            let node = l.add(n);
             below = Some(match below {
                 None => node,
                 Some(b) => {
@@ -565,6 +587,16 @@ impl Look {
         self.links.retain(|l| !(l.to == to && l.input == input));
         self.links.push(Link { from, to, input });
         true
+    }
+
+    /// [`Look::connect`] by hand: a depth picture is there to be used.
+    pub fn join(&mut self, from: u64, to: u64, input: usize) -> bool {
+        let done = self.connect(from, to, input);
+        if let Some(n) = self.node_mut(to).filter(|n| done && input == 1 && matches!(n.kind, Kind::Focus | Kind::Haze))
+        {
+            n.set_number("type", 2.0);
+        }
+        done
     }
 
     /// Removes nodes and frames. With `mend`, what went into a removed node
@@ -699,7 +731,12 @@ impl Look {
     pub(crate) fn has_new_easing(&self) -> bool {
         self.values(&[]).any(|v| v.key_frames().iter().any(|f| v.ease_at(*f).is_some_and(Ease::is_new)))
     }
-    /// Whether there are nodes or values that came with version 8 of the files.
+    /// Whether there are values that came with version 10 of the files.
+    pub(crate) fn has_new_outline(&self) -> bool {
+        let old = Value::Number(Keyed::new(OLD_OUTLINE));
+        self.nodes.iter().any(|n| n.kind == Kind::Outline && n.value("follow") != Some(&old))
+    }
+    /// Whether there are nodes or values that came with version 9 of the files.
     /// Older versions of the program would leave them out.
     pub(crate) fn has_new_nodes(&self) -> bool {
         self.nodes.iter().any(|n| {

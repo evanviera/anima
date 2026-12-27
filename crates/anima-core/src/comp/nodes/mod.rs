@@ -7,10 +7,12 @@ mod brush;
 mod camera;
 mod color;
 mod flare;
+pub mod hints;
 mod ink;
 mod lens;
 mod light;
 mod noise;
+pub mod paper;
 mod shape;
 mod source;
 mod stock;
@@ -39,6 +41,8 @@ pub struct Ctx<'a> {
     pub rect: IRect,
     /// The part of that which can end up in the picture.
     pub seen: IRect,
+    /// Paper is to be left out of the result and only named. See [`paper`].
+    pub apart: bool,
 }
 
 impl Ctx<'_> {
@@ -216,10 +220,7 @@ pub fn stamp(c: &Ctx) -> u64 {
 pub fn run(c: &Ctx, inputs: Inputs) -> Pic {
     let first = || inputs.first().cloned().flatten();
     match c.node.kind {
-        Kind::Layers => {
-            let Some(Value::Source(s)) = c.node.value("source") else { return Pic::new(c.rect) };
-            return c.scene.layers(s, c.is_on("paper"), c.is_on("camera"), c.rect, c.seen);
-        }
+        Kind::Layers => return paper::layers(c),
         Kind::Picture => return go_on(source::picture(c), c.seen, None),
         Kind::Colour => return source::colour(c),
         Kind::Noise => return source::clouds(c),

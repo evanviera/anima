@@ -215,19 +215,23 @@ impl Preview {
         }
     }
 
-    fn start(&mut self, project: &Arc<Project>, want: Want, ctx: &egui::Context) {
-        let pool = self.pool.get_or_insert_with(|| {
+    /// Where pictures are worked out.
+    pub fn pool(&mut self) -> &rayon::ThreadPool {
+        self.pool.get_or_insert_with(|| {
             // One core stays free for drawing.
             let n = std::thread::available_parallelism().map_or(2, |n| n.get());
             let name = |i| format!("final picture {i}");
             rayon::ThreadPoolBuilder::new().num_threads((n - 1).max(1)).thread_name(name).build().expect("threads")
-        });
+        })
+    }
+
+    fn start(&mut self, project: &Arc<Project>, want: Want, ctx: &egui::Context) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running = Some(Run { want, cancel: cancel.clone() });
         self.ids += 1;
         let (id, node, tx, ctx) = (self.ids, self.node, self.tx.clone(), ctx.clone());
         let (project, memo) = (project.clone(), self.memo.clone());
-        pool.spawn(move || {
+        self.pool().spawn(move || {
             let began = Instant::now();
             let s = Scene {
                 scale: want.scale,

@@ -6,6 +6,7 @@ pub mod dropper;
 mod graph;
 mod groups;
 pub mod handles;
+mod hints;
 mod library;
 mod looks;
 mod values;
@@ -126,6 +127,7 @@ pub struct Nodes {
     /// how the canvas was shown.
     kept: bool,
     view: Option<View>,
+    hints: hints::Hints,
 }
 
 impl Default for Nodes {
@@ -150,6 +152,7 @@ impl Default for Nodes {
             clipboard: None,
             kept: false,
             view: None,
+            hints: Default::default(),
         }
     }
 }
@@ -306,10 +309,10 @@ impl App {
         self.edit_look(&label, key, |l| {
             l.add(node);
             match link {
-                Some(End::From(f)) => drop(first.map(|i| l.connect(f, id, i))),
+                Some(End::From(f)) => drop(first.map(|i| l.join(f, id, i))),
                 Some(End::To(t, i)) => {
                     l.node_mut(id).expect("just added").pos[0] -= graph::WIDTH;
-                    l.connect(id, t, i);
+                    l.join(id, t, i);
                 }
                 None => {}
             }
@@ -587,6 +590,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let pointer = ui.input(|i| i.pointer.latest_pos());
         app.nodes.hovered = pointer.is_some_and(|p| area.contains(p) && on_top(p)) && app.dialog.is_none();
         if app.look().is_some() {
+            app.update_hints(ui.ctx());
             graph::show(app, ui, area);
         } else {
             nothing(app, ui, area);
