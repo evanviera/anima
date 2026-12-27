@@ -6,8 +6,9 @@ use crate::app::App;
 use crate::commands::{Cmd, Place};
 use crate::keys::Keymap;
 use crate::theme;
+use anima_core::camera::Camera;
 use anima_core::keyed::Ease;
-use anima_core::motion::{Beyond, Channel, Curve, Handles, Key, Motion};
+use anima_core::motion::{Beyond, Channel, Curve, Handles, Key, Motion, Side};
 use egui::{pos2, vec2, Align2, FontId, Id, Popup, Pos2, Rect, Sense, Shape, Stroke, Ui};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -222,14 +223,11 @@ impl App {
         };
         self.graph.boxing = false;
         match act {
-            Act::Interpolation if self.has_graph_keys() => ask(self, Ask::Ease),
-            Act::Handles if self.graph.on_camera() => {
-                let key = Cmd::Curve(Act::Interpolation).key_or_name(ctx);
-                self.toast(format!("The camera has no handles. {key} chooses how it goes on to the next key"));
+            Act::Interpolation | Act::Handles if self.graph_targets().is_empty() => {
+                self.toast("The curve in hand has no keys yet");
             }
-            Act::Handles if self.has_graph_keys() => ask(self, Ask::Handles),
-            Act::Interpolation | Act::Handles => {}
-            Act::Beyond if self.graph.on_camera() => self.toast("The camera stays where its first and last keys are"),
+            Act::Interpolation => ask(self, Ask::Ease),
+            Act::Handles => ask(self, Ask::Handles),
             Act::Beyond if self.looped().is_empty() => self.toast("There are no keys yet"),
             Act::Beyond => ask(self, Ask::Beyond),
             Act::Move => self.take_keys(ctx, How::Move),
@@ -295,12 +293,17 @@ impl App {
         let (now, m) = (self.cursor.frame as i32, self.graph_motion());
         let mut list: Vec<Channel> = self.graph.order().filter(|c| m.curve(*c).is_keyed()).collect();
         if list.is_empty() {
-            list.push(self.graph.active);
+            match self.graph.on_camera() {
+                // The first key of a camera is for all of it.
+                true => list = Camera::CHANNELS.to_vec(),
+                false => list.push(self.graph.active),
+            }
         }
         let homes: Vec<Spot> = list.iter().map(|c| (*c, m.curve(*c).home(now))).collect();
-        if self.graph.on_camera() {
-            self.key_camera(now);
-            self.graph.selected = self.graph.order().map(|c| (c, now)).collect();
+        if self.graph.on_camera() && !m.is_keyed() {
+            let pose = self.pose();
+            self.edit_shot("Camera key", |s, _| s.camera.add_key(now, pose));
+            self.graph.selected = homes;
             return;
         }
         self.edit_graph("Add keys", 0, |m| list.iter().for_each(|c| super::key_on(m.curve_mut(*c), now)));
@@ -449,11 +452,20 @@ impl App {
     }
 
     pub(super) fn set_graph_ease(&mut self, e: Ease) {
-        self.edit_graph_keys("Easing", |c, f| c.set_ease(f, e));
+        let list = self.graph_targets();
+        self.edit_graph_keys("Interpolation", &list, |c, f| c.set_ease(f, e));
+        let m = self.graph_motion();
+        let last = |s: &Spot| m.curve(s.0).keys().last().is_some_and(|k| k.frame == s.1);
+        if !list.is_empty() && list.iter().all(last) {
+            self.toast(
+                "That is for the way to the next key, and nothing comes after this one. Select the key before it",
+            );
+        }
     }
 
     pub(super) fn set_graph_handles(&mut self, h: Handles) {
-        self.edit_graph_keys("Kind of handles", |c, f| c.set_handles(f, h));
+        let list = self.graph_targets();
+        self.edit_graph_keys("Kind of handles", &list, |c, f| c.set_handles(f, h));
     }
 
     pub(super) fn set_beyond(&mut self, b: Beyond) {
@@ -488,7 +500,7 @@ pub(super) fn common<T: PartialEq>(mut list: impl Iterator<Item = T>) -> Option<
 }
 
 /// What an easing does, from 0 to 1.
-fn ease_sketch(e: Ease) -> Vec<(f32, f32)> {
+pub(super) fn ease_sketch(e: Ease) -> Vec<(f32, f32)> {
     match e {
         Ease::Hold => vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
         e => (0..=24).map(|i| i as f32 / 24.0).map(|t| (t, e.apply(t))).collect(),
@@ -511,10 +523,10 @@ fn handle_sketch(h: Handles) -> Vec<(f32, f32)> {
     let mut c = Curve::with_keys(0.0, [Key::new(0, 0.0), Key::new(10, 0.8), Key::new(20, 0.3)]);
     c.set_handles(10, h);
     if h == Handles::Free {
-        c.set_handle(10, anima_core::motion::Side::Left, (-4.0, 0.3), false);
-        c.set_handle(10, anima_core::motion::Side::Right, (4.0, 0.3), false);
+        c.set_handle(10, Side::Left, (-4.0, 0.3), false);
+        c.set_handle(10, Side::Right, (4.0, 0.3), false);
     } else if h == Handles::Joined {
-        c.set_handle(10, anima_core::motion::Side::Right, (4.0, 0.25), true);
+        c.set_handle(10, Side::Right, (4.0, 0.25), true);
     }
     (0..=40).map(|i| i as f32 * 0.5).map(|t| (t / 20.0, c.at(t).clamp(-0.2, 1.2))).collect()
 }
@@ -541,9 +553,25 @@ fn choice(ui: &mut Ui, n: Option<usize>, label: &str, on: bool, sketch: &[(f32, 
 
 /// Choices for how something gets to its next key.
 pub fn ease_choices(ui: &mut Ui, now: Option<Ease>, numbers: bool) -> Option<Ease> {
+    choose_ease(ui, &Ease::ALL, Ease::label, now, numbers)
+}
+
+/// The same for what can be shaped with handles in the graph.
+pub fn curve_choices(ui: &mut Ui, now: Option<Ease>, numbers: bool) -> Option<Ease> {
+    choose_ease(ui, &Ease::ALL, Ease::curve_label, now, numbers)
+}
+
+pub(super) fn choose_ease(
+    ui: &mut Ui,
+    list: &[Ease],
+    label: fn(Ease) -> &'static str,
+    now: Option<Ease>,
+    numbers: bool,
+) -> Option<Ease> {
     let mut out = None;
-    for (i, e) in Ease::ALL.into_iter().enumerate() {
-        if choice(ui, numbers.then_some(i + 1), e.label(), now == Some(e), &ease_sketch(e)).clicked() {
+    for (i, &e) in list.iter().enumerate() {
+        let r = choice(ui, numbers.then_some(i + 1), label(e), now == Some(e), &ease_sketch(e));
+        if r.on_hover_text(e.about()).clicked() {
             out = Some(e);
             ui.close();
         }
@@ -576,17 +604,24 @@ pub fn beyond_choices(ui: &mut Ui, now: Option<Beyond>, numbers: bool) -> Option
 }
 
 impl App {
-    /// How the selected keys go on. None if they differ.
+    /// How the keys that a choice is about go on. None if they differ.
     pub(super) fn graph_ease(&self) -> Option<Ease> {
-        let m = self.graph_motion();
-        common(self.graph.selected.iter().filter_map(|(c, f)| m.curve(*c).key_at(*f)).map(|k| k.ease))
+        let (m, list) = (self.graph_motion(), self.graph_targets());
+        // The last key of a curve goes nowhere, so it only counts by itself.
+        let last = |s: &Spot| m.curve(s.0).keys().last().is_some_and(|k| k.frame == s.1);
+        let any = !list.iter().all(last);
+        let list = list.iter().filter(|s| !any || !last(s));
+        common(list.filter_map(|(c, f)| m.curve(*c).key_at(*f)).map(|k| k.ease))
     }
 
+    /// What kind of handles they have. None if they differ, or have none.
     pub(super) fn graph_handles(&self) -> Option<Handles> {
         let m = self.graph_motion();
-        common(self.graph.selected.iter().filter_map(|(c, f)| {
+        common(self.graph_targets().iter().filter_map(|(c, f)| {
             let curve = m.curve(*c);
-            Some(curve.handles(curve.keys().iter().position(|k| k.frame == *f)?))
+            let i = curve.keys().iter().position(|k| k.frame == *f)?;
+            let any = [Side::Left, Side::Right].into_iter().any(|s| curve.handle(i, s).is_some());
+            any.then(|| curve.handles(i))
         }))
     }
 }
@@ -618,7 +653,7 @@ pub(super) fn ask(app: &mut App, ui: &Ui) {
         match what {
             Ask::Ease => {
                 ui.weak("On the way to the next key");
-                if let Some(e) = ease_choices(ui, app.graph_ease(), true) {
+                if let Some(e) = curve_choices(ui, app.graph_ease(), true) {
                     app.set_graph_ease(e);
                 }
             }

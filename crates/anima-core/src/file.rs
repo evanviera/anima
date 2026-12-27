@@ -10,7 +10,7 @@
 //! damages the previous version.
 
 use crate::blend::BlendMode;
-use crate::camera::{Camera, Pose};
+use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, File, Kind, Look, Node, Source, Value};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
@@ -31,9 +31,10 @@ const MAGIC: &[u8; 8] = b"ANIMA\x01\r\n";
 const HEADER: u64 = 24;
 /// 1: the first one. 2: sound, and layers that colour in lines. 3: cameras,
 /// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
-/// on beyond its keys, kinds of handles and more ways to ease. Files that do not
-/// use these are still written in the oldest version that can hold them.
-const VERSION: u32 = 6;
+/// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
+/// by curves. Files that do not use these are still written in the oldest version
+/// that can hold them.
+const VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -293,7 +294,7 @@ fn needs_new_curves(p: &Project) -> bool {
     layers.flat_map(|l| Channel::ALL.map(|c| l.motion.curve(c))).any(|c| {
         let new = |k: &motion::Key| k.ease.is_new() || k.grip != Grip::Joined;
         !is_usual(&(c.before, c.after)) || c.keys().iter().any(new)
-    }) || p.shots.iter().any(|s| odd(&s.camera))
+    }) || p.shots.iter().any(|s| s.camera.whole().is_some_and(odd))
         || p.looks.iter().any(|l| l.has_new_easing())
         || strips.into_iter().any(|s| odd(&s.view) || odd(&s.opacity) || odd(&s.volume))
 }
@@ -305,48 +306,78 @@ fn motion_out(m: &Motion) -> Option<MotionDto> {
         return None;
     }
     let used = |c: &Channel| *m.curve(*c) != Curve::new(c.still());
-    let curve = |c: Channel| {
-        let curve = m.curve(c);
-        let keys = curve.keys().iter().map(|k| (k.frame, k.value, k.ease, k.left, k.right)).collect();
-        let grips = curve.keys().iter().filter(|k| !is_usual(&k.grip)).map(|k| (k.frame, k.grip)).collect();
-        let (before, after) = (curve.before, curve.after);
-        (c.id().to_owned(), CurveDto { value: curve.value, keys, before, after, grips })
-    };
+    let curve = |c: Channel| (c.id().to_owned(), curve_out(m.curve(c)));
     Some(MotionDto { pivot: m.pivot, curves: Channel::ALL.into_iter().filter(used).map(curve).collect() })
 }
 
+fn curve_out(c: &Curve) -> CurveDto {
+    CurveDto {
+        value: c.value,
+        keys: c.keys().iter().map(|k| (k.frame, k.value, k.ease, k.left, k.right)).collect(),
+        before: c.before,
+        after: c.after,
+        grips: c.keys().iter().filter(|k| !is_usual(&k.grip)).map(|k| (k.frame, k.grip)).collect(),
+    }
+}
+
+/// Whether numbers are such that one can go on with them.
+fn is_point(p: (f32, f32)) -> bool {
+    p.0.is_finite() && p.1.is_finite() && p.0.abs() < 1e7 && p.1.abs() < 1e7
+}
+
 fn motion_in(d: MotionDto) -> Motion {
-    let limit = 2 * MAX_FRAME as i32;
-    let point = |p: (f32, f32)| p.0.is_finite() && p.1.is_finite() && p.0.abs() < 1e7 && p.1.abs() < 1e7;
-    let mut out = Motion::around(d.pivot.filter(|p| point(*p)));
+    let mut out = Motion::around(d.pivot.filter(|p| is_point(*p)));
     for (name, curve) in d.curves {
         let Some(c) = Channel::from_id(&name) else { continue };
-        let grips: HashMap<i32, Grip> = curve.grips.into_iter().take(MAX_KEYS).collect();
-        let ok = curve.keys.into_iter().filter(|k| (-limit..=limit).contains(&k.0)).take(MAX_KEYS);
-        let keys = ok.map(|(frame, v, ease, left, right)| motion::Key {
-            frame,
-            value: c.sane(v),
-            ease,
-            left: left.filter(|h| point(*h) && h.0 <= 0.0),
-            right: right.filter(|h| point(*h) && h.0 >= 0.0),
-            grip: grips.get(&frame).copied().unwrap_or_default(),
-        });
-        let mut new = Curve::with_keys(c.sane(curve.value), keys);
-        (new.before, new.after) = (curve.before, curve.after);
-        *out.curve_mut(c) = new;
+        *out.curve_mut(c) = curve_in(curve, |v| c.sane(v));
     }
     out
 }
 
-fn camera_out(c: &Camera) -> KeyedDto<PoseDto> {
-    keyed_out(c, |p| {
+fn curve_in(d: CurveDto, sane: impl Fn(f32) -> f32) -> Curve {
+    let limit = 2 * MAX_FRAME as i32;
+    let grips: HashMap<i32, Grip> = d.grips.into_iter().take(MAX_KEYS).collect();
+    let ok = d.keys.into_iter().filter(|k| (-limit..=limit).contains(&k.0)).take(MAX_KEYS);
+    let keys = ok.map(|(frame, v, ease, left, right)| motion::Key {
+        frame,
+        value: sane(v),
+        ease,
+        left: left.filter(|h| is_point(*h) && h.0 <= 0.0),
+        right: right.filter(|h| is_point(*h) && h.0 >= 0.0),
+        grip: grips.get(&frame).copied().unwrap_or_default(),
+    });
+    let mut out = Curve::with_keys(sane(d.value), keys);
+    (out.before, out.after) = (d.before, d.after);
+    out
+}
+
+fn view_out(v: &View) -> KeyedDto<PoseDto> {
+    keyed_out(v, |p| {
         let p = p.sane();
         [p.x, p.y, p.zoom, p.turn]
     })
 }
 
-fn camera_in(d: KeyedDto<PoseDto>) -> Camera {
+fn view_in(d: KeyedDto<PoseDto>) -> View {
     keyed_in(d, |[x, y, zoom, turn]| Pose { x, y, zoom, turn }.sane())
+}
+
+/// What the curves of a camera are called in a file.
+const CAMERA: [(&str, Channel); 4] =
+    [("x", Channel::X), ("y", Channel::Y), ("zoom", Channel::ScaleX), ("turn", Channel::Turn)];
+
+fn camera_out(c: &Camera) -> BTreeMap<String, CurveDto> {
+    let m = c.curves();
+    CAMERA.into_iter().map(|(name, c)| (name.to_owned(), curve_out(m.curve(c)))).collect()
+}
+
+fn camera_in(d: BTreeMap<String, CurveDto>) -> Camera {
+    let mut m = Motion::default();
+    for (name, curve) in d {
+        let Some((_, c)) = CAMERA.into_iter().find(|c| c.0 == name) else { continue };
+        *m.curve_mut(c) = curve_in(curve, |v| Pose::default().with(c, v).sane().get(c));
+    }
+    Camera::from_curves(&m)
 }
 
 /// The files that a project makes use of, in the order they are written.
@@ -419,7 +450,7 @@ impl<'a> Files<'a> {
             off: !s.on,
             link: s.link.map(|l| place(links, |o| *o == l, || l)),
             tag: s.tag,
-            view: (s.view != Camera::default()).then(|| camera_out(&s.view)),
+            view: (s.view != View::default()).then(|| view_out(&s.view)),
             opacity: number(&s.opacity),
             blend: s.blend,
             bare: !s.paper,
@@ -500,7 +531,7 @@ impl Read {
             on: !s.off,
             link: s.link.map(|l| *links.entry(l).or_insert_with(crate::doc::new_id)),
             tag: s.tag,
-            view: s.view.map(camera_in).unwrap_or_default(),
+            view: s.view.map(view_in).unwrap_or_default(),
             opacity: number(s.opacity, 1.0),
             blend: s.blend,
             paper: !s.bare,
@@ -648,6 +679,9 @@ struct ShotDto {
     sounds: Vec<SoundDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera: Option<KeyedDto<PoseDto>>,
+    /// Instead of that, if it goes by curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_curves: Option<BTreeMap<String, CurveDto>>,
     /// By place in the list of looks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     look: Option<u32>,
@@ -798,7 +832,8 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
             name: s.name.clone(),
             marks: s.marks,
             sounds: files.sounds(&s.sounds),
-            camera: (s.camera != Camera::default()).then(|| camera_out(&s.camera)),
+            camera: s.camera.whole().filter(|v| **v != View::default()).map(view_out),
+            camera_curves: s.camera.whole().is_none().then(|| camera_out(&s.camera)),
             look: s.look.and_then(|id| project.looks.iter().position(|l| l.id == id)).map(|i| i as u32),
             layers: s
                 .layers
@@ -894,6 +929,7 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
+            _ if project.shots.iter().any(|s| s.camera.whole().is_none()) => 7,
             _ if needs_new_curves(project) => 6,
             _ if moving => 5,
             _ if !cuts.is_empty() || !media.is_empty() => 4,
@@ -1016,7 +1052,10 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
         let mut shot = Shot::new(s.name);
         shot.marks = s.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
         shot.sounds = sounds(s.sounds)?;
-        shot.camera = s.camera.map(camera_in).unwrap_or_default();
+        shot.camera = match s.camera_curves {
+            Some(curves) => camera_in(curves),
+            None => s.camera.map(|v| view_in(v).into()).unwrap_or_default(),
+        };
         shot.look = s.look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
         let mut layers = Vec::new();
         let mut colored = Vec::new();
@@ -1271,6 +1310,30 @@ mod tests {
         let m = motion_in(MotionDto { pivot: Some((f32::NAN, 0.0)), curves: curves.into() });
         assert_eq!((m.pivot, m.curve(Channel::ScaleX).keys()), (None, &[motion::Key::new(3, 1.0)][..]));
         assert_eq!(m.pose(0), motion::Pose::default());
+    }
+
+    #[test]
+    fn a_camera_keeps_its_curves() {
+        let mut p = project();
+        let c = &mut p.shot_mut(0).camera;
+        c.add_key(-4, Pose::default());
+        c.add_key(20, Pose { x: 90.0, y: -4.0, zoom: 2.0, turn: 15.0 });
+        assert!(version(&p, "camera-whole") < 6, "older versions of the program can still open it");
+        let mut m = p.shots[0].camera.curves();
+        m.curve_mut(Channel::X).set_handle(20, motion::Side::Left, (-9.0, 30.0), false);
+        m.curve_mut(Channel::Turn).set_handles(-4, motion::Handles::Straight);
+        m.curve_mut(Channel::ScaleX).after = Beyond::Mirror;
+        m.curve_mut(Channel::Y).clear_keys(0);
+        p.shot_mut(0).camera = Camera::from_curves(&m);
+        assert_eq!(version(&p, "camera-curves"), 7);
+        let back = parse(&bytes(&p, "camera-curves")).unwrap();
+        assert!(back.shots[0].camera == p.shots[0].camera && back.shots[0].camera.whole().is_none());
+        // Nonsense does no harm.
+        let key = (3, f32::NAN, Ease::Smooth, None, Some((-2.0, 0.0)));
+        let curves = [("zoom", vec![key]), ("what", Vec::new())];
+        let curves = curves.map(|(n, keys)| (n.to_owned(), CurveDto { value: 0.0, keys, ..Default::default() }));
+        assert_eq!(camera_in(curves.into()).at(5), Pose::default());
+        assert_eq!(camera_in(BTreeMap::new()), Camera::default());
     }
 
     /// Uses everything version 3 has.

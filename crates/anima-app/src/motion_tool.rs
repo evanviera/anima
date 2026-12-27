@@ -4,7 +4,7 @@
 use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
 use crate::dialogs::{self, Dialog, Outcome};
-use crate::graph::ease_choices;
+use crate::graph::curve_choices;
 use crate::theme::{self, Icon};
 use crate::timing::plural;
 use crate::transform_tool::{self, Placement, Rig};
@@ -620,8 +620,8 @@ pub fn key_buttons(app: &mut App, ui: &mut Ui) {
     let mut new = None;
     egui::ComboBox::from_id_salt("motion-ease")
         .width(116.0)
-        .selected_text(same.map_or("Different", |e| e.label()))
-        .show_ui(ui, |ui| new = ease_choices(ui, same, false))
+        .selected_text(same.map_or("Different", |e| e.curve_label()))
+        .show_ui(ui, |ui| new = curve_choices(ui, same, false))
         .response
         .on_hover_text("How the layer goes from this key to the next. The graph has more to say about it.");
     if let Some(e) = new {

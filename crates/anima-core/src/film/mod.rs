@@ -22,7 +22,7 @@ pub use picture::{final_px, Moment};
 pub use title::{Align, Title};
 
 use crate::blend::BlendMode;
-use crate::camera::Camera;
+use crate::camera::View;
 use crate::comp::File;
 use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::keyed::Keyed;
@@ -105,7 +105,7 @@ pub struct Strip {
 
     /// The part of the picture that fills the frame. Its keys, like all keys
     /// here, count from the start of the strip.
-    pub view: Camera,
+    pub view: View,
     pub opacity: Keyed<f32>,
     pub blend: BlendMode,
     /// Shots only: with the paper, or see-through where nothing is painted.
@@ -139,7 +139,7 @@ impl Strip {
             on: true,
             link: None,
             tag: 0,
-            view: Camera::default(),
+            view: View::default(),
             opacity: Keyed::new(1.0),
             blend: BlendMode::Normal,
             paper: true,
@@ -547,6 +547,36 @@ impl Cut {
             }
         }
         out
+    }
+
+    /// The frames of a shot that are used, from the ins to the outs of its
+    /// clips. In order, and each frame only once.
+    pub fn parts_of(&self, shot: &crate::Shot) -> Vec<Range<u32>> {
+        let len = shot.len();
+        let mut all: Vec<Range<u32>> = self
+            .uses(shot.id)
+            .into_iter()
+            .map(|u| u.range.start..u.range.end.min(len))
+            .filter(|r| !r.is_empty())
+            .collect();
+        all.sort_by_key(|r| r.start);
+        let mut out: Vec<Range<u32>> = Vec::new();
+        for r in all {
+            match out.last_mut().filter(|o| r.start <= o.end) {
+                Some(o) => o.end = o.end.max(r.end),
+                None => out.push(r),
+            }
+        }
+        out
+    }
+
+    /// The clip that a stretch of a shot is seen in: the one `wanted`, or else
+    /// the first.
+    pub fn strip_with(&self, shot: u64, frames: &Range<u32>, wanted: Option<u64>) -> Option<&Arc<Strip>> {
+        let uses = self.uses(shot).into_iter();
+        let there = uses.filter(|u| u.range.start < frames.end && frames.start < u.range.end);
+        let strips = there.filter_map(|u| self.strip(u.strip));
+        strips.min_by_key(|s| (Some(s.id) != wanted, s.start))
     }
 
     /// Where a shot is seen first.

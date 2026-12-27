@@ -236,6 +236,10 @@ pub struct Prefs {
     pub structure: Structure,
     pub loop_playback: bool,
     pub play_project: bool,
+    /// Playing a shot leaves out what the edit does not use of it.
+    pub play_edit: bool,
+    /// How dark it is outside of the frame of the camera, up to black.
+    pub passepartout: f32,
     /// Hear the sound while dragging the playhead.
     pub scrub_sound: bool,
     pub show_shots: bool,
@@ -247,6 +251,9 @@ pub struct Prefs {
     pub ai: bool,
     pub updates: crate::update::UpdatePrefs,
 }
+
+/// How dark it is outside of the frame until somebody changes that.
+pub const PASSEPARTOUT: f32 = 0.5;
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -273,6 +280,8 @@ impl Default for Prefs {
             structure: Structure::Follow,
             loop_playback: true,
             play_project: false,
+            play_edit: true,
+            passepartout: PASSEPARTOUT,
             scrub_sound: true,
             show_shots: true,
             autosave: 3.0,

@@ -1088,7 +1088,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     app.follow_layer();
     let m = app.canvas.matrix(ppp);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::CANVAS);
+    // Nothing is left of what is around the paper either.
+    let dark = if app.camera_in_use() { app.passepartout() } else { 0.0 };
+    painter.rect_filled(rect, 0.0, theme::CANVAS.lerp_to_gamma(Color32::BLACK, dark));
     // Screen pixels per pixel of the paper, and of the frame.
     let zoom = m.det().abs().sqrt() * ppp;
     let overlay = app.overlay(&ctx, zoom / pose.zoom);
@@ -1201,7 +1203,9 @@ fn view_uniform(
     let frame_zoom = zoom / pose.zoom;
     let size = finished.map_or([w, h], |f| [f.width as f32, f.height as f32]);
     let final_zoom = frame_zoom * w / size[0];
-    let around = theme::CANVAS.to_normalized_gamma_f32();
+    let [r, g, b, _] = theme::CANVAS.to_normalized_gamma_f32();
+    // Without a camera in use there is only the edge of the paper.
+    let around = if endless { [0.0, 0.0, 0.0, app.passepartout()] } else { [r, g, b, 0.55] };
     ViewUniform {
         row0: [m.a * sx, m.c * sx, m.e * sx + ox, 0.0],
         row1: [m.b * sy, m.d * sy, m.f * sy + oy, 0.0],
@@ -1213,7 +1217,7 @@ fn view_uniform(
         area: gpu::corners(job.area),
         inner: gpu::corners(if endless { job.area } else { canvas }),
         paper: job.paper,
-        around: [around[0], around[1], around[2], 0.55],
+        around,
         zoom,
         frame_size: [w * frame_zoom, h * frame_zoom],
         final_size: size,
@@ -1223,18 +1227,40 @@ fn view_uniform(
     }
 }
 
-/// Where the buttons in the corner of the canvas are.
-fn corner_rects(app: &App, rect: Rect) -> [Rect; 2] {
-    let size = vec2(30.0, 30.0);
-    let at = |i: f32| Rect::from_min_size(rect.right_bottom() - vec2(40.0 + 34.0 * i, 40.0), size);
+/// Where the buttons in the corner of the canvas are, and the slider beside
+/// them.
+fn corner_rects(app: &App, rect: Rect) -> [Rect; 3] {
+    let at =
+        |right: f32, wide: f32| Rect::from_min_size(rect.right_bottom() - vec2(right + wide, 40.0), vec2(wide, 30.0));
     let none = Rect::NOTHING;
-    [if app.final_is_plain() { none } else { at(0.0) }, if app.camera_in_use() { at(1.0) } else { none }]
+    let camera = app.camera_in_use();
+    [
+        if app.final_is_plain() { none } else { at(10.0, 30.0) },
+        if camera { at(44.0, 30.0) } else { none },
+        if camera && rect.width() > 420.0 { at(78.0, SHADE) } else { none },
+    ]
+}
+
+/// How wide the slider for the passepartout is.
+const SHADE: f32 = 132.0;
+
+/// The passepartout for a place on its slider. The ends are easy to hit.
+fn shade_at(slider: Rect, x: f32) -> f32 {
+    let v = (x - slider.left() - 6.0) / (slider.width() - 12.0);
+    (v * 100.0).round().clamp(0.0, 100.0) / 100.0
+}
+
+impl App {
+    /// How dark it is outside of the frame of the camera: 1 is black.
+    pub fn passepartout(&self) -> f32 {
+        self.prefs.passepartout.clamp(0.0, 1.0)
+    }
 }
 
 /// Buttons over the canvas: the finished picture as long as it is held, and
 /// the view through the camera. Returns where the canvas does not listen.
 fn corner_buttons(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> Rect {
-    let [peek, look] = corner_rects(app, rect);
+    let [peek, look, shade] = corner_rects(app, rect);
     app.preview.button = false;
     if peek.is_positive() {
         let r = ui.interact(peek, egui::Id::unique("peek"), egui::Sense::click_and_drag());
@@ -1247,16 +1273,43 @@ fn corner_buttons(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> Rect {
             app.run(Cmd::LookThrough, ui.ctx());
         }
     }
-    if peek.is_positive() || look.is_positive() {
-        peek.union(look)
-    } else {
-        Rect::NOTHING
+    if shade.is_positive() {
+        let r = ui.interact(shade, egui::Id::unique("passepartout"), egui::Sense::click_and_drag());
+        if let Some(p) = r.interact_pointer_pos().filter(|_| r.is_pointer_button_down_on() || r.clicked()) {
+            app.prefs.passepartout = shade_at(shade, p.x);
+        }
+        if r.double_clicked() {
+            app.prefs.passepartout = crate::prefs::PASSEPARTOUT;
+        }
+        r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(PASSEPARTOUT);
     }
+    [peek, look, shade].into_iter().filter(|r| r.is_positive()).fold(Rect::NOTHING, |all, r| all.union(r))
 }
 
+pub const PASSEPARTOUT: &str = "How dark it is outside of the camera's frame. All the way up it is black, and nothing \
+                                out there can be seen. Double-click for the usual.";
+
 fn paint_corner_buttons(app: &App, ui: &egui::Ui, rect: Rect) {
-    let [peek, look] = corner_rects(app, rect);
+    let [peek, look, shade] = corner_rects(app, rect);
     let p = ui.painter_at(rect);
+    if shade.is_positive() {
+        let v = app.passepartout();
+        p.rect_filled(shade, 5.0, theme::PANEL.gamma_multiply(0.92));
+        let track = shade.shrink(3.0);
+        let full = track.with_max_x(track.left() + track.width() * v);
+        p.rect_filled(full, 3.0, theme::ACCENT_DIM);
+        if ui.rect_contains_pointer(shade) {
+            p.rect_stroke(shade, 5.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+        }
+        // A frame with the dark around it.
+        let icon = Rect::from_center_size(track.left_center() + vec2(14.0, 0.0), vec2(18.0, 14.0));
+        p.rect_filled(icon, 2.0, Color32::from_gray(170).lerp_to_gamma(Color32::BLACK, v));
+        p.rect_filled(icon.shrink(4.0), 0.0, Color32::from_gray(230));
+        let font = egui::FontId::proportional(11.5);
+        p.text(icon.right_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, "Outside", font.clone(), theme::TEXT);
+        let text = format!("{:.0} %", v * 100.0);
+        p.text(track.right_center() - vec2(5.0, 0.0), egui::Align2::RIGHT_CENTER, text, font, theme::TEXT);
+    }
     for (r, icon, on) in [(peek, Icon::Final, app.final_on()), (look, Icon::Camera, app.canvas.look_through)] {
         if r.is_positive() {
             let hovered = ui.rect_contains_pointer(r);
@@ -1434,6 +1487,19 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect, finished: bool) {
         let r = Rect::from_min_size(r.right_top() + vec2(6.0, 0.0), galley.size() + vec2(14.0, 6.0));
         painter.rect_filled(r, 4.0, if finished { theme::ACCENT } else { theme::ACCENT.gamma_multiply(0.6) });
         painter.galley(r.min + vec2(7.0, 3.0), galley, Color32::BLACK);
+    }
+}
+
+#[cfg(test)]
+mod shade_tests {
+    use super::*;
+
+    #[test]
+    fn the_passepartout_goes_all_the_way_to_black() {
+        let slider = Rect::from_min_size(pos2(100.0, 10.0), vec2(SHADE, 30.0));
+        assert_eq!([slider.left(), slider.center().x, slider.right()].map(|x| shade_at(slider, x)), [0.0, 0.5, 1.0]);
+        assert_eq!((shade_at(slider, 90.0), shade_at(slider, slider.right() - 5.0)), (0.0, 1.0));
+        assert_eq!(theme::CANVAS.lerp_to_gamma(Color32::BLACK, 1.0), Color32::BLACK);
     }
 }
 

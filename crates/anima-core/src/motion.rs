@@ -109,13 +109,13 @@ impl Handles {
     pub const ALL: [Handles; 5] = [Handles::Auto, Handles::Joined, Handles::Free, Handles::Straight, Handles::Level];
 
     pub fn label(self) -> &'static str {
-        ["Automatic", "Joined", "Free", "Straight", "Level"][self as usize]
+        ["Automatic", "Aligned", "Free", "Vector", "Flat"][self as usize]
     }
     pub fn about(self) -> &'static str {
         match self {
             Handles::Auto => "The curve finds its way through the key by itself",
-            Handles::Joined => "Both sides of the key bend together",
-            Handles::Free => "Both sides of the key bend on their own",
+            Handles::Joined => "The handles of a key stay in line, each as long as you like",
+            Handles::Free => "Both handles go wherever you drag them",
             Handles::Straight => "Straight to the next key and from the last one, with a corner here",
             Handles::Level => "The curve comes to rest at the key",
         }
@@ -455,16 +455,11 @@ impl Curve {
         list.iter().map(|k| k.frame).collect()
     }
 
-    /// Chooses how a key goes on to the next one.
+    /// Chooses how a key goes on to the next one. Its handles are kept for when
+    /// it goes by them again.
     pub fn set_ease(&mut self, frame: i32, ease: Ease) {
         let Ok(i) = self.find(frame) else { return };
         self.keys[i].ease = ease;
-        if ease == Ease::Smooth {
-            self.keys[i].right = None;
-            if let Some(n) = self.keys.get_mut(i + 1) {
-                n.left = None;
-            }
-        }
     }
 
     /// Whether the handles of a key turn together: those that point in opposite
@@ -585,6 +580,12 @@ impl Curve {
         self.keys.iter_mut().for_each(|k| k.frame += by);
     }
 
+    /// Makes sense of all values, one by one.
+    pub(crate) fn repair(&mut self, sane: impl Fn(f32) -> f32) {
+        self.value = sane(self.value);
+        self.keys.iter_mut().for_each(|k| k.value = sane(k.value));
+    }
+
     /// The least and the most the value gets to.
     pub fn range(&self) -> (f32, f32) {
         let (Some(a), Some(b)) = (self.keys.first(), self.keys.last()) else { return (self.value, self.value) };
@@ -593,7 +594,7 @@ impl Curve {
     }
 }
 
-fn cubic(p: [f32; 4], t: f32) -> f32 {
+pub(crate) fn cubic(p: [f32; 4], t: f32) -> f32 {
     let u = 1.0 - t;
     u * u * u * p[0] + 3.0 * u * u * t * p[1] + 3.0 * u * t * t * p[2] + t * t * t * p[3]
 }

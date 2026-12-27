@@ -30,7 +30,7 @@ pub fn tools() -> Vec<Tool> {
     key["frame"] = json!({ "type": "integer", "description": "Frame of the shot, from 1" });
     key["easing"] = json!({
         "type": "string",
-        "enum": names(&Ease::ALL, Ease::label),
+        "enum": names(&Ease::ALL, Ease::curve_label),
         "description": "How it goes from this key to the next one",
     });
     vec![
@@ -150,7 +150,7 @@ pub(super) fn describe(m: &Motion) -> Option<Value> {
             }
         }
         if let Some(e) = m.ease_at(*f) {
-            key["easing"] = json!(e.label());
+            key["easing"] = json!(e.curve_label());
         }
         keys.push(key);
     }
@@ -288,7 +288,11 @@ fn apply(m: &mut Motion, a: Move) -> Result<(), String> {
             m.curve_mut(c).add_key(frame, v);
         }
         if let Some(e) = k.easing {
-            let ease = by_name(Ease::ALL.iter().map(|e| e.label()), &e, "easing").map(|i| Ease::ALL[i])?;
+            // Its names from before are still understood.
+            let ease = match Ease::named(&e) {
+                Some(e) => e,
+                None => by_name(Ease::ALL.iter().map(|e| e.curve_label()), &e, "easing").map(|i| Ease::ALL[i])?,
+            };
             m.set_ease(frame, ease);
         }
     }

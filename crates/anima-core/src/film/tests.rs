@@ -545,5 +545,15 @@ fn what_the_film_uses_of_a_shot() {
     assert_eq!(uses(&c), [(4..5, 4..5)]);
     // Nobody sees it.
     c.strip_mut(ids[0]).unwrap().on = false;
-    assert!(uses(&c).is_empty());
+    assert!(uses(&c).is_empty() && c.parts_of(&p.shots[0]).is_empty());
+    // Several clips: every frame once, and in order.
+    let s = c.strip_mut(ids[0]).unwrap();
+    (s.on, s.from, s.speed, s.len) = (true, 12.0, 1.0, 30);
+    let piece = |from: f64, start, len| Strip { from, ..Strip::new(Source::Shot(shot), start, len) };
+    let more = vec![piece(1.0, 200, 4), piece(3.0, 100, 4), piece(5.0, 300, 1)];
+    let (late, early) = (more[0].id, more[1].id);
+    c.place(more.into_iter().map(|s| (Place::video(0), s)).collect(), false);
+    assert_eq!(c.parts_of(&p.shots[0]), [1..7, 12..20], "no more than there is of the shot");
+    let with = |r: std::ops::Range<u32>, wanted| c.strip_with(shot, &r, wanted).map(|s| s.id);
+    assert_eq!((with(1..7, None), with(1..7, Some(late)), with(8..11, None)), (Some(early), Some(late), None));
 }

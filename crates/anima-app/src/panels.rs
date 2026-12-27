@@ -194,7 +194,7 @@ fn rgb(c: [f32; 3]) -> Color32 {
 // ---- Options bar ----------------------------------------------------------------
 
 /// A labelled slider that fits into a bar. `scale` converts to shown units.
-fn bar_slider(
+pub fn bar_slider(
     ui: &mut Ui,
     label: &str,
     v: &mut f32,

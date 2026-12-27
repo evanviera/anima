@@ -20,11 +20,11 @@ pub enum Ease {
 
 impl Ease {
     pub const ALL: [Ease; 9] = [
+        Ease::Hold,
+        Ease::Linear,
         Ease::Smooth,
         Ease::In,
         Ease::Out,
-        Ease::Linear,
-        Ease::Hold,
         Ease::WindUp,
         Ease::Overshoot,
         Ease::Bounce,
@@ -33,15 +33,48 @@ impl Ease {
 
     pub fn label(self) -> &'static str {
         match self {
-            Ease::Linear => "Even speed",
-            Ease::Smooth => "Slow start and end",
+            Ease::Linear => "Linear",
+            Ease::Smooth => "Smooth",
             Ease::In => "Slow start",
             Ease::Out => "Slow end",
-            Ease::Hold => "Hold, then jump",
+            Ease::Hold => "Constant",
             Ease::WindUp => "Wind up first",
             Ease::Overshoot => "Overshoot",
             Ease::Bounce => "Bounce",
             Ease::Spring => "Spring",
+        }
+    }
+
+    /// Its name where a smooth way has handles to shape it with.
+    pub fn curve_label(self) -> &'static str {
+        if self == Ease::Smooth {
+            "Bezier"
+        } else {
+            self.label()
+        }
+    }
+    /// The one with this name, also if it is one from before.
+    pub fn named(name: &str) -> Option<Ease> {
+        let name = name.trim().to_lowercase();
+        let old = match name.as_str() {
+            "bezier" | "slow start and end" => Some(Ease::Smooth),
+            "even speed" => Some(Ease::Linear),
+            "hold" | "hold, then jump" => Some(Ease::Hold),
+            _ => None,
+        };
+        old.or_else(|| Self::ALL.into_iter().find(|e| e.label().to_lowercase() == name))
+    }
+    pub fn about(self) -> &'static str {
+        match self {
+            Ease::Linear => "Straight to the next key, at the same speed all the way",
+            Ease::Smooth => "Slowly off and slowly to a halt",
+            Ease::In => "Slowly off, and into the next key at full speed",
+            Ease::Out => "Off at full speed, and slowly to a halt",
+            Ease::Hold => "Holds the value, then jumps to that of the next key",
+            Ease::WindUp => "Goes back a little before it sets off",
+            Ease::Overshoot => "Goes a little too far and comes back",
+            Ease::Bounce => "Bounces off the next key like a ball",
+            Ease::Spring => "Swings around the next key until it comes to rest",
         }
     }
 

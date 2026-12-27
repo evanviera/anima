@@ -362,27 +362,35 @@ impl Mix {
         m
     }
 
-    /// The whole project as it plays, shot after shot. The first frame that
-    /// plays is at 0 seconds. With `film`, every shot comes with what the sound
-    /// tracks of the film have there: where `seen` shows it, or else where it
-    /// comes first.
+    /// The whole project as it plays, shot after shot. See [`Mix::pieces`].
     pub fn project(p: &Project, film: bool, seen: Option<&Strip>) -> Mix {
+        let all: Vec<_> = p.shots.iter().map(|s| s.range()).enumerate().collect();
+        Mix::pieces(p, &all, film, seen)
+    }
+
+    /// Frames of shots, one stretch after the other. The first frame of them is
+    /// at 0 seconds. With `film`, every shot comes with what the sound tracks of
+    /// the film have there: where `seen` shows it, or else where it comes first.
+    pub fn pieces(p: &Project, pieces: &[(usize, Range<u32>)], film: bool, seen: Option<&Strip>) -> Mix {
         let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
         let mut start = 0;
-        for s in &p.shots {
-            let r = s.range();
+        for (shot, r) in pieces {
+            let s = &p.shots[*shot];
             let end = start + r.len() as i64;
             let (from, to) = (start as f64 / fps, end as f64 / fps);
             m.add(&s.sounds, fps, start - r.start as i64, from, to);
             if let Some(cut) = p.cut().filter(|_| film) {
                 let seen = seen.filter(|o| o.source == Source::Shot(s.id));
-                if let Some(place) = seen.or_else(|| cut.first_of(s.id).map(|s| &**s)) {
+                let there = cut.strip_with(s.id, r, seen.map(|s| s.id)).map(|s| &**s);
+                if let Some(place) = there.or(seen).or_else(|| cut.first_of(s.id).map(|s| &**s)) {
                     m.add_film(p, cut, place, from - r.start as f64 / fps, from..to);
                 }
             }
+            // Where this is while all of the project plays.
+            let usual = p.shot_start(*shot) as i64 + r.start as i64 - s.range().start as i64;
+            m.add(&p.sounds, fps, start - usual, from, to);
             start = end;
         }
-        m.add(&p.sounds, fps, 0, 0.0, start as f64 / fps);
         m
     }
 
@@ -608,6 +616,39 @@ mod tests {
         let own = film(&p, 1);
         assert!(!loud(&own, 0.4) && loud(&own, 0.6) && !loud(&own, 1.1), "the drawings are where they were");
         assert!(!loud(&film(&p, 0), 0.5));
+    }
+
+    #[test]
+    fn stretches_of_shots_bring_their_sound_along() {
+        let mut p = Project::new("p", 10, 10, 24.0);
+        let layer = |n| Arc::new(Layer::with_instances("a", 0, vec![crate::doc::Instance::blank(n)]));
+        // Heard from frame 24 on, for half a second.
+        let sound = Sound::new(tone(48_000, 0.5, 300.0), 24);
+        let shot = Arc::make_mut(&mut p.shots[0]);
+        (shot.layers, shot.sounds) = (vec![layer(72)], vec![sound]);
+        let mut two = Shot::new("two");
+        two.layers = vec![layer(24)];
+        p.shots.push(Arc::new(two));
+        // The second one goes on 6 frames before the end of the sound.
+        let m = Mix::pieces(&p, &[(0, 0..12), (0, 30..60), (1, 0..24)], false, None);
+        assert!(!loud(&m, 0.2) && loud(&m, 0.6) && !loud(&m, 0.8));
+        // A sound of the project stays with the pictures.
+        Arc::make_mut(&mut p.shots[0]).sounds.clear();
+        p.sounds.push(Sound::new(tone(48_000, 0.5, 300.0), 72));
+        assert!(loud(&Mix::project(&p, false, None), 3.2));
+        let m = Mix::pieces(&p, &[(0, 0..12), (1, 6..24)], false, None);
+        assert!(!loud(&m, 0.4) && loud(&m, 0.6) && !loud(&m, 0.8));
+        // The music under the film goes with the clip that shows a stretch.
+        let id = p.shots[1].id;
+        let cut = p.film_mut();
+        let from = |from: f64, start| Strip { from, ..Strip::new(Source::Shot(id), start, 6) };
+        cut.place(vec![(crate::film::Place::video(0), from(18.0, 200))], false);
+        let first = cut.video[0].strips[1].id;
+        cut.strip_mut(first).unwrap().len = 6;
+        let s = Strip::new(Source::Sound(tone(48_000, 0.25, 300.0)), 200, 6);
+        cut.place(vec![(crate::film::Place::audio(1), s)], false);
+        let m = Mix::pieces(&p, &[(1, 0..6), (1, 18..24)], true, None);
+        assert!(loud(&m, 0.3) && loud(&m, 0.45) && !loud(&m, 0.55));
     }
 
     #[test]
