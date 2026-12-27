@@ -122,9 +122,8 @@ impl Palette {
             units.iter().for_each(|u| out.extend(u.to_be_bytes()));
             out
         };
-        let block = |kind: u16, body: &[u8]| {
-            [&kind.to_be_bytes()[..], &(body.len() as u32).to_be_bytes(), body].concat()
-        };
+        let block =
+            |kind: u16, body: &[u8]| [&kind.to_be_bytes()[..], &(body.len() as u32).to_be_bytes(), body].concat();
         let mut out = b"ASEF\0\x01\0\0".to_vec();
         out.extend((self.colors.len() as u32 + 2).to_be_bytes());
         out.extend(block(0xC001, &text(&self.name)));
@@ -172,9 +171,7 @@ fn groups(list: &[([u8; 3], usize)], most: usize) -> Vec<[u8; 3]> {
     let mut middles = vec![first.0];
     // Each new one is where most is missing: far from all others, and not rare.
     while middles.len() < most.min(points.len()) {
-        let miss = |p: &([f64; 3], f64)| {
-            middles.iter().map(|m| dist(m, &p.0)).fold(f64::MAX, f64::min) * p.1.powf(0.4)
-        };
+        let miss = |p: &([f64; 3], f64)| middles.iter().map(|m| dist(m, &p.0)).fold(f64::MAX, f64::min) * p.1.powf(0.4);
         let Some(next) = points.iter().max_by(|a, b| miss(a).total_cmp(&miss(b))) else { break };
         if middles.iter().any(|m| dist(m, &next.0) < 60.0) {
             break;

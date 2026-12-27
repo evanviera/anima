@@ -697,7 +697,9 @@ mod tests {
         let area = [0.0, 0.0, 1920.0, 1080.0];
         for kind in Kind::ALL {
             let g = Guide::new(kind, PAPER);
-            for (scale, area) in [(1.0, area), (0.05, [-9000.0, -9000.0, 9000.0, 9000.0]), (20.0, [0.0, 0.0, 90.0, 50.0])] {
+            for (scale, area) in
+                [(1.0, area), (0.05, [-9000.0, -9000.0, 9000.0, 9000.0]), (20.0, [0.0, 0.0, 90.0, 50.0])]
+            {
                 let lines = g.lines(area, MIDDLE, scale);
                 assert!(lines.len() < 700, "{kind:?} {scale}: {}", lines.len());
                 let ok = |p: Point| {

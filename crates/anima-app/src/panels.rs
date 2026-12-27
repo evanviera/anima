@@ -5,7 +5,7 @@ use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
 use crate::dialogs::After;
 use crate::keys::in_words;
 use crate::library::{OWN, PREVIEW};
-use crate::{camera, light_table, motion_tool, picker, presets, rough, theme};
+use crate::{camera, guides, held, light_table, motion_tool, palettes, picker, presets, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, Mark, StrokeMode};
@@ -228,6 +228,8 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                 Tool::Shape => shape_options(app, ui),
                 Tool::Pegs => light_table::pegs_options(app, ui),
                 Tool::Camera => camera::options(app, ui),
+                Tool::Guide => guides::options(app, ui),
+                Tool::Push => push_options(app, ui),
                 Tool::Motion => motion_tool::options(app, ui),
                 Tool::Fill => fill_options(app, ui),
                 Tool::Transform => transform_options(app, ui),
@@ -284,6 +286,8 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
     if colouring {
         return colouring_options(app, ui);
     }
+    guides::drawing_options(app, ui);
+    let b = app.active_brush_mut();
     bar_slider(ui, "Opacity", &mut b.opacity, 0.01..=1.0, false, "%");
     bar_slider(ui, "Flow", &mut b.flow, 0.01..=1.0, false, "%");
     bar_slider(ui, "Smoothing", &mut b.smoothing, 0.0..=1.0, false, "%");
@@ -296,6 +300,17 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
     let config =
         egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     egui::containers::menu::MenuButton::new(text).config(config).ui(ui, |ui| rough::menu(app, ui));
+}
+
+fn push_options(app: &mut App, ui: &mut Ui) {
+    let b = &mut app.pusher;
+    let mut size = b.shape.size;
+    if bar_slider(ui, "Size", &mut size, 4.0..=1000.0, true, " px") {
+        b.set_size(size);
+    }
+    bar_slider(ui, "Strength", &mut b.flow, 0.05..=1.0, false, "%");
+    let what = if app.several() { "the lines of all selected layers" } else { "lines" };
+    ui.weak(format!("Drag {what} into place. Only what is selected moves, if there is a selection."));
 }
 
 fn mode_menu(app: &mut App, ui: &mut Ui) {
@@ -333,6 +348,7 @@ fn shape_options(app: &mut App, ui: &mut Ui) {
         }
     }
     mode_menu(app, ui);
+    guides::drawing_options(app, ui);
     ui.add_space(6.0);
     ui.weak(in_words(match app.shape.0 {
         Form::Free => "Draw around an area. The right button cuts it out.",
@@ -448,8 +464,7 @@ fn color_picker(app: &mut App, ui: &mut Ui) {
         swatches(app, ui, 26.0);
         // While typing, keep what was typed.
         let id = ui.scope_id().with("hex");
-        let c = app.prefs.fg.map(to_u8);
-        let now = format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        let now = hex(app.prefs.fg.map(to_u8));
         let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or(now);
         let field = egui::TextEdit::singleline(&mut text).desired_width(62.0).font(egui::TextStyle::Monospace);
         let r = ui.add(field).on_hover_text("Hex colour");
@@ -489,6 +504,11 @@ fn color_picker(app: &mut App, ui: &mut Ui) {
             egui::Popup::menu(&b).show(|ui| picker::menu(&mut app.prefs.picker, ui));
         });
     });
+    palettes::show(app, ui);
+}
+
+pub fn hex(c: [u8; 3]) -> String {
+    format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
 fn parse_hex(s: &str) -> Option<[u8; 3]> {
@@ -644,6 +664,7 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
     match tool {
         Tool::Eraser => drop(ui.weak("These are the settings of the eraser.")),
         Tool::Smudge => drop(ui.weak("These are the settings of the smudge tool.")),
+        Tool::Push => drop(ui.weak("These are the settings of the push tool. Only the size and the flow count.")),
         _ => {}
     }
     let b = app.active_brush_mut();
@@ -686,6 +707,10 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
     ui.checkbox(&mut b.airbrush, "Keep spraying while resting");
     ui.checkbox(&mut b.wet_edges, "Wet edges");
     ui.checkbox(&mut b.noise, "Noise");
+    ui.add_space(6.0);
+    theme::title(ui, "Draw and hold (all brushes)");
+    held::settings(&mut app.prefs.hold, ui);
+    let b = app.active_brush_mut();
     ui.add_space(6.0);
     theme::title(ui, "Size follows");
     grid("size").show(ui, |ui| dynamic(ui, "Control", &mut b.dynamics.size, "   Smallest"));
@@ -752,7 +777,7 @@ mod tests {
     #[test]
     fn the_tools_fit_into_any_window() {
         use super::*;
-        assert_eq!(tool_sizes(600.0), (1, 32.0));
+        assert_eq!(tool_sizes(640.0), (1, 32.0));
         for height in 218..900 {
             let (columns, size) = tool_sizes(height as f32);
             let rows = Tool::ALL.len().div_ceil(columns) as f32 + 1.0;

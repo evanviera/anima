@@ -1338,6 +1338,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shot_keeps_its_guide() {
+        let mut p = project();
+        let before = version(&p, "guide-none");
+        for kind in crate::guide::Kind::ALL {
+            let mut g = Guide::new(kind, p.canvas());
+            g.move_by(12.0, -7.5);
+            g.spacing = 77.0;
+            p.shot_mut(0).guide = Some(g);
+            let back = parse(&bytes(&p, "guide")).unwrap();
+            assert_eq!(back.shots[0].guide, p.shots[0].guide, "{kind:?}");
+        }
+        assert!(before < 8 && version(&p, "guide-version") == 8);
+        p.shot_mut(0).guide = None;
+        assert_eq!(version(&p, "guide-gone"), before);
+    }
+
+    #[test]
     fn a_camera_keeps_its_curves() {
         let mut p = project();
         let c = &mut p.shot_mut(0).camera;

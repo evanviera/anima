@@ -260,7 +260,8 @@ impl Shape {
                 let (own, other) = if i == 1 { (a, b) } else { (b, a) };
                 let turn = turned(d.1.atan2(d.0) - own.1.atan2(own.0));
                 let (s, cos) = turn.sin_cos();
-                out.points[i] = (c.0 + d.0 / d.0.hypot(d.1).max(1e-3) * new, c.1 + d.1 / d.0.hypot(d.1).max(1e-3) * new);
+                out.points[i] =
+                    (c.0 + d.0 / d.0.hypot(d.1).max(1e-3) * new, c.1 + d.1 / d.0.hypot(d.1).max(1e-3) * new);
                 out.points[3 - i] = (c.0 + other.0 * cos - other.1 * s, c.1 + other.0 * s + other.1 * cos);
             }
             Kind::Rectangle | Kind::Square => {
@@ -968,9 +969,11 @@ mod tests {
         for c in [(100.0, 100.0), (600.0, 100.0), (600.0, 400.0), (100.0, 400.0)] {
             assert!(r.points.iter().any(|p| dist(*p, c) < 8.0), "{r:?}");
         }
-        assert!(r.points.iter().zip(r.points.iter().cycle().skip(1)).all(|(a, b)| {
-            (a.0 - b.0).abs() < 0.01 || (a.1 - b.1).abs() < 0.01
-        }));
+        assert!(r
+            .points
+            .iter()
+            .zip(r.points.iter().cycle().skip(1))
+            .all(|(a, b)| { (a.0 - b.0).abs() < 0.01 || (a.1 - b.1).abs() < 0.01 }));
     }
 
     #[test]

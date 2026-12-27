@@ -69,7 +69,9 @@ pub fn fit(tracks: &[Track], from: i32) -> Vec<Vec<Key>> {
                 }
             }
         }
-        let Some((s, i)) = worst.1 else { return tracks.iter().zip(curves).map(|(_, c)| keys(&at, &c, from)).collect() };
+        let Some((s, i)) = worst.1 else {
+            return tracks.iter().zip(curves).map(|(_, c)| keys(&at, &c, from)).collect();
+        };
         // Not right beside another key: that would be a kink.
         let (a, b) = (at[s], at[s + 1]);
         let rim = ((b - a) / 4).max(1);

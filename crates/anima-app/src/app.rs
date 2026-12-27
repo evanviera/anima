@@ -12,14 +12,17 @@ use crate::flip::Flipping;
 use crate::glide::Glide;
 use crate::graph::{self, Graph};
 use crate::groups;
+use crate::guides::Trace;
 use crate::keys::{Chain, KeyPrefs, Keymap};
 use crate::library::Library;
 use crate::motion_tool::Moving;
 use crate::nodes::{self, dropper, Nodes};
+use crate::palettes::Palettes;
 use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
 use crate::preview::Preview;
+use crate::record::Record;
 use crate::repeat::{Action, Spot};
 use crate::rough::{Altered, Hold};
 use crate::swap::{self, Swap};
@@ -27,7 +30,7 @@ use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
 use crate::update::Updates;
-use crate::{canvas, dialogs, panels, presets, timeline};
+use crate::{canvas, dialogs, panels, presets, push_tool, timeline};
 use anima_core::history::Cursor;
 use anima_core::{
     Behavior, Brush, History, IRect, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode, Timing,
@@ -47,16 +50,20 @@ pub enum Tool {
     Rect,
     Lasso,
     Transform,
+    /// Pushes paint along with the pen.
+    Push,
     /// Moves whole layers, over time if there are keys.
     Motion,
     /// Moves light table drawings, not the ones on the layer.
     Pegs,
     Camera,
+    /// Sets up the perspective of the shot.
+    Guide,
     Hand,
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 14] = [
+    pub const ALL: [(Tool, Icon); 16] = [
         (Tool::Brush, Icon::Brush),
         (Tool::Eraser, Icon::Eraser),
         (Tool::Smudge, Icon::Smudge),
@@ -67,9 +74,11 @@ impl Tool {
         (Tool::Rect, Icon::Rect),
         (Tool::Lasso, Icon::Lasso),
         (Tool::Transform, Icon::Move),
+        (Tool::Push, Icon::Push),
         (Tool::Motion, Icon::Motion),
         (Tool::Pegs, Icon::Pegs),
         (Tool::Camera, Icon::Camera),
+        (Tool::Guide, Icon::Guide),
         (Tool::Hand, Icon::Hand),
     ];
 
@@ -183,6 +192,8 @@ pub struct App {
     pub brush: Brush,
     pub eraser: Brush,
     pub smudge: Brush,
+    /// The size and the strength of the push tool.
+    pub pusher: Brush,
     pub mode: StrokeMode,
     /// The shape, and whether it is filled.
     pub shape: (Form, bool),
@@ -215,6 +226,10 @@ pub struct App {
     pub reel: crate::canvas::Reel,
     pub pegs: Pegs,
     pub moving: Moving,
+    pub record: Record,
+    /// Edges of a drawing that tell its perspective.
+    pub trace: Option<Trace>,
+    pub palettes: Palettes,
     pub graph: Graph,
     pub glide: Glide,
     pub colors: Colors,
@@ -260,6 +275,7 @@ impl App {
             brush: library.starting_brush().clone(),
             eraser: library.starting_eraser(),
             smudge: Brush::smudge(),
+            pusher: push_tool::finger(),
             library,
             tool: Tool::Brush,
             mode: StrokeMode::Color,
@@ -285,6 +301,9 @@ impl App {
             flip: None,
             pegs: Pegs::default(),
             moving: Moving::default(),
+            record: Record::default(),
+            trace: None,
+            palettes: Palettes::load(),
             graph: Graph::default(),
             glide: Glide::default(),
             colors: Colors::default(),
@@ -391,6 +410,8 @@ impl App {
         self.selection = None;
         self.flip = None;
         self.pegs = Pegs::default();
+        self.record = Record::default();
+        self.trace = None;
         self.colors = Colors::default();
         self.preview = Preview::default();
         self.nodes = Nodes::default();
@@ -557,6 +578,7 @@ impl App {
         match self.tool {
             Tool::Eraser => &mut self.eraser,
             Tool::Smudge => &mut self.smudge,
+            Tool::Push => &mut self.pusher,
             _ => &mut self.brush,
         }
     }
@@ -655,6 +677,10 @@ impl App {
             Cmd::ReplaceColors => self.swap.is_some(),
             Cmd::RoughEraser => self.tool == Tool::Eraser && self.prefs.rough.erase,
             Cmd::Lines => self.lines.on(),
+            Cmd::ShowGuide => self.prefs.guides.show,
+            Cmd::SnapGuide => self.prefs.guides.snap,
+            Cmd::MatchGuide => self.trace.is_some(),
+            Cmd::Record => self.record.armed,
             Cmd::CameraKey => self.shot().camera.has_key(self.cursor.frame as i32),
             Cmd::MotionKey => self.on_motion_key(),
             Cmd::StillLayers => self.canvas.at_home,
@@ -692,6 +718,7 @@ impl App {
             Cmd::PrevCameraKey => self.shot().camera.prev_key(self.cursor.frame as i32).is_some_and(|f| f >= 0),
             Cmd::NextCameraKey => self.shot().camera.next_key(self.cursor.frame as i32).is_some(),
             Cmd::ResetCamera => !self.shot().camera.is_untouched(),
+            Cmd::RemoveGuide => self.shot().guide.is_some(),
             Cmd::PrevMotionKey
             | Cmd::NextMotionKey
             | Cmd::ClearMotionKeys
@@ -907,6 +934,10 @@ impl App {
             }
             Cmd::Confirm => self.commit_float(),
             Cmd::Cancel => {
+                let ready = std::mem::take(&mut self.record.armed);
+                if ready || self.trace.take().is_some() || self.leave_shape() {
+                    return;
+                }
                 if !self.cancel_float() && self.timeline.range.take().is_none() {
                     if self.several() {
                         self.only_layer(layer);
@@ -921,7 +952,14 @@ impl App {
                     self.commit_float();
                 }
                 self.tool = tool;
+                self.trace = None;
+                self.record.armed &= matches!(tool, Tool::Motion | Tool::Camera);
+                if tool == Tool::Guide {
+                    self.begin_guide();
+                }
             }
+            Cmd::ShowGuide | Cmd::SnapGuide | Cmd::MatchGuide | Cmd::RemoveGuide => self.guide_command(cmd),
+            Cmd::Record => self.arm_recording(),
             Cmd::Shape(form, filled) => {
                 self.commit_float();
                 (self.tool, self.shape) = (Tool::Shape, (form, filled));
@@ -1053,19 +1091,8 @@ impl App {
                 self.timeline.reveal_shot = true;
                 self.not_in_film();
             }
-            Cmd::DuplicateShot => {
-                self.edit("Duplicate shot", |p, c| {
-                    let copy = p.shots[c.shot].duplicate();
-                    p.shots.insert(c.shot + 1, Arc::new(copy));
-                    c.shot += 1;
-                });
-                self.timeline.reveal_shot = true;
-                self.not_in_film();
-            }
-            Cmd::DeleteShot => self.edit("Delete shot", |p, c| {
-                p.remove_shot(c.shot);
-                *c = Cursor { shot: c.shot.min(p.shots.len() - 1), layer: 0, frame: 0 };
-            }),
+            Cmd::DuplicateShot => self.duplicate_shots(),
+            Cmd::DeleteShot => self.delete_shots(),
             Cmd::SplitShot => {
                 let ok = self.edit("Split shot", |p, c| {
                     let ok = p.split_shot(c.shot, c.frame);
@@ -1256,6 +1283,9 @@ impl eframe::App for App {
         };
         dialogs::show(self, &ctx);
         self.glide.cursor(&ctx, &self.prefs.keys.hand, self.free_to_glide(&ctx));
+        if !self.film.on {
+            self.shape_bar(&ctx);
+        }
         self.show_tasks(&ctx, area);
         self.show_toasts(&ctx, area);
         self.take_dropped_files(&ctx);
