@@ -86,7 +86,7 @@ impl Axis {
 
 fn unit(v: Point) -> Option<Point> {
     let l = v.0.hypot(v.1);
-    (l > 1e-3 && l.is_finite()).then(|| (v.0 / l, v.1 / l))
+    (l > 1e-3 && l.is_finite()).then_some((v.0 / l, v.1 / l))
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
