@@ -109,7 +109,9 @@ fn looks(p: &Project) {
     let layers: Vec<_> = p.shots[0].layers[..3].to_vec();
     p.shot_mut(0).layers = layers;
     let preview = 960.0 / p.width as f32;
-    for spec in comp::SPECS.iter().filter(|s| !matches!(s.kind, Kind::Output | Kind::Reroute)) {
+    for spec in
+        comp::SPECS.iter().filter(|s| !matches!(s.kind, Kind::Output | Kind::Reroute | Kind::Group | Kind::Entry))
+    {
         let mut look = Look::empty("l");
         let node = look.add(Node::new(spec.kind, [0.0; 2]));
         if spec.inputs.is_empty() && spec.kind != Kind::Layers {

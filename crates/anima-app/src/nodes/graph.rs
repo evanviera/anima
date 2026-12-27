@@ -5,7 +5,7 @@ use super::Menu;
 use crate::app::App;
 use crate::glide::{closer, Step, View};
 use crate::theme::{self, Icon};
-use anima_core::comp::{Backdrop, Family, Kind, Link, Look, Node};
+use anima_core::comp::{group, Backdrop, Family, Kind, Link, Look, Node};
 use egui::emath::TSTransform;
 use egui::epaint::CubicBezierShape;
 use egui::{
@@ -13,6 +13,7 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const WIDTH: f32 = 196.0;
 const HEAD: f32 = 24.0;
@@ -59,43 +60,50 @@ struct Place {
     rect: Rect,
     /// Rows of values: which one, and where.
     values: Vec<(usize, Rect)>,
-    inputs: Vec<Pos2>,
+    /// The number of each socket, and where it is.
+    inputs: Vec<(usize, Pos2)>,
     output: Option<Pos2>,
 }
 
-fn place(node: &Node, frame: i32) -> Place {
+impl Place {
+    fn socket(&self, input: usize) -> Option<Pos2> {
+        self.inputs.iter().find(|s| s.0 == input).map(|s| s.1)
+    }
+}
+
+fn place(node: &Node, groups: &[Arc<Look>], frame: i32) -> Place {
     let min = pos2(node.pos[0], node.pos[1]);
-    let spec = node.kind.spec();
+    let sockets: Vec<usize> = group::sockets(node, groups).iter().map(|s| s.0).collect();
     let gives = node.kind != Kind::Output;
     if node.kind == Kind::Reroute {
         let rect = Rect::from_min_size(min, vec2(22.0, 16.0));
         return Place {
             rect,
             values: Vec::new(),
-            inputs: vec![rect.left_center() + vec2(4.0, 0.0)],
+            inputs: vec![(0, rect.left_center() + vec2(4.0, 0.0))],
             output: Some(rect.right_center() - vec2(4.0, 0.0)),
         };
     }
     let mut y = min.y + HEAD;
     if node.folded {
         // All sockets on the title.
-        let n = spec.inputs.len() as f32;
+        let n = sockets.len() as f32;
         let rect = Rect::from_min_size(min, vec2(WIDTH * 0.8, HEAD.max(n * 9.0 + 4.0)));
         let at = |i: usize| pos2(rect.left(), rect.center().y + (i as f32 - (n - 1.0) / 2.0) * 9.0);
         return Place {
             rect,
             values: Vec::new(),
-            inputs: (0..spec.inputs.len()).map(at).collect(),
+            inputs: sockets.into_iter().enumerate().map(|(i, s)| (s, at(i))).collect(),
             output: gives.then_some(rect.right_center()),
         };
     }
     y += 3.0;
     let first = y + ROW / 2.0;
-    let sockets = spec.inputs.len().max(gives as usize);
-    let inputs = (0..spec.inputs.len()).map(|i| pos2(min.x, first + i as f32 * ROW)).collect();
-    y += sockets as f32 * ROW + 2.0;
+    let lines = sockets.len().max(gives as usize);
+    let inputs = sockets.into_iter().enumerate().map(|(i, s)| (s, pos2(min.x, first + i as f32 * ROW))).collect();
+    y += lines as f32 * ROW + 2.0;
     let mut rows = Vec::new();
-    for (i, h) in values::rows(node, frame) {
+    for (i, h) in values::rows(node, groups, frame) {
         rows.push((i, Rect::from_min_max(pos2(min.x + 10.0, y), pos2(min.x + WIDTH - 6.0, y + h))));
         y += h;
     }
@@ -110,8 +118,12 @@ fn tint(kind: Kind) -> Color32 {
         Family::Combine => Color32::from_rgb(82, 76, 44),
         Family::Colour => Color32::from_rgb(88, 66, 36),
         Family::Light => Color32::from_rgb(96, 84, 40),
-        Family::Lens => Color32::from_rgb(54, 62, 96),
+        Family::Blur => Color32::from_rgb(54, 62, 96),
+        Family::Camera => Color32::from_rgb(76, 54, 96),
         Family::Finish => Color32::from_rgb(40, 82, 78),
+        Family::Style => Color32::from_rgb(92, 50, 78),
+        Family::Time => Color32::from_rgb(38, 74, 98),
+        Family::Group => Color32::from_rgb(44, 88, 52),
         Family::Layout => Color32::from_rgb(60, 62, 68),
     }
 }
@@ -166,11 +178,16 @@ fn rect_of(b: &Backdrop) -> Rect {
 }
 
 /// What the graph takes up.
-pub fn bounds(look: &Look, only: &[u64], frame: i32) -> Option<Rect> {
+pub fn bounds(look: &Look, groups: &[Arc<Look>], only: &[u64], frame: i32) -> Option<Rect> {
     let of = |id: u64| only.is_empty() || only.contains(&id);
-    let nodes = look.nodes.iter().filter(|n| of(n.id)).map(|n| place(n, frame).rect);
+    let nodes = look.nodes.iter().filter(|n| of(n.id)).map(|n| place(n, groups, frame).rect);
     let frames = look.backdrops.iter().filter(|b| of(b.id)).map(rect_of);
     nodes.chain(frames).reduce(|a, b| a.union(b))
+}
+
+/// The socket that a link goes to if nobody says which.
+pub fn first_socket(node: &Node, groups: &[Arc<Look>]) -> Option<usize> {
+    group::sockets(node, groups).first().map(|s| s.0)
 }
 
 impl App {
@@ -184,13 +201,13 @@ impl App {
     /// a button held down if `free`. New ones are moved in the same step that
     /// made them.
     pub fn grab_nodes(&mut self, start: Pos2, free: bool, new: bool) {
-        let Some(look) = self.project.look_of(self.shot()).cloned() else { return };
+        let Some(look) = self.graph().cloned() else { return };
         let picked = &self.nodes.selected;
         let frames: Vec<&Backdrop> = look.backdrops.iter().filter(|b| picked.contains(&b.id)).collect();
         let frame = self.cursor.frame as i32;
         // What lies in a frame moves with it.
         let inside = |n: &Node| {
-            let c = place(n, frame).rect.center();
+            let c = place(n, &self.project.node_groups, frame).rect.center();
             frames.iter().any(|b| rect_of(b).contains(c))
         };
         let nodes: Vec<_> =
@@ -232,15 +249,16 @@ impl App {
     /// The link that a single node would be put into where it is now.
     fn link_under(&self, look: &Look, places: &HashMap<u64, Place>, id: u64) -> Option<Link> {
         let node = look.node(id)?;
-        let free = !look.links.iter().any(|l| l.from == id || (l.to == id && l.input == 0));
-        if !free || node.kind.spec().inputs.is_empty() || node.kind == Kind::Output {
+        let first = first_socket(node, &self.project.node_groups)?;
+        let free = !look.links.iter().any(|l| l.from == id || (l.to == id && l.input == first));
+        if !free || node.kind == Kind::Output {
             return None;
         }
         // The link may run through the title or through the sockets below it.
         let rect = places.get(&id)?.rect;
         let zone = rect.with_max_y(rect.bottom().min(rect.top() + 64.0)).expand2(vec2(0.0, 6.0));
         let near = |l: &Link| {
-            let (a, b) = (places.get(&l.from)?.output?, *places.get(&l.to)?.inputs.get(l.input)?);
+            let (a, b) = (places.get(&l.from)?.output?, places.get(&l.to)?.socket(l.input)?);
             under(curve(a, b), zone)
         };
         let near = look.links.iter().filter_map(|l| Some((near(l)?, *l)));
@@ -250,12 +268,17 @@ impl App {
 
 pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
     app.nodes.area = area;
-    let Some(look) = app.project.look_of(app.shot()).cloned() else { return };
+    app.nodes.path = app.open_groups();
+    let Some(look) = app.graph().cloned() else { return };
+    let groups = app.project.node_groups.clone();
     let ctx = ui.ctx().clone();
     let frame = app.cursor.frame as i32;
     if app.nodes.fit != Some(look.id) && area.width() > 50.0 {
         app.nodes.fit = Some(look.id);
-        app.nodes.selected.clear();
+        if !std::mem::take(&mut app.nodes.keep) {
+            app.nodes.selected.clear();
+        }
+        app.nodes.rename_look = None;
         app.nodes.gesture = None;
         app.fit_nodes(&[]);
     }
@@ -284,7 +307,7 @@ pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
 
     let back = ui.interact(seen, Id::unique("graph-back"), Sense::click_and_drag());
     dots(ui, seen, zoom);
-    let places: HashMap<u64, Place> = look.nodes.iter().map(|n| (n.id, place(n, frame))).collect();
+    let places: HashMap<u64, Place> = look.nodes.iter().map(|n| (n.id, place(n, &groups, frame))).collect();
 
     for b in &look.backdrops {
         backdrop(app, ui, b, free);
@@ -298,7 +321,7 @@ pub fn show(app: &mut App, ui: &mut Ui, area: Rect) {
     };
     let mut over = None;
     for l in &look.links {
-        let ends = (places.get(&l.from).and_then(|p| p.output), places.get(&l.to).map(|p| p.inputs[l.input]));
+        let ends = (places.get(&l.from).and_then(|p| p.output), places.get(&l.to).and_then(|p| p.socket(l.input)));
         let (Some(a), Some(b)) = ends else { continue };
         let points = curve(a, b);
         if back.hovered() && at.is_some_and(|p| far_from_curve(points, p) < 7.0 / zoom.min(1.0)) {
@@ -533,6 +556,12 @@ fn name_field(app: &mut App, ui: &mut Ui, id: u64, rect: Rect, label: &str) -> b
         let (_, text, _) = app.nodes.rename.take().expect("it is there");
         if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             let text = text.trim().to_owned();
+            // Such a node goes by the name of its group.
+            let group = app.graph().and_then(|l| l.node(id)?.group.as_ref().map(|g| g.id));
+            if let Some(g) = group.filter(|_| !text.is_empty()) {
+                app.edit("Rename node group", |p, _| p.graph_mut(g).into_iter().for_each(|g| g.name = text.clone()));
+                return true;
+            }
             app.edit_look(label, 0, |l| {
                 if let Some(n) = l.node_mut(id) {
                     n.name = text.clone();
@@ -547,16 +576,17 @@ fn name_field(app: &mut App, ui: &mut Ui, id: u64, rect: Rect, label: &str) -> b
 
 fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: bool) {
     let rect = place.rect;
-    let spec = n.kind.spec();
+    let groups = app.project.node_groups.clone();
+    let sockets = group::sockets(n, &groups);
     let selected = app.nodes.selected.contains(&n.id);
-    let viewed = app.preview.node == Some(n.id);
+    let viewed = app.preview.node == Some(app.nodes.whole_id(n.id));
     let frame = app.cursor.frame as i32;
     let r = ui.interact(rect, Id::unique(("node", n.id)), Sense::click_and_drag());
     let p = ui.painter().clone();
     let bend = n.kind == Kind::Reroute;
     if bend {
         let color = if selected { theme::ACCENT } else { theme::DIM };
-        p.line_segment([place.inputs[0], rect.right_center()], (2.0, color));
+        p.line_segment([place.inputs[0].1, rect.right_center()], (2.0, color));
     } else {
         p.rect_filled(rect.translate(vec2(2.0, 3.0)).expand(1.0), 7.0, Color32::from_black_alpha(70));
         p.rect_filled(rect, 6.0, Color32::from_rgb(42, 44, 49));
@@ -584,37 +614,38 @@ fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: 
     }
 
     if !bend && !n.folded {
-        for (i, name) in spec.inputs.iter().enumerate() {
-            let at = place.inputs[i] + vec2(11.0, 0.0);
-            let linked = look.input(n.id, i).is_some();
+        for ((i, name), (_, at)) in sockets.iter().zip(&place.inputs) {
+            let at = *at + vec2(11.0, 0.0);
+            let linked = look.input(n.id, *i).is_some();
             let color = if linked { theme::TEXT } else { theme::DIM };
             p.text(at, Align2::LEFT_CENTER, *name, FontId::proportional(11.5), color);
         }
-        if let (Some(o), true) = (place.output, spec.inputs.is_empty()) {
+        if let (Some(o), true) = (place.output, sockets.is_empty()) {
             let at = o - vec2(11.0, 0.0);
             p.text(at, Align2::RIGHT_CENTER, "Picture", FontId::proportional(11.5), theme::DIM);
         }
+        let all = group::shown(n, &groups);
         for (i, row) in &place.values {
-            let change = values::show(app, ui, *row, n, *i, frame);
-            let (id, i) = (n.id, *i);
-            match change {
+            let this = &all[*i];
+            let (id, i, name) = (n.id, *i, this.key.to_owned());
+            match values::show(app, ui, *row, id, this, frame) {
                 Some(Change::Set(v)) => {
-                    let label = spec.params[i].label;
                     let key = 0x4E_0000_0000 + (id.wrapping_mul(97) & 0xFFFF_FFFF) * 64 + i as u64;
-                    app.edit_look(label, key, |l| {
+                    app.edit_look(this.label, key, |l| {
                         if let Some(n) = l.node_mut(id) {
-                            n.set(spec.params[i].key, v);
+                            n.set(&name, v);
                         }
                     });
                 }
-                Some(Change::Files) => app.pick_node_pictures(id),
+                Some(Change::Files) => app.pick_node_files(id, name, &this.param.what),
                 None => {}
             }
+            show_dot(app, ui, look, n, this, *row);
         }
     }
 
     // Sockets last, so that they are above everything else.
-    let ends = place.inputs.iter().enumerate().map(|(i, p)| (End::To(n.id, i), *p));
+    let ends = place.inputs.iter().map(|(i, p)| (End::To(n.id, *i), *p));
     let ends: Vec<_> = ends.chain(place.output.map(|p| (End::From(n.id), p))).collect();
     for (end, at) in ends {
         // Easy to hit, however far out the surface is zoomed.
@@ -628,7 +659,7 @@ fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: 
         };
         p.circle(at, if hot { 6.0 } else { 4.5 }, color, Stroke::new(1.0, theme::LINE));
         if let (End::To(_, i), true) = (end, n.folded) {
-            s.clone().on_hover_text(spec.inputs[i]);
+            s.clone().on_hover_text(sockets.iter().find(|s| s.0 == i).map_or("", |s| s.1));
         }
         if s.drag_started_by(PointerButton::Primary) {
             app.nodes.drag_id += 1;
@@ -650,8 +681,62 @@ fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: 
     r.context_menu(|ui| super::node_menu(app, ui, n.id));
 }
 
+/// The dot at the left of a value. In a node group it says whether the value
+/// is on show outside, and on the node for a group whether it was set there.
+fn show_dot(app: &mut App, ui: &Ui, look: &Look, n: &Node, this: &group::Shown, row: Rect) {
+    let on_group = n.kind == Kind::Group && this.own;
+    let in_group = !app.nodes.path.is_empty();
+    if !on_group && !in_group {
+        return;
+    }
+    let at = pos2(n.pos[0], row.top() + ROW / 2.0);
+    let out = look.is_shown(n.id, this.key);
+    let hit = Rect::from_center_size(at, vec2(16.0, 18.0));
+    let r = ui.interact(hit, Id::unique(("dot", n.id, this.key)), Sense::click());
+    let size = if r.hovered() { 5.0 } else { 3.8 };
+    let color = Color32::from_rgb(110, 190, 120);
+    let fill = if out || !in_group { color } else { Color32::from_rgb(42, 44, 49) };
+    let line = if out || r.hovered() { color } else { theme::DIM };
+    ui.painter().circle(at, size, fill, Stroke::new(1.0, line));
+    let tip = match (in_group, out) {
+        (false, _) => "Set here. A click brings back the value of the group",
+        (true, false) => "Puts this value on show on the group, so that each use can set its own",
+        (true, true) => "This value is on show on the group. A click takes it off",
+    };
+    let r = r.on_hover_text(tip);
+    let (id, key) = (n.id, this.key.to_owned());
+    if on_group {
+        r.context_menu(|ui| {
+            if ui.button("Back to the value of the group").clicked() {
+                app.edit_look("Back to the value of the group", 0, |l| {
+                    l.node_mut(id).into_iter().for_each(|n| n.reset(&key));
+                });
+                ui.close();
+            }
+        });
+    }
+    if !r.clicked() {
+        return;
+    }
+    if in_group {
+        // “Strength” alone says little if there are two of them.
+        let taken = look.dials.iter().any(|d| d.name == this.label) || this.label == "Type";
+        let title = group::title(n, &app.project.node_groups);
+        let name = if taken { format!("{title}: {}", this.label.to_lowercase()) } else { this.label.to_owned() };
+        app.edit_look(if out { "Take a value off the group" } else { "Show a value on the group" }, 0, |l| {
+            l.show_value(id, &key, &name);
+        });
+    } else {
+        app.edit_look("Back to the value of the group", 0, |l| {
+            l.node_mut(id).into_iter().for_each(|n| n.reset(&key));
+        });
+    }
+}
+
 fn title(app: &mut App, ui: &mut Ui, n: &Node, head: Rect, viewed: bool) {
     let p = ui.painter().clone();
+    let groups = app.project.node_groups.clone();
+    let name = group::title(n, &groups);
     let square = |x: f32| Rect::from_center_size(pos2(x, head.center().y), Vec2::splat(18.0));
     let arrow = square(head.left() + 12.0);
     let c = arrow.center();
@@ -674,9 +759,9 @@ fn title(app: &mut App, ui: &mut Ui, n: &Node, head: Rect, viewed: bool) {
         r.on_hover_text(n.kind.spec().tip);
         let clip = p.with_clip_rect(text.intersect(p.clip_rect()));
         let color = if n.muted { theme::DIM } else { Color32::WHITE };
-        clip.text(text.left_center(), Align2::LEFT_CENTER, n.title(), FontId::proportional(12.5), color);
+        clip.text(text.left_center(), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color);
         if ui.rect_contains_pointer(text) && ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)) {
-            app.nodes.rename = Some((id, n.title().to_owned(), true));
+            app.rename_node(id);
         }
     }
     if n.kind != Kind::Output {
@@ -751,8 +836,9 @@ fn gesture(
                 app.nodes.gesture = None;
                 if let (true, Some(l), [(id, _)]) = (moved, into, nodes.as_slice()) {
                     let id = *id;
+                    let first = look.node(id).and_then(|n| first_socket(n, &app.project.node_groups)).unwrap_or(0);
                     app.edit_look("Move nodes", app.nodes.key(), |k| {
-                        if k.insert_in(l, id) {
+                        if k.insert_at(l, id, first) {
                             make_room(k, l.from, id);
                             make_room(k, id, l.to);
                         }
@@ -840,13 +926,13 @@ fn socket_near(look: &Look, places: &HashMap<u64, Place>, end: End, at: Pos2) ->
         let inside = p.rect.contains(at);
         match end {
             End::From(_) => {
-                let free = (0..p.inputs.len()).find(|i| look.input(n.id, *i).is_none());
-                for (i, q) in p.inputs.iter().enumerate() {
+                let free = p.inputs.iter().map(|s| s.0).find(|i| look.input(n.id, *i).is_none());
+                for (i, q) in p.inputs.iter().copied() {
                     let far = q.distance(at);
                     if far < SNAP {
-                        found.push((far, End::To(n.id, i), *q));
+                        found.push((far, End::To(n.id, i), q));
                     } else if inside && free == Some(i) {
-                        found.push((1000.0, End::To(n.id, i), *q));
+                        found.push((1000.0, End::To(n.id, i), q));
                     }
                 }
             }
@@ -874,10 +960,10 @@ mod tests {
         let a = l.add(Node::layers(Source::Shot, [0.0, 0.0]));
         let mix = l.add(Node::new(Kind::Mix, [300.0, 0.0]));
         l.connect(a, mix, 0);
-        let places: HashMap<u64, Place> = l.nodes.iter().map(|n| (n.id, place(n, 0))).collect();
+        let places: HashMap<u64, Place> = l.nodes.iter().map(|n| (n.id, place(n, &[], 0))).collect();
         let sockets = places[&mix].inputs.clone();
         let near = |at: Pos2| socket_near(&l, &places, End::From(a), at).map(|t| t.0);
-        assert_eq!(near(sockets[2] + vec2(-5.0, 3.0)), Some(End::To(mix, 2)));
+        assert_eq!(near(sockets[2].1 + vec2(-5.0, 3.0)), Some(End::To(mix, 2)));
         assert_eq!(near(places[&mix].rect.center_bottom() - vec2(0.0, 5.0)), Some(End::To(mix, 1)), "the first free");
         assert_eq!(near(pos2(250.0, 400.0)), None);
         assert_eq!(socket_near(&l, &places, End::To(mix, 1), pos2(20.0, 20.0)).map(|t| t.0), Some(End::From(a)));
@@ -885,15 +971,31 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_place_for_all_its_parts() {
-        for s in &anima_core::comp::SPECS {
-            let mut n = Node::new(s.kind, [10.0, 20.0]);
+        // A group with two inputs, of which the first is gone, and one value.
+        let mut g = Look::empty("g");
+        for slot in [1.0, 4.0] {
+            let mut n = Node::new(Kind::Entry, [0.0; 2]);
+            n.set_number("slot", slot);
+            g.add(n);
+        }
+        let blur = g.add(Node::new(Kind::Blur, [0.0; 2]));
+        g.show_value(blur, "size", "Size");
+        let groups = [Arc::new(g)];
+        let kinds = anima_core::comp::SPECS.iter().map(|s| Node::new(s.kind, [10.0, 20.0]));
+        for mut n in kinds.chain([Node::group(groups[0].id, [10.0, 20.0])]) {
             for folded in [false, true] {
                 n.folded = folded;
-                let p = place(&n, 0);
-                assert_eq!(p.inputs.len(), s.inputs.len());
-                assert_eq!(p.output.is_some(), s.kind != Kind::Output);
-                assert!(p.values.iter().all(|v| p.rect.contains_rect(v.1)), "{}", s.name);
-                assert!(p.inputs.iter().chain(&p.output).all(|q| p.rect.expand(0.1).contains(*q)), "{}", s.name);
+                let p = place(&n, &groups, 0);
+                let name = n.title();
+                assert_eq!(p.inputs.len(), group::sockets(&n, &groups).len());
+                assert_eq!(p.output.is_some(), n.kind != Kind::Output);
+                assert!(p.values.iter().all(|v| p.rect.contains_rect(v.1)), "{name}");
+                let sockets = p.inputs.iter().map(|s| s.1).chain(p.output);
+                assert!(sockets.into_iter().all(|q| p.rect.expand(0.1).contains(q)), "{name}");
+                if n.group.is_some() {
+                    assert_eq!(p.inputs.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 4]);
+                    assert_eq!((p.values.len(), first_socket(&n, &groups)), (!folded as usize, Some(1)));
+                }
             }
         }
     }

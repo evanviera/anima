@@ -1,9 +1,10 @@
 //! Nodes that change colours, each pixel by itself.
 
+use super::light::bright;
 use super::Ctx;
 use crate::color::{hsv_to_rgb, rgb_to_hsv};
-use crate::comp::{Curve, Swap, Value};
-use crate::pic::{straight, with_alpha, Pic};
+use crate::comp::{table, Curve, Swap, Value};
+use crate::pic::{light, shine, straight, with_alpha, Pic};
 
 pub fn luma(c: [f32; 3]) -> f32 {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
@@ -24,13 +25,30 @@ pub fn from_linear(v: f32) -> f32 {
     }
 }
 
-/// Changes the colour of what is painted and leaves the opacity.
+/// Changes the colour of what is painted and leaves the opacity. What is
+/// brighter than white stays as much brighter.
 fn recolour(c: &Ctx, pic: &Pic, f: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Pic {
     pic.cropped(c.rect).map(|p| {
         if p[3] <= 0.0 {
             return p;
         }
-        with_alpha(f(straight(p)).map(|v| v.clamp(0.0, 1.0)), p[3])
+        let k = shine(p);
+        with_alpha(f(straight(p)).map(|v| v.clamp(0.0, 1.0) * k), p[3])
+    })
+}
+
+/// Makes the bright parts shine: they get as much light as lamps have, which is
+/// seen in what glows, blurs and streaks do with them.
+pub fn lamps(c: &Ctx, pic: &Pic) -> Pic {
+    let (from, times) = (c.part("from"), c.number("times").max(1.0));
+    pic.cropped(c.rect).map(|p| {
+        // Less at soft edges, which would be hard ones otherwise.
+        let k = bright(p, from) * p[3] * p[3];
+        if k <= 0.0 {
+            return p;
+        }
+        let by = 1.0 + (times - 1.0) * k;
+        with_alpha(light(p).map(|v| from_linear(to_linear(v) * by)), p[3])
     })
 }
 
@@ -82,6 +100,17 @@ pub fn adjust(c: &Ctx, pic: &Pic) -> Pic {
         }
         p
     })
+}
+
+pub fn levels(c: &Ctx, pic: &Pic) -> Pic {
+    let (black, white) = (c.part("black"), c.part("white"));
+    let (low, high) = (c.part("low"), c.part("high"));
+    let power = 1.0 / c.number("middle").max(0.01);
+    let table = Table::new(|v| {
+        let v = ((v - black) / (white - black).max(1e-3)).clamp(0.0, 1.0);
+        low + (high - low) * v.powf(power)
+    });
+    recolour(c, pic, |p| p.map(|v| table.get(v)))
 }
 
 /// A smooth line through points that never swings past them.
@@ -176,6 +205,13 @@ pub fn gradient_map(c: &Ctx, pic: &Pic) -> Pic {
 pub fn flat(c: &Ctx, pic: &Pic) -> Pic {
     let colour = c.colour("colour");
     recolour(c, pic, |_| colour)
+}
+
+pub fn lut(c: &Ctx, pic: &Pic) -> Pic {
+    match table::of(c.node.value("file")) {
+        Some(t) => recolour(c, pic, |p| t.at(p)),
+        None => pic.cropped(c.rect),
+    }
 }
 
 /// How different two colours look, about 0..=1.
@@ -293,12 +329,13 @@ pub fn replace(c: &Ctx, pic: &Pic) -> Pic {
         let mut known: Vec<([u32; 3], [f32; 3])> = vec![([u32::MAX; 3], [0.0; 3]); 64];
         for p in row.iter_mut().filter(|p| p[3] > 0.0) {
             let c = straight(*p);
+            let k = shine(*p);
             let key = c.map(|v| (v * 1023.0 + 0.5) as u32);
             let slot = &mut known[(key[0].wrapping_mul(7) ^ key[1].wrapping_mul(31) ^ key[2]) as usize % 64];
             if slot.0 != key {
                 *slot = (key, palette.apply(key.map(|v| v as f32 / 1023.0)).map(|v| v.clamp(0.0, 1.0)));
             }
-            *p = with_alpha(slot.1, p[3]);
+            *p = with_alpha(slot.1.map(|v| v * k), p[3]);
         }
     });
     out

@@ -7,7 +7,7 @@ use crate::glide::closer;
 use crate::gpu::{self, CanvasCallback, DrawItem, Job, Op, ViewUniform};
 use crate::keys::{Go, Keymap};
 use crate::motion_tool;
-use crate::nodes::dropper;
+use crate::nodes::{dropper, handles};
 use crate::repeat::{stroke_label, Action};
 use crate::theme::{self, Icon};
 use crate::transform_tool::{Float, Grab};
@@ -150,6 +150,8 @@ enum Gesture {
     Transform(Grab),
     Camera(camera::Grab),
     Motion(Box<motion_tool::Grab>),
+    /// A point of a node.
+    Point(handles::Grab),
     /// A drawing on the light table, by its id.
     Peg(u64, Grab),
 }
@@ -236,6 +238,11 @@ impl Canvas {
     pub fn next_seed(&mut self) -> u64 {
         self.strokes += 1;
         self.strokes
+    }
+
+    /// Something is being changed that the finished picture has to wait for.
+    pub fn holds_picture(&self) -> bool {
+        !matches!(self.gesture, Gesture::None | Gesture::Point(_))
     }
 
     /// What is on screen differs from what is stored.
@@ -545,6 +552,11 @@ impl App {
             }
             return;
         }
+        let matrix = self.canvas.matrix(self.files.ctx.pixels_per_point());
+        if let Some(grab) = self.grab_node_point(m.pos, &matrix).filter(|_| button == PointerButton::Primary) {
+            self.canvas.gesture = Gesture::Point(grab);
+            return;
+        }
         self.stop();
         if button == PointerButton::Primary && (self.tool == Tool::Picker || (keys.alt && picks(self.tool))) {
             self.canvas.gesture = Gesture::Pick;
@@ -671,6 +683,10 @@ impl App {
                 let matrix = self.canvas.matrix(ppp);
                 self.drag_motion(&mut grab, m.paper, &matrix, keys.shift, keys.alt);
                 self.canvas.gesture = Gesture::Motion(grab);
+            }
+            Gesture::Point(grab) => {
+                let (grab, matrix) = (*grab, self.canvas.matrix(ppp));
+                self.drag_node_point(&grab, m.pos, &matrix);
             }
             Gesture::Peg(id, grab) => {
                 let (id, grab) = (*id, *grab);
@@ -1382,6 +1398,8 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
         rig.paint(painter, m);
     }
 
+    app.paint_node_points(painter, paper);
+
     // Brush outline and mouse cursor.
     let hovered = response.contains_pointer() || app.canvas.busy();
     let pointer = ui.input(|i| i.pointer.latest_pos()).filter(|_| hovered);
@@ -1400,7 +1418,9 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
         Gesture::Size { start, .. } => Some(*start),
         _ => None,
     };
-    let show_brush = (app.tool.paints() || keys.size) && !panning && !picking && !keys.rotate;
+    let on_point = matches!(app.canvas.gesture, Gesture::Point(_))
+        || !app.canvas.busy() && pointer.is_some_and(|p| app.over_node_point(p, paper));
+    let show_brush = (app.tool.paints() || keys.size) && !panning && !picking && !keys.rotate && !on_point;
     if let Some(c) = sized.or(pointer.filter(|_| show_brush)).or(sizing.then(|| response.rect.center())) {
         let ring: Vec<Pos2> = (0..48)
             .map(|i| {
@@ -1425,6 +1445,7 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
             _ if keys.rotate => CursorIcon::AllScroll,
             _ if sized.is_some() || keys.size => CursorIcon::ResizeHorizontal,
             _ if taking => CursorIcon::Crosshair,
+            _ if on_point => CursorIcon::Move,
             Tool::Transform => app.canvas.float.as_ref().map_or(CursorIcon::Default, |f| f.cursor(p, m)),
             Tool::Camera => app.camera_cursor(p, paper),
             Tool::Motion => app.motion_cursor(p, paper, keys.ctrl),
@@ -1475,8 +1496,7 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect, finished: bool) {
     if app.final_on() {
         // Nobody should wonder why the colours are different, or why nothing
         // happens yet.
-        let node = app.preview.node.and_then(|id| app.project.look_of(app.shot())?.node(id));
-        let one = node.map(|n| format!("Only up to “{}”", n.title()));
+        let one = app.viewed_node().map(|n| format!("Only up to “{n}”"));
         let text = match (finished, app.preview.working) {
             _ if one.is_some() => one.as_deref().unwrap_or_default(),
             (true, false) => "Final picture",

@@ -51,20 +51,21 @@ pub fn steps(
     live: &[(usize, &Arc<Image>)],
     colored: &dyn Fn(usize) -> Option<Arc<Image>>,
 ) -> Vec<Step> {
-    steps_of(layers, frame, live, colored, &|_| true)
+    steps_of(layers, (frame, 0.0), live, colored, &|_| true)
 }
 
 /// The same with only the layers that `keep` lets through. What they are
-/// blended with inside their folders is left out with the others.
+/// blended with inside their folders is left out with the others. Moves can be
+/// asked for a part of a frame before or after it.
 pub fn steps_of(
     layers: &[Arc<Layer>],
-    frame: u32,
+    (frame, off): (u32, f32),
     live: &[(usize, &Arc<Image>)],
     colored: &dyn Fn(usize) -> Option<Arc<Image>>,
     keep: &dyn Fn(usize) -> bool,
 ) -> Vec<Step> {
     let depth = layers.iter().map(|l| l.depth).min().unwrap_or(0);
-    let mut p = Program { layers, frame, live, colored, keep, out: Vec::new(), open: None };
+    let mut p = Program { layers, frame, off, live, colored, keep, out: Vec::new(), open: None };
     p.run(0..layers.len(), depth, None);
     p.out
 }
@@ -77,6 +78,7 @@ pub fn colors(layers: &[Arc<Layer>], frame: u32, canvas: IRect) -> impl Fn(usize
 struct Program<'a> {
     layers: &'a [Arc<Layer>],
     frame: u32,
+    off: f32,
     live: &'a [(usize, &'a Arc<Image>)],
     colored: &'a dyn Fn(usize) -> Option<Arc<Image>>,
     keep: &'a dyn Fn(usize) -> bool,
@@ -149,7 +151,7 @@ impl Program<'_> {
     }
 
     fn place(&self, idx: usize, around: Option<Affine>) -> Option<Affine> {
-        motion::join(motion::of(self.layers, idx).place(self.frame as i32), around)
+        motion::join(motion::of(self.layers, idx).place_near(self.frame as i32, self.off), around)
     }
 
     /// Adds a layer or folder that is seen at `place`. False if it shows

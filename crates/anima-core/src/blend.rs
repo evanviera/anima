@@ -273,11 +273,16 @@ pub fn over(dst: [f32; 4], src: [f32; 4], mode: BlendMode, atop: bool) -> [f32; 
         }
         return out;
     }
-    let b: [f32; 3] = std::array::from_fn(|i| (dst[i] / da).min(1.0));
-    let s: [f32; 3] = std::array::from_fn(|i| (src[i] / sa).min(1.0));
+    // Modes know colours up to white. What is brighter is mixed as if it were
+    // just white, and is as much brighter afterwards.
+    let most = |p: [f32; 4]| p[0].max(p[1]).max(p[2]).max(p[3]);
+    let (most_b, most_s) = (most(dst), most(src));
+    let b: [f32; 3] = std::array::from_fn(|i| dst[i] / most_b);
+    let s: [f32; 3] = std::array::from_fn(|i| src[i] / most_s);
+    let k = sa * da * (most_b / da).max(most_s / sa);
     let m = mode.mix(b, s);
     for i in 0..3 {
-        out[i] = src[i] * bare + dst[i] * (1.0 - sa) + sa * da * m[i];
+        out[i] = src[i] * bare + dst[i] * (1.0 - sa) + k * m[i];
     }
     out
 }

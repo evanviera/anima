@@ -1245,9 +1245,10 @@ impl eframe::App for App {
             for cmd in commands::pressed(&ctx) {
                 self.run(cmd, &ctx);
             }
-            let tab = self.tab_pressed.take().and_then(|m| Keymap::get(&ctx).find(egui::Key::Tab, m));
-            if let Some(cmd) = tab {
-                self.run(cmd, &ctx);
+            if let Some(m) = self.tab_pressed.take() {
+                if !self.node_tab(&ctx, m) {
+                    keys.find(egui::Key::Tab, m).into_iter().for_each(|cmd| self.run(cmd, &ctx));
+                }
             }
         }
         let area = match self.film.on {

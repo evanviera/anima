@@ -975,6 +975,10 @@ pub struct Project {
     pub sounds: Vec<Sound>,
     pub groups: Vec<Group>,
     pub looks: Vec<Arc<Look>>,
+    /// The look that goes on top of every shot, whatever its own is.
+    pub film_look: Option<u64>,
+    /// Set-ups of nodes that looks can use, by any name.
+    pub node_groups: Vec<Arc<Look>>,
     /// Versions of the film. None as long as it is just all shots in a row.
     pub cuts: Vec<Arc<Cut>>,
     /// The version that is being worked on.
@@ -1007,6 +1011,8 @@ impl Project {
             sounds: Vec::new(),
             groups: Group::usual(),
             looks: Vec::new(),
+            film_look: None,
+            node_groups: Vec::new(),
             cuts: Vec::new(),
             cut: 0,
             media: Vec::new(),
@@ -1061,6 +1067,10 @@ impl Project {
     pub fn look_of(&self, shot: &Shot) -> Option<&Arc<Look>> {
         self.look(shot.look?)
     }
+    /// The look of the whole film.
+    pub fn look_of_film(&self) -> Option<&Arc<Look>> {
+        self.look(self.film_look?)
+    }
     pub fn look_mut(&mut self, id: u64) -> Option<&mut Look> {
         self.looks.iter_mut().find(|l| l.id == id).map(Arc::make_mut)
     }
@@ -1074,6 +1084,7 @@ impl Project {
         for s in self.shots.iter_mut().filter(|s| s.look == Some(id)) {
             Arc::make_mut(s).look = None;
         }
+        self.film_look = self.film_look.filter(|l| *l != id);
     }
 
     /// The project frame a shot starts at, when everything is played in order.
@@ -1089,9 +1100,8 @@ impl Project {
     /// which takes a look of its own for the second half.
     pub fn split_shot(&mut self, idx: usize, frame: u32) -> bool {
         let Some(mut tail) = self.shot_mut(idx).split_at(frame) else { return false };
-        if let Some(look) = self.look_of(&tail).filter(|l| !l.key_frames(&[]).is_empty()).cloned() {
-            let mut own = look.duplicate(self.free_look_name(&look.name));
-            own.shift_keys(-(frame as i32));
+        if let Some(look) = self.look_of(&tail).filter(|l| self.has_look_keys(l)).cloned() {
+            let own = self.shifted_look(&look, self.free_look_name(&look.name), -(frame as i32));
             tail.look = Some(own.id);
             self.looks.push(Arc::new(own));
         }

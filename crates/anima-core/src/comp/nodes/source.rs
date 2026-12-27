@@ -153,3 +153,46 @@ pub fn clouds(c: &Ctx) -> Pic {
         }
     })
 }
+
+pub fn shape(c: &Ctx) -> Pic {
+    let colour = c.colour("colour");
+    let (w, h) = (c.scene.project.width as f32, c.scene.project.height as f32);
+    let (cx, cy) = (c.part("x") * w, c.part("y") * h);
+    let (rx, ry) = (c.part("width") * w / 2.0, c.part("height") * h / 2.0);
+    let (s, co) = c.number("turn").to_radians().sin_cos();
+    let oval = c.choice("type") == 0;
+    let round = c.part("round") * rx.min(ry);
+    let invert = c.is_on("invert");
+    let place = match c.is_on("camera") {
+        true => c.scene.camera(1.0),
+        false => c.scene.reduce(),
+    };
+    let Some(inv) = place.invert() else { return Pic::new(c.rect) };
+    // At least as wide as a pixel of the result.
+    let soft = c.number("soft").max(inv.a.hypot(inv.b));
+    let empty = rx <= 0.0 || ry <= 0.0;
+    Pic::from_fn(c.rect, |x, y| {
+        let (x, y) = inv.apply(x as f32 + 0.5, y as f32 + 0.5);
+        let (x, y) = (x - cx, y - cy);
+        let (x, y) = ((x * co + y * s).abs(), (y * co - x * s).abs());
+        // How far it is from the edge, below 0 inside.
+        let far = if empty {
+            f32::MAX
+        } else if oval {
+            // Exact on the axes, and close to it everywhere else.
+            let k = (x / rx).hypot(y / ry);
+            let slope = (x / (rx * rx)).hypot(y / (ry * ry));
+            if slope > 0.0 {
+                (k * (k - 1.0) / slope).max(-rx.min(ry))
+            } else {
+                -rx.min(ry)
+            }
+        } else {
+            let (u, v) = (x - rx + round, y - ry + round);
+            u.max(0.0).hypot(v.max(0.0)) + u.max(v).min(0.0) - round
+        };
+        let t = (0.5 - far / soft).clamp(0.0, 1.0);
+        let k = t * t * (3.0 - 2.0 * t);
+        with_alpha(colour, if invert { 1.0 - k } else { k })
+    })
+}

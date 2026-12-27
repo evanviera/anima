@@ -40,17 +40,22 @@ pub fn diamond(p: &Painter, c: Pos2, r: f32, fill: Color32, line: Stroke) {
 
 impl App {
     pub fn key_rows(&self) -> Vec<Row> {
-        let look = self.project.look_of(self.shot());
-        let look = look.is_some_and(|l| self.nodes.open || !l.key_frames(&[]).is_empty());
+        let look = self.keyed_look().is_some_and(|l| self.nodes.open || !l.key_frames(&[]).is_empty());
         let motion = self.tool == Tool::Motion || !self.motion_keys().is_empty();
         let rows = [(self.camera_in_use(), Row::Camera), (motion, Row::Motion), (look, Row::Look)];
         rows.into_iter().filter(|r| r.0).map(|r| r.1).collect()
     }
 
+    /// The look whose keys are shown, or the node group that is open.
+    fn keyed_look(&self) -> Option<&Arc<Look>> {
+        let open = if self.nodes.open { self.graph() } else { None };
+        open.or(self.project.look_of(self.shot())).or(self.project.look_of_film())
+    }
+
     /// The nodes whose keys the timeline shows. None means all.
     fn keyed_nodes(&self) -> Vec<u64> {
         let picked = if self.nodes.open { self.nodes.selected.clone() } else { Vec::new() };
-        let look = self.project.look_of(self.shot());
+        let look = self.keyed_look();
         // Without keys in the selection those of the others are of more use.
         let any = !picked.is_empty() && look.is_some_and(|l| !l.key_frames(&picked).is_empty());
         if any {
@@ -72,7 +77,7 @@ impl App {
                 keys.map(|f| (f, self.motion_ease(f).unwrap_or_default())).collect()
             }
             Row::Look => {
-                let Some(l) = self.project.look_of(self.shot()) else { return Vec::new() };
+                let Some(l) = self.keyed_look() else { return Vec::new() };
                 let nodes = self.keyed_nodes();
                 l.key_frames(&nodes).into_iter().map(|f| (f, l.ease_at(&nodes, f).unwrap_or_default())).collect()
             }
@@ -98,7 +103,7 @@ impl App {
                     }
                 }
                 Before::Look(l) => {
-                    if let Some(look) = p.look_mut(l.id) {
+                    if let Some(look) = p.graph_mut(l.id) {
                         *look = Look::clone(&l);
                         look.move_keys(&nodes, from, to);
                     }
@@ -109,9 +114,9 @@ impl App {
     }
 
     fn edit_look_keys(&mut self, label: &str, f: impl FnOnce(&mut Look, &[u64])) {
-        let (nodes, id) = (self.keyed_nodes(), self.shot().look);
+        let (nodes, id) = (self.keyed_nodes(), self.keyed_look().map(|l| l.id));
         self.edit(label, |p, _| {
-            if let Some(l) = id.and_then(|id| p.look_mut(id)) {
+            if let Some(l) = id.and_then(|id| p.graph_mut(id)) {
                 f(l, &nodes);
             }
         });
@@ -196,7 +201,7 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, row: Row, line: Rect, keys: &[(i3
                 let before = list.iter().map(motion).collect();
                 (!app.refuse_locked(&list)).then_some(Before::Motion(before))
             }
-            Row::Look => app.project.look_of(app.shot()).cloned().map(Before::Look),
+            Row::Look => app.keyed_look().cloned().map(Before::Look),
         };
         app.timeline.drag = Some(match (key, before) {
             (Some(from), Some(before)) => Drag::Key { row, from, before },
@@ -312,7 +317,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, rows: &[Row], area: Rect) {
             Row::Camera => (Icon::Camera, "Camera".to_owned(), app.tool == Tool::Camera),
             Row::Motion => (Icon::Motion, format!("Motion of {}", app.movers_name()), app.tool == Tool::Motion),
             Row::Look => {
-                let name = app.project.look_of(app.shot()).map_or("", |l| &l.name);
+                let name = app.keyed_look().map_or("", |l| &l.name);
                 let some = if app.keyed_nodes().is_empty() { "" } else { " (selected)" };
                 (Icon::Nodes, format!("{name}{some}"), app.nodes.open)
             }

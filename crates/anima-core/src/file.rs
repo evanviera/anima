@@ -11,7 +11,7 @@
 
 use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose, View};
-use crate::comp::{Backdrop, File, Kind, Look, Node, Source, Value};
+use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
 use crate::image::{Image, Tile};
@@ -32,9 +32,9 @@ const HEADER: u64 = 24;
 /// 1: the first one. 2: sound, and layers that colour in lines. 3: cameras,
 /// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
 /// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
-/// by curves. Files that do not use these are still written in the oldest version
-/// that can hold them.
-const VERSION: u32 = 7;
+/// by curves. 8: more nodes for looks, for lenses, light and the camera. Files that
+/// do not use these are still written in the oldest version that can hold them.
+const VERSION: u32 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -75,6 +75,11 @@ struct Manifest {
     groups: Option<Vec<GroupDto>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     looks: Vec<LookDto>,
+    /// By place in that list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    film_look: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    node_groups: Vec<LookDto>,
     /// Picture files of the looks: (name, offset, length)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<(String, u64, u64)>,
@@ -203,6 +208,18 @@ struct LookDto {
     links: Vec<(u32, u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     backdrops: Vec<BackdropDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dials: Vec<DialDto>,
+}
+
+/// A value inside of a node group that is on show outside.
+#[derive(Serialize, Deserialize)]
+struct DialDto {
+    key: String,
+    name: String,
+    /// By place in the list of nodes.
+    node: u32,
+    of: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,6 +239,9 @@ struct NodeDto {
     folded: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     name: String,
+    /// By place in the list of node groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<u32>,
     values: BTreeMap<String, ValueDto>,
 }
 
@@ -295,7 +315,7 @@ fn needs_new_curves(p: &Project) -> bool {
         let new = |k: &motion::Key| k.ease.is_new() || k.grip != Grip::Joined;
         !is_usual(&(c.before, c.after)) || c.keys().iter().any(new)
     }) || p.shots.iter().any(|s| s.camera.whole().is_some_and(odd))
-        || p.looks.iter().any(|l| l.has_new_easing())
+        || p.looks.iter().chain(&p.node_groups).any(|l| l.has_new_easing())
         || strips.into_iter().any(|s| odd(&s.view) || odd(&s.opacity) || odd(&s.volume))
 }
 
@@ -555,17 +575,16 @@ fn or(v: f32, d: f32) -> f32 {
 const MAX_TRACKS: usize = 1000;
 const MAX_STRIPS: usize = 1 << 18;
 
-fn look_out(l: &Look, groups: &[Group], pictures: &mut Vec<Arc<File>>) -> LookDto {
+fn look_out(l: &Look, p: &Project, pictures: &mut Vec<Arc<File>>) -> LookDto {
+    // One that is gone gets a number that nothing has.
+    let at = |i: Option<usize>| i.map_or(u32::MAX, |i| i as u32);
     let mut value = |v: &Value| match v {
         Value::Number(k) => ValueDto::Number(keyed_out(k, |v| *v)),
         Value::Colour(k) => ValueDto::Colour(keyed_out(k, |v| *v)),
         Value::Source(Source::Shot) => ValueDto::Shot,
         Value::Source(Source::Rest) => ValueDto::Rest,
         Value::Source(Source::Layer(n)) => ValueDto::Layer(n.clone()),
-        Value::Source(Source::Group(id)) => {
-            // One that is gone gets a number that nothing has.
-            ValueDto::Group(groups.iter().position(|g| g.id == *id).map_or(u32::MAX, |i| i as u32))
-        }
+        Value::Source(Source::Group(id)) => ValueDto::Group(at(p.groups.iter().position(|g| g.id == *id))),
         Value::Pictures(files) => ValueDto::Pictures(
             files
                 .iter()
@@ -591,13 +610,18 @@ fn look_out(l: &Look, groups: &[Group], pictures: &mut Vec<Arc<File>>) -> LookDt
             .iter()
             .map(|n| {
                 let spec = n.kind.spec();
+                let keys: Vec<&str> = match &n.group {
+                    Some(g) => g.keys.iter().map(String::as_str).collect(),
+                    None => spec.params.iter().map(|p| p.key).collect(),
+                };
                 NodeDto {
                     kind: spec.id.into(),
                     pos: n.pos,
                     muted: n.muted,
                     folded: n.folded,
                     name: n.name.clone(),
-                    values: spec.params.iter().zip(&n.values).map(|(p, v)| (p.key.into(), value(v))).collect(),
+                    group: n.group.as_ref().map(|g| at(p.node_groups.iter().position(|o| o.id == g.id))),
+                    values: keys.into_iter().zip(&n.values).map(|(k, v)| (k.into(), value(v))).collect(),
                 }
             })
             .collect(),
@@ -607,11 +631,19 @@ fn look_out(l: &Look, groups: &[Group], pictures: &mut Vec<Arc<File>>) -> LookDt
             .iter()
             .map(|b| BackdropDto { name: b.name.clone(), rect: b.rect, colour: b.colour })
             .collect(),
+        dials: l
+            .dials
+            .iter()
+            .filter_map(|d| {
+                Some(DialDto { key: d.key.clone(), name: d.name.clone(), node: place(d.node)?, of: d.of.clone() })
+            })
+            .collect(),
         name: l.name,
     }
 }
 
-fn look_in(d: LookDto, groups: &[Group], pictures: &[Arc<File>]) -> Look {
+/// `node_groups` are the ids that the node groups of the file have now.
+fn look_in(d: LookDto, groups: &[Group], node_groups: &[u64], pictures: &[Arc<File>]) -> Look {
     let value = |v: ValueDto| match v {
         ValueDto::Number(k) => Value::Number(keyed_in(k, |v| v)),
         ValueDto::Colour(k) => Value::Colour(keyed_in(k, |v| v)),
@@ -633,6 +665,10 @@ fn look_in(d: LookDto, groups: &[Group], pictures: &[Arc<File>]) -> Look {
     for mut n in d.nodes.into_iter().take(MAX_NODES) {
         ids.push(Kind::from_id(&n.kind).map(|kind| {
             let mut node = Node::new(kind, n.pos);
+            if kind == Kind::Group {
+                let id = n.group.and_then(|i| node_groups.get(i as usize)).copied().unwrap_or(0);
+                node = Node::group(id, n.pos);
+            }
             (node.muted, node.folded, node.name) = (n.muted, n.folded, std::mem::take(&mut n.name));
             for (key, v) in n.values {
                 node.set(&key, value(v));
@@ -648,6 +684,9 @@ fn look_in(d: LookDto, groups: &[Group], pictures: &[Arc<File>]) -> Look {
     }
     for b in d.backdrops.into_iter().take(MAX_NODES) {
         look.backdrops.push(Backdrop { rect: b.rect, colour: b.colour, ..Backdrop::new(b.name) });
+    }
+    for d in d.dials.into_iter().take(MAX_NODES) {
+        look.dials.extend(id(d.node).map(|node| Dial { key: d.key, name: d.name, node, of: d.of }));
     }
     look.sane()
 }
@@ -822,9 +861,13 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let groups = project.groups.len() != usual.len()
         || project.groups.iter().zip(&usual).any(|(a, b)| !a.same_as(b))
         || project.shots.iter().flat_map(|s| &s.layers).any(|l| l.group.is_some())
-        || !project.looks.is_empty();
+        || !project.looks.is_empty()
+        || !project.node_groups.is_empty();
     let newest = groups || project.shots.iter().any(|s| s.camera != Camera::default());
-    let looks: Vec<LookDto> = project.looks.iter().map(|l| look_out(l, &project.groups, &mut files.pictures)).collect();
+    let mut out = |l: &Arc<Look>| look_out(l, project, &mut files.pictures);
+    let looks: Vec<LookDto> = project.looks.iter().map(&mut out).collect();
+    let place = |look: Option<u64>| project.looks.iter().position(|l| Some(l.id) == look).map(|i| i as u32);
+    let node_groups: Vec<LookDto> = project.node_groups.iter().map(&mut out).collect();
     let shots: Vec<ShotDto> = project
         .shots
         .iter()
@@ -834,7 +877,7 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
             sounds: files.sounds(&s.sounds),
             camera: s.camera.whole().filter(|v| **v != View::default()).map(view_out),
             camera_curves: s.camera.whole().is_none().then(|| camera_out(&s.camera)),
-            look: s.look.and_then(|id| project.looks.iter().position(|l| l.id == id)).map(|i| i as u32),
+            look: place(s.look),
             layers: s
                 .layers
                 .iter()
@@ -929,6 +972,8 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
+            _ if !project.node_groups.is_empty() || project.film_look.is_some() => 8,
+            _ if project.looks.iter().any(|l| l.has_new_nodes()) => 8,
             _ if project.shots.iter().any(|s| s.camera.whole().is_none()) => 7,
             _ if needs_new_curves(project) => 6,
             _ if moving => 5,
@@ -952,6 +997,8 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
             project.groups.iter().map(of).collect()
         }),
         looks,
+        film_look: place(project.film_look),
+        node_groups,
         pictures,
         movies,
         media,
@@ -1046,7 +1093,14 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
     for (name, at, len) in m.pictures {
         pictures.push(Arc::new(File::new(name, slice(at, len)?.to_vec())));
     }
-    project.looks = m.looks.into_iter().map(|l| Arc::new(look_in(l, &project.groups, &pictures))).collect();
+    // They can use each other, so all have their ids before any is read.
+    let ids: Vec<u64> = m.node_groups.iter().map(|_| crate::doc::new_id()).collect();
+    let inside = |l: LookDto| look_in(l, &project.groups, &ids, &pictures);
+    let looks = m.looks.into_iter().map(|l| Arc::new(inside(l))).collect();
+    let node_groups = m.node_groups.into_iter().zip(&ids).map(|(l, id)| Arc::new(Look { id: *id, ..inside(l) }));
+    let node_groups = node_groups.collect();
+    (project.looks, project.node_groups) = (looks, node_groups);
+    project.film_look = m.film_look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
     let mut shots = Vec::new();
     for s in m.shots {
         let mut shot = Shot::new(s.name);
@@ -1336,15 +1390,15 @@ mod tests {
         assert_eq!(camera_in(BTreeMap::new()), Camera::default());
     }
 
-    /// Uses everything version 3 has.
-    fn with_looks() -> Project {
+    /// Uses everything version 3 has, and with `new` the nodes that came later.
+    fn with_nodes(new: bool) -> Project {
         let mut p = project();
         p.groups[1].depth = 0.5;
         p.groups.push(Group::new("Fog", 3));
         let fog = p.groups[4].id;
         let mut look = Look::for_shot("Night", &p.shots[0]);
         let file = Arc::new(File::new("paper.png", vec![9; 50]));
-        for k in crate::comp::SPECS.iter().filter(|s| s.kind != Kind::Output) {
+        for k in crate::comp::SPECS.iter().filter(|s| s.kind != Kind::Output && (new || !s.kind.is_new())) {
             let mut n = Node::new(k.kind, [3.0, -4.5]);
             n.muted = k.kind == Kind::Blur;
             let id = n.id;
@@ -1370,6 +1424,7 @@ mod tests {
         shot.camera.add_key(12, Pose { x: 5.0, y: -6.0, zoom: 0.5, turn: 15.0 });
         shot.camera.set_ease(12, Ease::Linear);
         p.looks = vec![Arc::new(look), Arc::new(copy)];
+        p.film_look = new.then(|| p.looks[0].id);
         p
     }
 
@@ -1383,14 +1438,30 @@ mod tests {
         p.groups.swap(0, 1);
         assert_eq!(version(&p, "v3a"), 3);
 
-        let p = with_looks();
-        assert_eq!(version(&p, "v3b"), 3);
+        assert_eq!(version(&with_nodes(false), "v3b"), 3, "older versions of the program can still open it");
+        let p = with_nodes(true);
+        assert_eq!(version(&p, "v3b"), 8);
+        // New values of nodes that there have always been.
+        for (kind, key, value, want) in [
+            (Kind::Glow, "type", 1.0, 3),
+            (Kind::Glow, "type", 2.0, 8),
+            (Kind::LensBlur, "shape", 2.0, 3),
+            (Kind::LensBlur, "shape", 6.0, 8),
+            (Kind::LensBlur, "rim", 20.0, 8),
+        ] {
+            let mut p = with_nodes(false);
+            let id = p.looks[0].id;
+            let n = p.look_mut(id).unwrap().nodes.iter_mut().find(|n| n.kind == kind).unwrap();
+            n.set_number(key, value);
+            assert_eq!(version(&p, "v8"), want, "{kind:?} {key} {value}");
+        }
         let q = parse(&bytes(&p, "v3c")).unwrap();
         assert!(p.groups.iter().zip(&q.groups).all(|(a, b)| a.same_as(b)) && q.groups.len() == 5);
         let (a, b) = (&p.shots[0], &q.shots[0]);
         assert_eq!(a.camera, b.camera);
         assert_eq!(b.layers[0].group, Some(q.groups[4].id));
         assert_eq!(b.look, Some(q.looks[1].id));
+        assert_eq!(q.film_look, p.film_look.map(|_| q.looks[0].id));
         assert_eq!(q.shots[1].look, None);
         for (a, b) in p.looks.iter().zip(&q.looks) {
             assert_eq!((&a.name, a.nodes.len(), a.links.len()), (&b.name, b.nodes.len(), b.links.len()));
@@ -1415,8 +1486,53 @@ mod tests {
     }
 
     #[test]
+    fn node_groups_are_kept() {
+        let mut p = with_nodes(true);
+        let look = p.looks[0].id;
+        let blur = p.looks[0].nodes.iter().find(|n| n.kind.spec().params.iter().any(|p| p.key == "size")).unwrap().id;
+        let a = p.make_node_group(look, &[blur], "Inner").unwrap();
+        let ga = p.node_groups[0].id;
+        p.graph_mut(ga).unwrap().show_value(blur, "size", "Size");
+        let key = p.node_groups[0].dials[0].key.clone();
+        let b = p.make_node_group(look, &[a], "Outer").unwrap();
+        let gb = p.node_groups[1].id;
+        p.graph_mut(gb).unwrap().show_value(a, &key, "How large");
+        let key = p.node_groups[1].dials[0].key.clone();
+        p.graph_mut(look).unwrap().node_mut(b).unwrap().set_number(&key, 33.0);
+        // The outer one first: it uses one that is read later.
+        p.node_groups.reverse();
+        assert_eq!(version(&p, "g1"), 8);
+        let q = parse(&bytes(&p, "g2")).unwrap();
+        assert_eq!(q.node_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Outer", "Inner"]);
+        let outer = |n: &&Node| n.group.as_ref().is_some_and(|g| g.id == q.node_groups[0].id);
+        let n = q.looks[0].nodes.iter().find(outer).unwrap();
+        let all = crate::comp::group::shown(n, &q.node_groups);
+        assert_eq!((all.len(), all[0].label, all[0].own), (1, "How large", true));
+        assert_eq!(*all[0].value, Value::Number(Keyed::new(33.0)));
+        assert_eq!(all[0].param.key, "size");
+        // Without any look they are still there.
+        let mut only = Project::new("p", 8, 8, 24.0);
+        only.node_groups = p.node_groups.clone();
+        assert_eq!((version(&only, "g3"), parse(&bytes(&only, "g4")).unwrap().node_groups.len()), (8, 2));
+        // Links to groups and nodes that do not exist.
+        let good = bytes(&p, "g5");
+        for (from, to) in [("\"group\":0", "\"group\":7"), ("\"group\":1", "\"group\":0"), ("\"node\":0", "\"node\":9")]
+        {
+            let at = u64::from_le_bytes(good[8..16].try_into().unwrap()) as usize;
+            let json = String::from_utf8(good[at..].to_vec()).unwrap();
+            assert!(json.contains(from), "{from}");
+            let json = json.replace(from, to);
+            let mut bad = good[..at].to_vec();
+            bad.extend(json.as_bytes());
+            bad[16..24].copy_from_slice(&(json.len() as u64).to_le_bytes());
+            let q = parse(&bad).unwrap();
+            crate::comp::final_px(&q, &q.shots[0], 0, true);
+        }
+    }
+
+    #[test]
     fn damaged_looks_are_loaded_as_well_as_possible() {
-        let good = bytes(&with_looks(), "v3d");
+        let good = bytes(&with_nodes(true), "v3d");
         let at = u64::from_le_bytes(good[8..16].try_into().unwrap()) as usize;
         // Numbers, names and brackets of the description changed at random.
         for i in 0..6000usize {
@@ -1436,7 +1552,7 @@ mod tests {
         for (from, to) in [
             ("\"links\":[", "\"links\":[[2,2,0],[5,2,0],[2,5,0],[1,2,900],[4000000000,1,0],"),
             ("\"kind\":\"mix\"", "\"kind\":\"unheard_of\""),
-            ("\"group\":4", "\"group\":77"),
+            ("{\"group\":4}", "{\"group\":77}"),
             ("\"look\":1", "\"look\":9"),
             ("\"pictures\":[0,0]", "\"pictures\":[0,8]"),
         ] {

@@ -3,6 +3,7 @@
 //! picture. Looks belong to the project, and several shots can use the same.
 //!
 //! * [`kinds`]  what nodes there are
+//! * [`group`]  nodes that are used together, like a single one
 //! * [`stage`]  layers seen through the camera
 //! * [`eval`]   working out a look for one frame
 //! * `nodes`    what each node does with its pictures
@@ -12,11 +13,15 @@
 //! is scaled with it.
 
 pub mod eval;
+pub mod group;
 pub mod kinds;
 mod nodes;
 pub mod stage;
+pub mod starters;
+pub mod table;
 
 pub use eval::{final_px, picture, stamp, Memo, Scene};
+pub use group::{Dial, Use};
 pub use kinds::{Family, Kind, Param, Spec, Unit, What, SPECS};
 pub use nodes::{curve_at, gradient_at};
 
@@ -149,7 +154,7 @@ impl Value {
             What::Blend(b) => Value::Number(Keyed::new(b.index() as f32)),
             What::Colour(c) => Value::Colour(Keyed::new(*c)),
             What::Source => Value::Source(Source::Shot),
-            What::Pictures => Value::Pictures(Vec::new()),
+            What::Pictures | What::Table => Value::Pictures(Vec::new()),
             What::Curves => Value::Curves(Box::new([line(), line(), line(), line()])),
             What::Gradient => {
                 Value::Gradient(vec![(0.0, [0.12, 0.08, 0.28]), (0.5, [0.8, 0.36, 0.38]), (1.0, [1.0, 0.92, 0.7])])
@@ -200,8 +205,27 @@ impl Value {
                 p.truncate(256);
                 Value::Palette(p)
             }
-            (v @ Value::Source(_), What::Source) | (v @ Value::Pictures(_), What::Pictures) => v,
+            (v @ Value::Source(_), What::Source) => v,
+            (v @ Value::Pictures(_), What::Pictures | What::Table) => v,
             _ => Value::default_for(what),
+        }
+    }
+
+    /// Repairs numbers that are none, where nothing says what they are for.
+    fn be_finite(&mut self) {
+        let fix = |v: f32| if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 };
+        match self {
+            Value::Number(k) => {
+                let keys = k.keys().iter().map(|k| Key { value: fix(k.value), ..k.clone() }).collect();
+                *k = Keyed::with_keys(fix(k.value), keys);
+            }
+            Value::Colour(k) => {
+                let keys = k.keys().iter().map(|k| Key { value: k.value.map(fix), ..k.clone() }).collect();
+                *k = Keyed::with_keys(k.value.map(fix), keys);
+            }
+            Value::Curves(c) => c.iter_mut().flatten().for_each(|p| *p = (fix(p.0), fix(p.1))),
+            Value::Gradient(g) => g.iter_mut().for_each(|s| *s = (fix(s.0), s.1.map(fix))),
+            _ => {}
         }
     }
 
@@ -293,14 +317,21 @@ pub struct Node {
     pub folded: bool,
     /// The person's own name for it.
     pub name: String,
-    /// One for each entry of the kind's `params`.
+    /// One for each entry of the kind's `params`. For a node group, those that
+    /// were set for this use of it.
     pub values: Vec<Value>,
+    /// Only for a "Group" node.
+    pub group: Option<Use>,
 }
 
 impl Node {
     pub fn new(kind: Kind, pos: [f32; 2]) -> Node {
         let values = kind.spec().params.iter().map(|p| Value::default_for(&p.what)).collect();
-        Node { id: new_id(), kind, pos, muted: false, folded: false, name: String::new(), values }
+        Node { id: new_id(), kind, pos, muted: false, folded: false, name: String::new(), values, group: None }
+    }
+    /// A node that stands for a node group.
+    pub fn group(id: u64, pos: [f32; 2]) -> Node {
+        Node { group: Some(Use { id, keys: Vec::new() }), ..Node::new(Kind::Group, pos) }
     }
     /// A "Layers" node. Everything together includes the paper.
     pub fn layers(source: Source, pos: [f32; 2]) -> Node {
@@ -317,14 +348,37 @@ impl Node {
         }
     }
     fn index(&self, key: &str) -> Option<usize> {
+        if let Some(g) = &self.group {
+            return g.keys.iter().position(|k| k == key);
+        }
         self.kind.spec().params.iter().position(|p| p.key == key)
     }
     pub fn value(&self, key: &str) -> Option<&Value> {
         self.values.get(self.index(key)?)
     }
     pub fn set(&mut self, key: &str, value: Value) {
+        if let Some(g) = &mut self.group {
+            match g.keys.iter().position(|k| k == key) {
+                Some(i) => self.values[i] = value,
+                None => {
+                    g.keys.push(key.to_owned());
+                    self.values.push(value);
+                }
+            }
+            return;
+        }
         if let Some(i) = self.index(key) {
             self.values[i] = value.sane(&self.kind.spec().params[i].what);
+        }
+    }
+    /// Goes back to what the node group has, or to what is usual.
+    pub fn reset(&mut self, key: &str) {
+        let Some(i) = self.index(key) else { return };
+        if let Some(g) = &mut self.group {
+            g.keys.remove(i);
+            self.values.remove(i);
+        } else {
+            self.values[i] = Value::default_for(&self.kind.spec().params[i].what);
         }
     }
     pub fn set_number(&mut self, key: &str, v: f32) {
@@ -367,6 +421,8 @@ pub struct Look {
     pub nodes: Vec<Node>,
     pub links: Vec<Link>,
     pub backdrops: Vec<Backdrop>,
+    /// Only for the inside of a node group: the values each use can set.
+    pub dials: Vec<Dial>,
 }
 
 /// Space from one node to the next in new looks.
@@ -374,7 +430,8 @@ const STEP: [f32; 2] = [230.0, 150.0];
 
 impl Look {
     pub fn empty(name: impl Into<String>) -> Look {
-        Look { id: new_id(), name: name.into(), nodes: Vec::new(), links: Vec::new(), backdrops: Vec::new() }
+        let (id, name) = (new_id(), name.into());
+        Look { id, name, nodes: Vec::new(), links: Vec::new(), backdrops: Vec::new(), dials: Vec::new() }
     }
 
     /// The whole shot, going straight to the output.
@@ -423,7 +480,10 @@ impl Look {
     /// The same look with ids of its own.
     pub fn duplicate(&self, name: impl Into<String>) -> Look {
         let mut l = Look::empty(name);
-        l.insert(self.nodes.clone(), &self.links, self.backdrops.clone(), [0.0; 2]);
+        let ids = l.insert(self.nodes.clone(), &self.links, self.backdrops.clone(), [0.0; 2]);
+        // Nothing is left out, as there is no output in it yet.
+        let new = |id: u64| Some(ids[self.nodes.iter().position(|n| n.id == id)?]);
+        l.dials = self.dials.iter().filter_map(|d| Some(Dial { node: new(d.node)?, ..d.clone() })).collect();
         l
     }
 
@@ -526,19 +586,33 @@ impl Look {
 
     /// Puts a node into a link: what led to one socket now goes through it.
     pub fn insert_in(&mut self, link: Link, node: u64) -> bool {
+        self.insert_at(link, node, 0)
+    }
+    /// The same through another socket than the first.
+    pub fn insert_at(&mut self, link: Link, node: u64, input: usize) -> bool {
         let takes = self.node(node).is_some_and(|n| n.kind != Kind::Output && !n.kind.spec().inputs.is_empty());
         if !takes || !self.links.contains(&link) || link.from == node || link.to == node {
             return false;
         }
-        if self.links.iter().any(|l| l.from == node || (l.to == node && l.input == 0)) {
+        if self.links.iter().any(|l| l.from == node || (l.to == node && l.input == input)) {
             return false; // already in use
         }
-        self.connect(link.from, node, 0) && self.connect(node, link.to, link.input)
+        self.connect(link.from, node, input) && self.connect(node, link.to, link.input)
     }
 
     /// Repairs what a damaged file could contain.
     pub fn sane(mut self) -> Look {
         for n in &mut self.nodes {
+            n.pos = n.pos.map(|v| if v.is_finite() { v.clamp(-1e5, 1e5) } else { 0.0 });
+            if n.kind == Kind::Group {
+                let g = n.group.get_or_insert_with(Use::default);
+                let len = g.keys.len().min(n.values.len());
+                g.keys.truncate(len);
+                n.values.truncate(len);
+                n.values.iter_mut().for_each(Value::be_finite);
+                continue;
+            }
+            n.group = None;
             let spec = n.kind.spec();
             n.values.truncate(spec.params.len());
             for (i, p) in spec.params.iter().enumerate() {
@@ -547,8 +621,8 @@ impl Look {
                     None => n.values.push(Value::default_for(&p.what)),
                 }
             }
-            n.pos = n.pos.map(|v| if v.is_finite() { v.clamp(-1e5, 1e5) } else { 0.0 });
         }
+        self.number_inputs();
         let mut out = false;
         self.nodes.retain(|n| n.kind != Kind::Output || !std::mem::replace(&mut out, true));
         for b in &mut self.backdrops {
@@ -559,7 +633,34 @@ impl Look {
         for l in links {
             self.connect(l.from, l.to, l.input);
         }
+        let mut dials: Vec<Dial> = Vec::new();
+        for d in std::mem::take(&mut self.dials) {
+            if self.node(d.node).is_some() && dials.iter().all(|o| o.key != d.key) {
+                dials.push(d);
+            }
+        }
+        self.dials = dials;
         self
+    }
+
+    /// Each input of a group has a number of its own. Those there is no number
+    /// left for go.
+    pub(crate) fn number_inputs(&mut self) {
+        let mut slots: Vec<usize> = Vec::new();
+        self.nodes.retain_mut(|n| {
+            if n.kind != Kind::Entry {
+                return true;
+            }
+            let ok = |s: &usize| *s < group::SOCKETS && !slots.contains(s);
+            let Some(slot) = Some(group::slot(n)).filter(ok).or_else(|| (0..group::SOCKETS).find(ok)) else {
+                return false;
+            };
+            if slot != group::slot(n) {
+                n.set_number("slot", slot as f32);
+            }
+            slots.push(slot);
+            true
+        });
     }
 
     /// Moves all keys in time.
@@ -598,6 +699,25 @@ impl Look {
     pub(crate) fn has_new_easing(&self) -> bool {
         self.values(&[]).any(|v| v.key_frames().iter().any(|f| v.ease_at(*f).is_some_and(Ease::is_new)))
     }
+    /// Whether there are nodes or values that came with version 8 of the files.
+    /// Older versions of the program would leave them out.
+    pub(crate) fn has_new_nodes(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            let usual = |key: &str| {
+                let what = n.kind.spec().params.iter().find(|p| p.key == key).map(|p| &p.what);
+                n.value(key) == what.map(Value::default_for).as_ref()
+            };
+            let most = |key: &str| match n.value(key) {
+                Some(Value::Number(k)) => k.keys().iter().map(|k| k.value).fold(k.value, f32::max),
+                _ => 0.0,
+            };
+            match n.kind {
+                Kind::LensBlur => most("shape") > 2.0 || !["round", "stretch", "rim"].into_iter().all(usual),
+                Kind::Glow => most("type") > 1.0,
+                k => k.is_new(),
+            }
+        })
+    }
     pub fn ease_at(&self, nodes: &[u64], frame: i32) -> Option<Ease> {
         self.values(nodes).find_map(|v| v.ease_at(frame))
     }
@@ -608,7 +728,7 @@ impl Look {
 
 /// Whether a shot is simply its layers on the canvas.
 pub fn is_plain(project: &Project, shot: &Shot) -> bool {
-    shot.camera.is_untouched() && project.look_of(shot).is_none()
+    shot.camera.is_untouched() && project.look_of(shot).is_none() && project.look_of_film().is_none()
 }
 
 #[cfg(test)]

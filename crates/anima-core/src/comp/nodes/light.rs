@@ -4,12 +4,13 @@ use super::color::luma;
 use super::{tinted, Ctx};
 use crate::blend::{over, BlendMode};
 use crate::geom::{Affine, IRect};
-use crate::pic::{blend_at, blur, blur_reach, straight, warp, with_alpha, Pic};
+use crate::pic::{blend_at, blur, blur_reach, shine, straight, warp, with_alpha, Pic};
 
-/// Lets light add up without ever getting brighter than white.
-fn screen(p: [f32; 4], l: [f32; 3]) -> [f32; 4] {
-    let a = l[0].max(l[1]).max(l[2]);
-    let s = |a: f32, b: f32| a + b - a * b;
+/// Lets light add up without ever getting brighter than white. What was so
+/// before stays as it is.
+pub fn screen(p: [f32; 4], l: [f32; 3]) -> [f32; 4] {
+    let a = l[0].max(l[1]).max(l[2]).min(1.0);
+    let s = |a: f32, b: f32| if a < 1.0 { a + b.min(1.0) * (1.0 - a) } else { a };
     [s(p[0], l[0]), s(p[1], l[1]), s(p[2], l[2]), s(p[3], a)]
 }
 
@@ -109,6 +110,19 @@ pub fn shadow(c: &Ctx, pic: &Pic) -> Pic {
     out
 }
 
+/// How much a pixel counts as a light, if those are brighter than `from`.
+#[inline]
+pub fn bright(p: [f32; 4], from: f32) -> f32 {
+    if p[3] <= 0.0 {
+        return 0.0;
+    }
+    let v = straight(p);
+    // A lamp is one in any colour.
+    let l = luma(v).max(0.8 * v[0].max(v[1]).max(v[2])) * shine(p);
+    let t = ((l - from) / 0.15 + 0.5).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub fn glow(c: &Ctx, pic: &Pic) -> Pic {
     let sigma = c.px("size") / 2.0;
     let tint = c.colour("colour");
@@ -121,11 +135,16 @@ pub fn glow(c: &Ctx, pic: &Pic) -> Pic {
         });
     }
     let from = c.part("from");
+    let halo = c.choice("type") == 2;
     let bright = pic.clone().map(|p| {
-        let v = straight(p);
-        let l = luma(v).max(0.8 * v[0].max(v[1]).max(v[2]));
-        let t = ((l - from) / 0.15 + 0.5).clamp(0.0, 1.0);
-        let k = t * t * (3.0 - 2.0 * t);
+        let k = bright(p, from);
+        if halo {
+            // Only red gets through the film and back, whatever colour the
+            // light has, with a little of the others close to it.
+            let l = 1.4 * luma([p[0], p[1], p[2]]) * k;
+            let l = if l > 1.0 { l.min(shine(p)) } else { l };
+            return [l * tint[0], l * tint[1] * 0.34, l * tint[2] * 0.12, p[3] * k];
+        }
         [p[0] * tint[0] * k, p[1] * tint[1] * k, p[2] * tint[2] * k, p[3] * k]
     });
     // Strong close by, and reaching far: three sizes together.

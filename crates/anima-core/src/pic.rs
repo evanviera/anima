@@ -1,10 +1,12 @@
 //! Pictures in floating point, for the camera and the compositor: dense,
-//! premultiplied, all values within 0..=1.
+//! premultiplied, all values within 0..=1. Only what a "Lamps" node
+//! makes shine has colours of more than its opacity: see [`shine`].
 
 use crate::color::to_u8;
 use crate::geom::{Affine, IRect};
 use crate::image::Px;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 pub type Rgba = [f32; 4];
@@ -167,7 +169,20 @@ impl Pic {
         Pic { rect, px: out }
     }
     pub fn to_px(&self) -> Vec<Px> {
-        self.px.par_iter().map(|p| p.map(to_u8)).collect()
+        self.px.par_iter().map(|p| limited(*p).map(to_u8)).collect()
+    }
+    /// Whether anything in it is brighter than white.
+    pub fn shines(&self) -> bool {
+        // More than what gets lost in rounding.
+        self.px.par_chunks(CHUNK).any(|c| c.iter().any(|p| p[0].max(p[1]).max(p[2]) > p[3] + 1e-3))
+    }
+    /// With nothing in it that is brighter than white.
+    pub fn limited(&self) -> Cow<'_, Pic> {
+        if self.shines() {
+            Cow::Owned(self.clone().map(limited))
+        } else {
+            Cow::Borrowed(self)
+        }
     }
 
     /// Half the size. Pixel `(0, 0)` of the result covers `(0..2, 0..2)`.
@@ -228,13 +243,47 @@ pub fn bounded(p: Rgba) -> Rgba {
     [up_to(p[0], a), up_to(p[1], a), up_to(p[2], a), a]
 }
 
-/// Colour without the opacity in it.
+/// How many times as bright as it could be on paper a pixel is: 1 for all that
+/// does not shine.
+#[inline]
+pub fn shine(p: Rgba) -> f32 {
+    let most = p[0].max(p[1]).max(p[2]);
+    if most > p[3] && p[3] > 0.0 {
+        most / p[3]
+    } else {
+        1.0
+    }
+}
+
+/// As it is seen. What is brighter than white keeps its hue: a yellow lamp is
+/// yellow and not white.
+#[inline]
+pub fn limited(p: Rgba) -> Rgba {
+    let k = shine(p);
+    if k > 1.0 {
+        [p[0] / k, p[1] / k, p[2] / k, p[3]]
+    } else {
+        p
+    }
+}
+
+/// Colour without the opacity in it, and without [`shine`].
 #[inline]
 pub fn straight(p: Rgba) -> [f32; 3] {
     if p[3] <= 0.0 {
         return [0.0; 3];
     }
-    std::array::from_fn(|i| (p[i] / p[3]).min(1.0))
+    let most = p[0].max(p[1]).max(p[2]).max(p[3]);
+    [p[0] / most, p[1] / most, p[2] / most]
+}
+
+/// Colour without the opacity in it, as bright as it is.
+#[inline]
+pub fn light(p: Rgba) -> [f32; 3] {
+    if p[3] <= 0.0 {
+        return [0.0; 3];
+    }
+    [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
 }
 
 #[inline]
@@ -333,6 +382,17 @@ pub fn warp_as(src: &Pic, m: &Affine, rect: IRect, outside: Outside) -> Pic {
         }
         return out;
     }
+    if src.shines() {
+        // Next to a lamp a sharp picture would get a dark edge. So the light
+        // goes separately from the colours.
+        const MOST: f32 = 64.0;
+        let more = src.clone().map(|p| [((shine(p) - 1.0) / MOST).min(1.0), 0.0, 0.0, 1.0]);
+        let (seen, more) = (warp_as(&src.limited(), m, rect, outside), warp_as(&more, m, rect, outside));
+        return seen.with(&more, |p, l| {
+            let k = 1.0 + MOST * if l[3] > 0.0 { l[0] / l[3] } else { 0.0 };
+            [p[0] * k, p[1] * k, p[2] * k, p[3]]
+        });
+    }
     let Some(inv) = m.invert().filter(|i| i.e.is_finite() && i.f.is_finite()) else { return Pic::new(rect) };
     // How many pixels of the source one of the result is made of. A picture
     // that is only squashed stays sharp the other way.
@@ -411,14 +471,18 @@ pub fn sample(src: &Pic, x: f32, y: f32) -> Rgba {
     let (mut wx, mut wy) = ([0.0; TAPS], [0.0; TAPS]);
     let (x0, nx) = weights(x, 1.0, &mut wx);
     let (y0, ny) = weights(y, 1.0, &mut wy);
-    let mut out = CLEAR;
+    let (mut out, mut more) = (CLEAR, 0.0);
     for (j, wy) in wy[..ny].iter().enumerate() {
         for (i, wx) in wx[..nx].iter().enumerate() {
             let p = src.at(x0 + i as i32, y0 + j as i32);
-            (0..4).for_each(|c| out[c] += p[c] * wx * wy);
+            let k = shine(p);
+            more += (k - 1.0) * wx * wy;
+            (0..3).for_each(|c| out[c] += p[c] / k * wx * wy);
+            out[3] += p[3] * wx * wy;
         }
     }
-    bounded(out)
+    let (p, k) = (bounded(out), 1.0 + more.max(0.0));
+    [p[0] * k, p[1] * k, p[2] * k, p[3]]
 }
 
 /// The colour at a place between pixels, simply in proportion.
