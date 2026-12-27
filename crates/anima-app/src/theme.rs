@@ -31,7 +31,23 @@ pub const TAGS: [Color32; 9] = [
 ];
 pub use anima_core::doc::TAG_NAMES;
 
+/// A font that comes with macOS for the signs on its keys. Those of egui have
+/// none of them. In these they are as tall and as bold as the letters.
+#[cfg(target_os = "macos")]
+fn key_signs(ctx: &egui::Context) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    let files = ["Keyboard.ttf", "LucidaGrande.ttc"];
+    let Some(data) = files.iter().find_map(|f| std::fs::read(format!("/System/Library/Fonts/{f}")).ok()) else {
+        return log::warn!("There is no font for the signs on the keys");
+    };
+    let last = |family| InsertFontFamily { family, priority: FontPriority::Lowest };
+    let families = vec![last(egui::FontFamily::Proportional), last(egui::FontFamily::Monospace)];
+    ctx.add_font(FontInsert::new("Key signs", egui::FontData::from_owned(data), families));
+}
+
 pub fn apply(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    key_signs(ctx);
     ctx.set_theme(egui::Theme::Dark);
     ctx.options_mut(|o| {
         o.zoom_with_keyboard = false;

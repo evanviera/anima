@@ -597,12 +597,11 @@ pub fn options(app: &mut App, ui: &mut Ui) {
             app.run(c, ui.ctx());
         }
     }
-    let ctrl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
     ui.add(
         egui::Label::new(
             egui::RichText::new(match app.motion_keys().is_empty() {
                 true => "Without keys this counts for the whole shot. The diamond sets the first one.".into(),
-                false => format!("Alt: from the other side. {ctrl}: moves the pivot."),
+                false => crate::keys::in_words("Alt: from the other side. Ctrl: moves the pivot."),
             })
             .weak(),
         )

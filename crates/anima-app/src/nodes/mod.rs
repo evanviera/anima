@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::canvas::View;
 use crate::commands::{Cmd, Place};
 use crate::files::{Pick, PickKind, PICTURES};
-use crate::keys::Keymap;
+use crate::keys::{self, Keymap};
 use crate::theme::{self, Icon};
 use anima_core::comp::{Backdrop, Family, File, Kind, Link, Look, Node, Spec, Value, SPECS};
 use egui::{pos2, vec2, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -565,10 +565,15 @@ fn nothing(app: &mut App, ui: &mut Ui, area: Rect) {
     });
 }
 
+/// A key that is not among the commands, with the names the system uses.
+fn key_name(key: &str, ctx: &egui::Context) -> String {
+    keys::from_text(key).map_or_else(|| key.to_owned(), |k| keys::shown(&k, ctx))
+}
+
 fn node_menu(app: &mut App, ui: &mut Ui, id: u64) {
     let Some(n) = app.look().and_then(|l| l.node(id)).cloned() else { return };
     let entry = |ui: &mut Ui, text: &str, key: &str| {
-        let r = ui.add(egui::Button::new(text).shortcut_text(key));
+        let r = ui.add(egui::Button::new(text).shortcut_text(key_name(key, ui.ctx())));
         if r.clicked() {
             ui.close();
         }
@@ -679,7 +684,8 @@ fn add_menu(app: &mut App, ui: &mut Ui) {
                             list.iter().filter(|s| s.family == *f).for_each(|s| button(ui, s, false));
                             if *f == Family::Layout && menu.link.is_none() {
                                 let b = egui::Button::new("Frame").frame_when_inactive(false).right_text("");
-                                let tip = "A coloured area around the selected nodes, with a name  (Ctrl+J)";
+                                let tip = "A coloured area around the selected nodes, with a name";
+                                let tip = format!("{tip}  ({})", key_name("Ctrl+J", ui.ctx()));
                                 frame |= ui.add_sized([128.0, 20.0], b).on_hover_text(tip).clicked();
                             }
                             ui.add_space(5.0);

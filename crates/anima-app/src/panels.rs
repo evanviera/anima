@@ -3,6 +3,7 @@
 use crate::app::{App, Form, Tool};
 use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
 use crate::dialogs::After;
+use crate::keys::in_words;
 use crate::library::{OWN, PREVIEW};
 use crate::{camera, light_table, motion_tool, picker, presets, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
@@ -238,10 +239,11 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                     }
                     ui.add_space(8.0);
                     let key = Cmd::Use(Tool::Transform).key_or_name(ui.ctx());
-                    ui.weak(format!("Shift adds, Alt subtracts. {key} moves what is selected."));
+                    ui.weak(in_words("Shift adds, Alt subtracts.") + &format!(" {key} moves what is selected."));
                 }
                 Tool::Picker => {
-                    ui.weak("Click to pick a colour from the picture. Hold Alt to do this from any painting tool.");
+                    let tip = "Click to pick a colour from the picture. Hold Alt to do this from any painting tool.";
+                    ui.weak(in_words(tip));
                 }
                 Tool::Hand => {
                     let all = [(Cmd::Pan, "pan"), (Cmd::Zoom, "zoom"), (Cmd::Rotate, "rotate")];
@@ -332,10 +334,10 @@ fn shape_options(app: &mut App, ui: &mut Ui) {
     }
     mode_menu(app, ui);
     ui.add_space(6.0);
-    ui.weak(match app.shape.0 {
+    ui.weak(in_words(match app.shape.0 {
         Form::Free => "Draw around an area. The right button cuts it out.",
         _ => "Shift keeps it even, Alt draws from the middle. The right button cuts it out.",
-    });
+    }));
 }
 
 /// How the current colour layer finds its areas.
@@ -406,7 +408,7 @@ fn transform_options(app: &mut App, ui: &mut Ui) {
     if ui.add_enabled(on, egui::Button::new("Cancel")).on_hover_text("Esc").clicked() {
         app.cancel_float();
     }
-    ui.weak("Shift keeps proportions, Alt scales from the middle. Selected drawings are changed together.");
+    ui.weak(in_words("Shift keeps proportions, Alt scales from the middle. Selected drawings are changed together."));
 }
 
 // ---- Colour and brushes ----------------------------------------------------------

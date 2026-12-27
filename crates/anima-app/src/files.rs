@@ -539,7 +539,8 @@ impl App {
             self.switch_keys(r.keys);
         }
         if self.prefs.keys.hand.wheel_resizes && !now.hand.wheel_resizes {
-            lines.push("The mouse wheel changes the size of the brush, as in TVPaint. Ctrl + wheel zooms.".into());
+            let wheel = "The mouse wheel changes the size of the brush, as in TVPaint. Ctrl + wheel zooms.";
+            lines.push(crate::keys::in_words(wheel));
         }
         if r.from == "Blender" {
             lines.push("From Blender, Anima takes getting around, the curves and the nodes.".into());

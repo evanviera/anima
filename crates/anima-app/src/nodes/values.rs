@@ -180,7 +180,7 @@ fn swatch(app: &App, ui: &mut Ui, at: Rect, slot: usize, c: [u8; 3]) -> Option<[
     theme::paint_icon_button(ui, Icon::Picker, at, &r, dropper::waits(&ctx, id));
     let tip =
         "Takes a colour from the drawing: click here, then on the canvas. With Alt it takes the colour of the brush";
-    if r.on_hover_text(tip).clicked() {
+    if r.on_hover_text(crate::keys::in_words(tip)).clicked() {
         if ctx.input(|i| i.modifiers.alt) {
             new = app.prefs.fg.map(to_u8);
         } else {

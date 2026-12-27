@@ -290,19 +290,42 @@ pub fn from_text(text: &str) -> Option<KeyboardShortcut> {
     Some(tidy(Key::from_name(rest)?, m))
 }
 
+/// The signs on the keys of a Mac if there is a font for them, words otherwise.
+fn modifier_names(ctx: &egui::Context) -> egui::ModifierNames<'static> {
+    let signs = egui::ModifierNames::SYMBOLS;
+    let all = [signs.mac_alt, signs.ctrl, signs.shift, signs.mac_cmd].concat();
+    let font = egui::FontId::proportional(12.5);
+    let drawn = ctx.os().is_mac() && ctx.fonts_mut(|f| f.has_glyphs(&font, &all));
+    if drawn {
+        signs
+    } else {
+        egui::ModifierNames::NAMES
+    }
+}
+
 /// "Ctrl+Alt" for people to read.
 pub fn held_name(m: Modifiers, ctx: &egui::Context) -> String {
-    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-    let names = if mac { egui::ModifierNames::SYMBOLS } else { egui::ModifierNames::NAMES };
-    names.format(&m, mac)
+    modifier_names(ctx).format(&m, ctx.os().is_mac())
+}
+
+/// A sentence that names Ctrl or Alt, with what these keys are called here.
+pub fn in_words(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        for_mac(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+fn for_mac(text: &str) -> String {
+    text.replace("Ctrl", "Cmd").replace("Alt", "Option")
 }
 
 /// For people to read, with the names their system uses.
 pub fn shown(s: &KeyboardShortcut, ctx: &egui::Context) -> String {
-    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-    let names = if mac { egui::ModifierNames::SYMBOLS } else { egui::ModifierNames::NAMES };
-    let modifiers = names.format(&s.modifiers, mac);
-    let glue = if modifiers.is_empty() || mac { "" } else { "+" };
+    let names = modifier_names(ctx);
+    let modifiers = names.format(&s.modifiers, ctx.os().is_mac());
+    let glue = if modifiers.is_empty() { "" } else { names.concat };
     // The fonts have no arrows for these.
     let key = match s.logical_key {
         key @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) => key.name(),
@@ -484,6 +507,31 @@ impl KeyPrefs {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_never_shown_as_empty_boxes() {
+        use egui::os::OperatingSystem::{Mac, Nix};
+        let keys = ["Ctrl+Shift+N", "Alt+Up", "Control+Shift+Alt+Delete"].map(|k| from_text(k).unwrap());
+        let read = |os, setup: fn(&egui::Context)| {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            ctx.set_os(os);
+            let mut out = Vec::new();
+            let mut full = ctx.run_ui(Default::default(), |ui| {
+                out = keys.iter().map(|k| shown(k, ui.ctx())).collect();
+                let font = egui::FontId::proportional(12.5);
+                assert!(out.iter().all(|t| ui.ctx().fonts_mut(|f| f.has_glyphs(&font, t))), "{out:?}");
+            });
+            full.textures_delta.clear();
+            out
+        };
+        // The fonts of egui have no signs for them.
+        assert_eq!(read(Mac, |_| ()), ["Shift+Cmd+N", "Option+Up", "Ctrl+Shift+Option+Delete"]);
+        assert_eq!(read(Nix, |_| ())[..2], ["Ctrl+Shift+N", "Alt+Up"]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(read(Mac, crate::theme::apply), ["⇧⌘N", "⌥Up", "⌃⇧⌥Delete"]);
+        assert_eq!(for_mac("Ctrl + wheel, then Alt"), "Cmd + wheel, then Option");
+    }
 
     pub fn check(p: &KeyPrefs) -> Keymap {
         let map = Keymap::new(p);
