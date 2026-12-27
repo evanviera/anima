@@ -34,6 +34,10 @@ pub struct Ai {
     waiting: Vec<Call>,
     /// Undo steps that were made for AI apps, the newest last.
     steps: Vec<u64>,
+    /// What AI apps drew, which is all they may draw on.
+    drawn: api::Mine,
+    /// Drawings that are done and go into the project when the user lets go.
+    painted: Vec<(Call, Result<api::Painted, String>)>,
     jobs: Vec<Arc<actions::Job>>,
     last_job: u64,
     /// Who was here last, and when.
@@ -50,6 +54,8 @@ impl Default for Ai {
             link: None,
             waiting: Vec::new(),
             steps: Vec::new(),
+            drawn: Default::default(),
+            painted: Vec::new(),
             jobs: Vec::new(),
             last_job: 0,
             last: None,
@@ -64,6 +70,7 @@ impl App {
         if !self.prefs.ai {
             self.ai.link = None;
             self.ai.waiting.clear();
+            self.ai.painted.clear();
         } else if self.ai.link.is_none() {
             let ctx = self.files.ctx.clone();
             match Link::open(prefs::dir(), self.ai.tx.clone(), move || ctx.request_repaint()) {
@@ -87,11 +94,17 @@ impl App {
         while let Ok(c) = self.ai.rx.try_recv() {
             self.ai.waiting.push(c);
         }
-        if self.ai.waiting.is_empty() {
+        if self.ai.waiting.is_empty() && self.ai.painted.is_empty() {
             return;
         }
         // Nothing changes under the pen.
         let held = ctx.input(|i| i.pointer.any_down()) || self.canvas.busy();
+        if !held {
+            for (c, painted) in std::mem::take(&mut self.ai.painted) {
+                let r = painted.and_then(|new| self.change_with(&c.client, |p, drawn| api::put(p, new, drawn)));
+                c.answer(Answer::Now(r.map(Into::into)));
+            }
+        }
         let mut later = Vec::new();
         for c in std::mem::take(&mut self.ai.waiting) {
             let looks = kind(&c.tool) == Some(Kind::Looks) || c.tool == "check_tasks";
@@ -103,7 +116,7 @@ impl App {
             }
         }
         self.ai.waiting = later;
-        if !self.ai.waiting.is_empty() {
+        if !self.ai.waiting.is_empty() || !self.ai.painted.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -120,6 +133,19 @@ impl App {
                 std::thread::spawn(move || {
                     let r = workers().install(|| api::look(&project, &c.tool, args));
                     c.answer(Answer::Now(r));
+                });
+            }
+            Some(_) if c.tool == "draw" => {
+                let (project, drawn) = (self.project.clone(), self.ai.drawn.clone());
+                self.files.task("Drawing".into(), None, move || {
+                    // Not with the threads that the user's own strokes need.
+                    let r = workers().install(|| api::paint(&project, args, &drawn));
+                    Box::new(move |app| {
+                        if app.ai.link.is_some() {
+                            app.ai.painted.push((c, r));
+                            app.files.ctx.request_repaint();
+                        }
+                    })
                 });
             }
             Some(_) => {
@@ -165,11 +191,19 @@ impl App {
         args: Value,
         files: &HashMap<String, Source>,
     ) -> Result<Value, String> {
+        self.change_with(client, |p, drawn| api::change(p, tool, args, files, drawn))
+    }
+
+    fn change_with(
+        &mut self,
+        client: &str,
+        change: impl FnOnce(&mut Project, &mut api::Mine) -> Result<Done, String>,
+    ) -> Result<Value, String> {
         self.free_for_ai()?;
         self.commit_float();
         // On a copy: if it goes wrong halfway, nothing has happened.
         let mut p = (*self.project).clone();
-        let Done { value, label } = api::change(&mut p, tool, args, files)?;
+        let Done { value, label } = change(&mut p, &mut self.ai.drawn)?;
         self.store_for_ai(client, &label, p);
         Ok(value)
     }

@@ -148,7 +148,7 @@ pub fn show(ui: &mut Ui, s: &mut Setup, app: &mut App) -> Outcome {
     ui.heading("Connect AI apps");
     ui.label(
         "An AI app such as Claude can work in the project you have open: set up shots and layers, find what is left \
-         to do, lay out the edit, look at frames, export. It cannot draw.",
+         to do, lay out the edit, look at frames, clean up drawings on a layer of its own, export.",
     );
     if ui.checkbox(&mut app.prefs.ai, "Let AI apps on this computer work with Anima").changed() {
         app.switch_ai();
