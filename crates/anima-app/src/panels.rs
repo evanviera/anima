@@ -106,8 +106,7 @@ fn modes(app: &mut App, ui: &mut Ui) {
             ui.painter().rect_filled(r, round, fill);
             let color = if is { Color32::BLACK } else { theme::TEXT };
             ui.painter().text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(12.5), color);
-            let key = Cmd::EditMode.shortcut(ui.ctx());
-            if b.on_hover_text(format!("{tip} ({key})")).clicked() {
+            if b.on_hover_text(Cmd::EditMode.explain(tip, ui.ctx())).clicked() {
                 app.set_editing(on);
             }
         }
@@ -237,17 +236,21 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     ui.add_space(8.0);
-                    let key = Cmd::Use(Tool::Transform).shortcut(ui.ctx());
+                    let key = Cmd::Use(Tool::Transform).key_or_name(ui.ctx());
                     ui.weak(format!("Shift adds, Alt subtracts. {key} moves what is selected."));
                 }
                 Tool::Picker => {
                     ui.weak("Click to pick a colour from the picture. Hold Alt to do this from any painting tool.");
                 }
                 Tool::Hand => {
-                    let [pan, zoom, turn] = [Cmd::Pan, Cmd::Zoom, Cmd::Rotate].map(|c| c.shortcut(ui.ctx()));
-                    ui.weak(format!(
-                        "Drag to pan. With any tool: hold {pan} to pan, {zoom} to zoom, {turn} to rotate."
-                    ));
+                    let all = [(Cmd::Pan, "pan"), (Cmd::Zoom, "zoom"), (Cmd::Rotate, "rotate")];
+                    let all = all.map(|(c, what)| (c.shortcut(ui.ctx()), what));
+                    let held: Vec<_> =
+                        all.iter().filter(|a| !a.0.is_empty()).map(|(k, w)| format!("{k} to {w}")).collect();
+                    ui.weak(match held.is_empty() {
+                        true => "Drag to pan.".to_owned(),
+                        false => format!("Drag to pan. With any tool: hold {}.", held.join(", ")),
+                    });
                 }
             }
         });
@@ -305,8 +308,8 @@ fn mode_menu(app: &mut App, ui: &mut Ui) {
                 StrokeMode::Light => "Lighten existing paint",
                 StrokeMode::Smudge => "Drag existing paint along, with the shape of this brush",
             };
-            let key = Cmd::Mode(m).shortcut(ui.ctx());
-            ui.selectable_value(&mut app.mode, m, m.label()).on_hover_text(format!("{what}  ({key})"));
+            let tip = Cmd::Mode(m).explain(what, ui.ctx());
+            ui.selectable_value(&mut app.mode, m, m.label()).on_hover_text(tip);
         }
     });
 }

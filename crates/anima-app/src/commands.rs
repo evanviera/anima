@@ -647,11 +647,24 @@ impl Cmd {
         Keymap::get(ctx).main(self).map_or(String::new(), |k| keys::shown(&k, ctx))
     }
 
+    /// The key, for use in a sentence. The name of the command if it has none.
+    pub fn key_or_name(self, ctx: &egui::Context) -> String {
+        match self.shortcut(ctx) {
+            s if s.is_empty() => format!("“{}”", self.label()),
+            s => s,
+        }
+    }
+
     /// Label plus shortcut, for tooltips.
     pub fn tip(self, ctx: &egui::Context) -> String {
+        self.explain(self.label(), ctx)
+    }
+
+    /// Some other text plus shortcut.
+    pub fn explain(self, text: &str, ctx: &egui::Context) -> String {
         match self.shortcut(ctx) {
-            s if s.is_empty() => self.label().to_owned(),
-            s => format!("{}  ({s})", self.label()),
+            s if s.is_empty() => text.to_owned(),
+            s => format!("{text}  ({s})"),
         }
     }
 

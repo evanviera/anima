@@ -1,9 +1,17 @@
-//! Which key does what: the two layouts that come with the program, changes
-//! made by the user, and reading a TVPaint keyboard file.
+//! Which key does what: the layouts that come with the program and the changes
+//! made by the user.
+
+mod blender;
+mod sets;
+mod storyboard;
+mod tvpaint;
+
+pub use sets::EXTENSION;
+pub use sets::{read, Read};
 
 use crate::app::{Form, Tool};
 use crate::commands::{Cmd, Place, TABLE};
-use anima_core::{Mark, StrokeMode};
+use anima_core::Mark;
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,10 +23,28 @@ pub enum Layout {
     #[default]
     Anima,
     TVPaint,
+    Storyboard,
 }
 
 impl Layout {
-    pub const ALL: [(Layout, &'static str); 2] = [(Layout::Anima, "Anima"), (Layout::TVPaint, "TVPaint style")];
+    pub const ALL: [Layout; 3] = [Layout::Anima, Layout::TVPaint, Layout::Storyboard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::Anima => "Anima",
+            Layout::TVPaint => "TVPaint style",
+            Layout::Storyboard => "Storyboard Pro style",
+        }
+    }
+
+    /// Where it differs from Anima's own keys.
+    fn table(self) -> &'static [(Cmd, &'static str)] {
+        match self {
+            Layout::Anima => &[],
+            Layout::TVPaint => TVPAINT,
+            Layout::Storyboard => STORYBOARD,
+        }
+    }
 }
 
 /// What a drag does while one of the [`HELD_KEYS`] is held.
@@ -90,15 +116,26 @@ impl Hand {
     }
 }
 
-/// The part that is stored in the preferences.
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// A set of keys, as it is stored in the preferences and shared with others.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyPrefs {
+    /// Empty for a layout as it comes.
+    pub name: String,
+    /// Which Anima has written it: see [`KeyPrefs::update`].
+    #[serde(default)]
+    pub version: u32,
     pub layout: Layout,
     pub hand: Hand,
     /// Keys of single commands that differ from the layout.
     pub changed: BTreeMap<String, Vec<String>>,
     pub chains: Vec<Chain>,
+}
+
+impl Default for KeyPrefs {
+    fn default() -> KeyPrefs {
+        KeyPrefs::of(Layout::Anima)
+    }
 }
 
 /// Several commands that one key runs in order.
@@ -120,6 +157,13 @@ impl Chain {
 
 /// Where the TVPaint style differs from Anima's own keys.
 const TVPAINT: &[(Cmd, &str)] = &[
+    (Cmd::FrameSelected, "F35 Alt+Home"),
+    (Cmd::New, "Ctrl+Alt+N"),
+    (Cmd::DuplicateDrawing, "Alt+D"),
+    (Cmd::SplitLayer, "Alt+K"),
+    (Cmd::LayerLight, "Alt+L"),
+    (Cmd::MarkIn, "Alt+I"),
+    (Cmd::MarkOut, "Alt+O"),
     (Cmd::Undo, "U Ctrl+Z"),
     (Cmd::Redo, "Shift+U Ctrl+Shift+Z Ctrl+Y"),
     (Cmd::Repeat, "Enter"),
@@ -167,108 +211,30 @@ const TVPAINT: &[(Cmd, &str)] = &[
     (Cmd::Shortcuts, "Ctrl+K F1"),
 ];
 
-/// What TVPaint calls things. None marks what is left out on purpose because
-/// it means nothing here.
-fn from_tvpaint(name: &str) -> Option<Cmd> {
-    use Cmd::*;
-    Some(match name {
-        "PrevInstance" => PrevDrawing,
-        "NextInstance" => NextDrawing,
-        "LayerLeft" => PrevFrame,
-        "LayerRight" => NextFrame,
-        "LayerPrevKey" | "BookmarkPrev" => PrevKey,
-        "LayerNextKey" | "BookmarkNext" => NextKey,
-        "BookmarkToggle" => MarkAs(Mark::Key),
-        "LayerFirstImage" => FirstFrame,
-        "LayerLastImage" => LastFrame,
-        "LayerLeftSelection" => SelectBack,
-        "LayerRightSelection" => SelectForward,
-        "PlayFlip" => Flip,
-        "PlayPreviewCurrentFrame" => PreviewAround,
-        "PlayPreview" => Play,
-        "AddInstance" => Longer,
-        "RemoveInstance" => Shorter,
-        "AppendImage" | "UserAppendImage" | "UserAppendImageProject" => NewDrawing,
-        "InsertImage" | "UserInsertImage" | "UserInsertImageProject" => InsertDrawing,
-
-        "Undo" | "UndoProject" | "MultiUndo" => Undo,
-        "Redo" | "RedoProject" | "MultiRedo" => Redo,
-        "Clear" | "SelectDel" => Clear,
-        "ShapeApply" => Repeat,
-        "ShapeAbort" => Cancel,
-        "Cut" => Cut,
-        "Copy" => Copy,
-        "Paste" => Paste,
-        "SelectAll" => SelectAll,
-        "SelectClear" => Deselect,
-        "SelectInvert" => InvertSelection,
-        "SwapSpare" => SwapSpare,
-        "CopyToSpare" => CopyToSpare,
-
-        "ShapeFreeHandLine" | "ShapeFreeHandDot" => Use(Tool::Brush),
-        "ShapeLine" => Use(Tool::Line),
-        "ShapeFlood" => Use(Tool::Fill),
-        "ShapeFreeHandFill" => Shape(Form::Free, true),
-        "ShapeRectangle" => Shape(Form::Rect, false),
-        "ShapeRectangleFill" => Shape(Form::Rect, true),
-        "ShapeEllipse" | "ShapeCircle" => Shape(Form::Ellipse, false),
-        "ShapeEllipseFill" | "ShapeCircleFill" => Shape(Form::Ellipse, true),
-        "SelectShapeFreeHand" => Use(Tool::Lasso),
-        "SelectShapeRectangle" => Use(Tool::Rect),
-        "Position" => Use(Tool::Transform),
-        "PicColor" => Use(Tool::Picker),
-        "SwapABPen" => SwapColors,
-        "SelectRectangleBrush" | "SelectFreeHandBrush" => BrushFromDrawing,
-        "IncreaseToolsSize" | "IncreaseToolsSize2" => Bigger,
-        "DecreaseToolsSize" | "DecreaseToolsSize2" => Smaller,
-        // The order of the drawing modes in TVPaint's list.
-        "Drawing Mode 1" => Mode(StrokeMode::Color),
-        "Drawing Mode 2" => Mode(StrokeMode::Behind),
-        "Drawing Mode 3" => Mode(StrokeMode::Erase),
-        "Drawing Mode 4" => Mode(StrokeMode::Shade),
-        "Drawing Mode 5" => Mode(StrokeMode::Light),
-        "Drawing Mode 6" => Mode(StrokeMode::Recolor),
-        "Drawing Mode 7" => Mode(StrokeMode::Smudge),
-
-        "NewLayer" => NewLayer,
-        "LayerUp" => LayerUp,
-        "LayerDown" => LayerDown,
-        "LayerUpSelection" => AddLayerUp,
-        "LayerDownSelection" => AddLayerDown,
-        "LayerMoveUp" => MoveLayerUp,
-        "LayerMoveDown" => MoveLayerDown,
-        "LayerMergeSelected" | "LayerMerge" => MergeDown,
-        "LayerTogglePelureMode" => OnionSkin,
-        "LayerRename" => RenameLayer,
-        "LayerPickLayer" => PickLayer,
-        "LayerDuplicate" => DuplicateLayer,
-        "DisplayAllLayer" => ShowAllLayers,
-
-        "ZoomIn" => ZoomIn,
-        "ZoomOut" => ZoomOut,
-        "ZoomCenter" | "ZoomFit" => FitView,
-        "ZoomOneOne" => ActualSize,
-        "ZoomFlipX" => FlipView,
-        "ZoomShake" => Pan,
-        "ZoomRotateReset" => ResetRotation,
-        "ZoomRotateAdd15" => RotateRight,
-        "ZoomRotateSub15" => RotateLeft,
-        "HideShowWindows" => HidePanels,
-        "FullScreen" => FullScreen,
-        "SelectFreeResizeBrush" => Size,
-        "ConfigureKeyboard" | "Help" => Shortcuts,
-        "PrevProject" => PrevShot,
-        "NextProject" => NextShot,
-
-        "NewProject" => New,
-        "LoadProject" => Open,
-        "SaveProject" => Save,
-        "SaveAsProject" => SaveAs,
-        "SaveSequence" => Export,
-        "Quit" => Quit,
-        _ => return None,
-    })
-}
+/// Where the Storyboard Pro style does. Its tools are on Alt and a letter.
+const STORYBOARD: &[(Cmd, &str)] = &[
+    (Cmd::Use(Tool::Brush), "B Alt+B"),
+    (Cmd::Use(Tool::Eraser), "E Alt+E"),
+    (Cmd::Use(Tool::Transform), "Alt+S"),
+    (Cmd::Use(Tool::Fill), "Alt+I G"),
+    (Cmd::Use(Tool::Picker), "I Alt+D"),
+    (Cmd::Use(Tool::Line), "Alt+Backslash"),
+    (Cmd::Use(Tool::Motion), "Alt+M"),
+    (Cmd::Shape(Form::Rect, false), "Alt+8"),
+    (Cmd::Shape(Form::Ellipse, false), "Alt+9"),
+    (Cmd::OnionSkin, "Alt+O"),
+    (Cmd::ZoomOut, "1 Ctrl+Minus"),
+    (Cmd::ZoomIn, "2 Ctrl+Equals Ctrl+Plus"),
+    (Cmd::FlipView, "4"),
+    (Cmd::RotateLeft, "C"),
+    (Cmd::RotateRight, "V"),
+    (Cmd::FitView, "Shift+M Ctrl+0"),
+    (Cmd::Size, "O"),
+    (Cmd::MarkAs(Mark::Key), "Alt+1"),
+    (Cmd::MarkAs(Mark::Breakdown), "Alt+2"),
+    (Cmd::MarkAs(Mark::Inbetween), "Alt+3"),
+    (Cmd::MarkAs(Mark::Fix), "Alt+4"),
+];
 
 /// Keys that need Shift on some keyboards and not on others.
 fn symbol(k: Key) -> bool {
@@ -322,6 +288,13 @@ pub fn from_text(text: &str) -> Option<KeyboardShortcut> {
         rest = tail;
     }
     Some(tidy(Key::from_name(rest)?, m))
+}
+
+/// "Ctrl+Alt" for people to read.
+pub fn held_name(m: Modifiers, ctx: &egui::Context) -> String {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let names = if mac { egui::ModifierNames::SYMBOLS } else { egui::ModifierNames::NAMES };
+    names.format(&m, mac)
 }
 
 /// For people to read, with the names their system uses.
@@ -378,10 +351,8 @@ impl Keymap {
             spent: Mutex::default(),
             editing: AtomicBool::new(false),
         };
-        if p.layout == Layout::TVPaint {
-            let parse = |t: &str| t.split(' ').filter_map(from_text).collect::<Vec<_>>();
-            map.change(&TVPAINT.iter().map(|(c, t)| (*c, parse(t))).collect::<Vec<_>>());
-        }
+        let parse = |t: &str| t.split(' ').filter_map(from_text).collect::<Vec<_>>();
+        map.change(&p.layout.table().iter().map(|(c, t)| (*c, parse(t))).collect::<Vec<_>>());
         let known: HashMap<String, Cmd> = all.map(|e| (e.0.id(), e.0)).collect();
         let changed = p.changed.iter().filter_map(|(id, list)| {
             let cmd = known.get(id).copied().or_else(|| Cmd::from_id(id))?;
@@ -494,11 +465,6 @@ impl KeyPrefs {
         self.changed.remove(&Cmd::Chain(id).id());
     }
 
-    /// The layout as it comes. Sets of commands stay, without their keys.
-    pub fn reset(&mut self) {
-        self.changed.clear();
-    }
-
     /// Sets the keys of one command. Returns the one they were taken from.
     pub fn assign(&mut self, cmd: Cmd, keys: Vec<KeyboardShortcut>) -> Option<Cmd> {
         let now = Keymap::new(self);
@@ -515,140 +481,11 @@ impl KeyPrefs {
     }
 }
 
-/// A TVPaint keyboard file, as far as Anima has the same things.
-pub struct TvpaintKeys {
-    pub keys: KeyPrefs,
-    /// The wheel is set to change the size of the brush.
-    pub wheel_resizes: bool,
-    /// How many functions got a key.
-    pub known: usize,
-    /// (function, its key) for the rest.
-    pub unknown: Vec<(String, String)>,
-}
-
-/// "Ctrl Shift Page Up" and the like.
-fn tvpaint_key(name: &str) -> Option<KeyboardShortcut> {
-    let mut m = Modifiers::NONE;
-    let mut rest = name;
-    loop {
-        if let Some(t) = rest.strip_prefix("Ctrl ") {
-            (m.command, rest) = (true, t);
-        } else if let Some(t) = rest.strip_prefix("Shift ") {
-            (m.shift, rest) = (true, t);
-        } else if let Some(t) = rest.strip_prefix("Alt ") {
-            (m.alt, rest) = (true, t);
-        } else if let Some(t) = rest.strip_prefix("Pad ") {
-            rest = t;
-        } else {
-            break;
-        }
-    }
-    let shifted = |m: Modifiers| Modifiers { shift: true, ..m };
-    let (key, m) = match rest {
-        "Page Up" => (Key::PageUp, m),
-        "Page Down" => (Key::PageDown, m),
-        "Del" => (Key::Delete, m),
-        "braquet" => (Key::OpenBracket, m),
-        "equal" => (Key::Equals, m),
-        // These two have no name of their own and arrive as the key they
-        // share on most keyboards.
-        "<" => (Key::Comma, shifted(m)),
-        ">" => (Key::Period, shifted(m)),
-        "*" => (Key::Num8, shifted(m)),
-        other => (Key::from_name(other)?, m),
-    };
-    Some(tidy(key, m))
-}
-
-/// What Anima does without being told to: every layer can be animated.
-const GIVEN: &[&str] = &["LayerMakeAnim"];
-
-/// `old` is what is in use so far. Of that, the sets of commands and the keys
-/// for things that only Anima has are kept.
-pub fn read_tvpaint(data: &[u8], old: &KeyPrefs) -> Result<TvpaintKeys, String> {
-    // Plain Latin text; every byte is a character.
-    let text: String = data.iter().map(|b| *b as char).collect();
-    if !text.lines().any(|l| l.trim().eq_ignore_ascii_case("[Keyboard]")) {
-        return Err("this is not a TVPaint keyboard file".into());
-    }
-    let mut out = TvpaintKeys {
-        keys: KeyPrefs { layout: Layout::TVPaint, chains: old.chains.clone(), ..Default::default() },
-        wheel_resizes: false,
-        known: 0,
-        unknown: Vec::new(),
-    };
-    let mut found: Vec<(Cmd, Vec<KeyboardShortcut>)> = Vec::new();
-    let mut active = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') && line.ends_with(']') && !line.contains('=') {
-            active = line.eq_ignore_ascii_case("[Keyboard]");
-            continue;
-        }
-        // The key can be "=" itself, so look from the right.
-        let Some((key, function)) = line.rsplit_once('=').filter(|_| active) else { continue };
-        let (key, function) = (key.trim(), function.trim());
-        if function.is_empty() || function.eq_ignore_ascii_case("none") {
-            continue;
-        }
-        if key == "Wheel Up" {
-            out.wheel_resizes |= function.starts_with("IncreaseToolsSize");
-        }
-        if key.contains("Wheel") || key.contains("Button") {
-            continue;
-        }
-        // Several functions for one key run one after the other.
-        let names = function.split(',').map(str::trim).filter(|n| !n.is_empty() && !GIVEN.contains(n));
-        let Some(k) = tvpaint_key(key) else {
-            out.unknown.extend(names.map(|n| (n.to_owned(), key.to_owned())));
-            continue;
-        };
-        let mut cmds = Vec::new();
-        for n in names {
-            match from_tvpaint(n) {
-                Some(cmd) => cmds.push(cmd),
-                None => out.unknown.push((n.to_owned(), key.to_owned())),
-            }
-        }
-        let chained: Vec<Cmd> = cmds.iter().copied().filter(|c| c.can_chain()).collect();
-        let cmd = match (cmds[..].first(), chained.len()) {
-            (None, _) => continue,
-            (Some(only), 0 | 1) => *chained.first().unwrap_or(only),
-            _ => {
-                let steps: Vec<String> = chained.into_iter().map(Cmd::id).collect();
-                let same = out.keys.chains.iter().find(|c| c.steps == steps).map(|c| c.id);
-                Cmd::Chain(same.unwrap_or_else(|| out.keys.add_chain(steps)))
-            }
-        };
-        match found.iter_mut().find(|f| f.0 == cmd) {
-            Some(f) if !f.1.contains(&k) => f.1.push(k),
-            Some(_) => {}
-            None => found.push((cmd, vec![k])),
-        }
-    }
-    if found.is_empty() {
-        return Err("there are no keys in this file that Anima knows".into());
-    }
-    out.known = found.iter().map(|f| f.1.len()).sum();
-    // Holding Space to pan is too useful to lose to another key.
-    if let Some(f) = found.iter_mut().find(|f| f.0 == Cmd::Pan) {
-        f.1.push(KeyboardShortcut::new(Modifiers::NONE, Key::Space));
-    }
-    out.keys.changed = found.into_iter().map(|(c, k)| (c.id(), k.iter().map(to_text).collect())).collect();
-    let taken: HashSet<String> = out.keys.changed.values().flatten().cloned().collect();
-    for (id, keys) in &old.changed {
-        if matches!(Cmd::from_id(id), Some(Cmd::Chain(_) | Cmd::Preset(_))) {
-            let own = out.keys.changed.entry(id.clone()).or_default();
-            own.extend(keys.iter().filter(|k| !taken.contains(*k)).cloned());
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn check(p: &KeyPrefs) -> Keymap {
+    pub fn check(p: &KeyPrefs) -> Keymap {
         let map = Keymap::new(p);
         let mut seen: HashMap<(String, usize), Cmd> = HashMap::new();
         for (cmd, keys) in &map.keys {
@@ -664,7 +501,7 @@ mod tests {
 
     #[test]
     fn letting_go_of_ctrl_first_holds_nothing() {
-        let mut p = KeyPrefs { layout: Layout::TVPaint, ..Default::default() };
+        let mut p = KeyPrefs::of(Layout::TVPaint);
         p.assign(Cmd::Flip, vec![from_text("Z").unwrap()]);
         let map = Keymap::new(&p);
         let ctx = egui::Context::default();
@@ -703,13 +540,19 @@ mod tests {
 
     #[test]
     fn every_key_does_one_thing() {
-        for (layout, _) in Layout::ALL {
-            let map = check(&KeyPrefs { layout, ..Default::default() });
-            assert_eq!(map.find(Key::Enter, Modifiers::NONE), Some(Cmd::Repeat));
-        }
-        for (cmd, keys) in TVPAINT {
-            let n = keys.split(' ').filter_map(from_text).count();
-            assert_eq!(n, keys.split(' ').count(), "{cmd:?}: {keys}");
+        for layout in Layout::ALL {
+            let map = check(&KeyPrefs::of(layout));
+            let find = |t: &str| map.find(from_text(t).unwrap().logical_key, from_text(t).unwrap().modifiers);
+            assert_eq!((find("Enter"), find("Home")), (Some(Cmd::Repeat), Some(Cmd::FrameAll)));
+            for (cmd, keys) in layout.table() {
+                let n = keys.split(' ').filter_map(from_text).count();
+                assert_eq!(n, keys.split(' ').count(), "{cmd:?}: {keys}");
+            }
+            // What Anima has on a key should be on one here as well.
+            for (cmd, ..) in TABLE.iter().flat_map(|t| t.1).filter(|e| !e.2.is_empty()) {
+                let fine = !map.of(*cmd).is_empty() || *cmd == Cmd::Use(Tool::Hand);
+                assert!(fine, "{layout:?}: {cmd:?} has no key");
+            }
         }
     }
 
@@ -727,7 +570,7 @@ mod tests {
     #[test]
     fn editing_has_keys_of_its_own() {
         use crate::film::{self, Do};
-        let mut p = KeyPrefs { layout: Layout::TVPaint, ..Default::default() };
+        let mut p = KeyPrefs::of(Layout::TVPaint);
         let k = |t: &str| from_text(t).unwrap();
         p.assign(Cmd::PrevDrawing, vec![k("V")]);
         let map = check(&p);
@@ -743,69 +586,5 @@ mod tests {
         // Nobody loses a key to the other mode.
         assert_eq!(p.assign(Cmd::Film(Do::Split), vec![k("V")]), Some(Cmd::Film(Do::Use(film::Tool::Select))));
         assert_eq!(check(&p).of(Cmd::PrevDrawing), [k("V")]);
-    }
-
-    #[test]
-    fn tvpaint_keyboard_files() {
-        let file = b"[Keyboard]\r\nV=PrevInstance\r\nB=NextInstance\r\nShift Z=PlayPreview\r\nCtrl Shift Up=BookmarkToggle\r\n\
-            Page Up=LayerPrevKey\r\nbraquet=ZoomFlipX\r\n]=ZoomFlipX\r\nCtrl Pad 0=ZoomOneOne\r\nE=none\r\n\
-            Ctrl N=NewLayer, LayerMakeAnim\r\nA=ZoomShake\r\nY=FlipBrushY\r\n>=ZoomIn\r\n+=AddInstance\r\n\
-            Wheel Up=IncreaseToolsSize\r\nMiddle Button=ShowPanel\r\n[Other]\r\nQ=Undo\r\n";
-        let r = read_tvpaint(file, &KeyPrefs::default()).unwrap();
-        let map = check(&r.keys);
-        let find = |t: &str| from_text(t).and_then(|k| map.find(k.logical_key, k.modifiers));
-        assert_eq!((find("V"), find("B")), (Some(Cmd::PrevDrawing), Some(Cmd::NextDrawing)));
-        assert_eq!((find("OpenBracket"), find("CloseBracket")), (Some(Cmd::FlipView), Some(Cmd::FlipView)));
-        assert_eq!((find("Ctrl+N"), find("Ctrl+0")), (Some(Cmd::NewLayer), Some(Cmd::ActualSize)));
-        assert_eq!(
-            (find("A"), find("Space"), find("Shift+Period")),
-            (Some(Cmd::Pan), Some(Cmd::Pan), Some(Cmd::ZoomIn))
-        );
-        assert_eq!(map.find(Key::Plus, Modifiers::SHIFT), Some(Cmd::Longer), "Shift is needed on some keyboards");
-        assert_eq!(find("Ctrl+Shift+Up"), Some(Cmd::MarkAs(Mark::Key)));
-        // What the file does not mention comes from the TVPaint style.
-        assert_eq!((find("Enter"), find("D")), (Some(Cmd::Repeat), Some(Cmd::Use(Tool::Brush))));
-        assert!(find("Q") != Some(Cmd::Undo), "another section");
-        assert_eq!((r.wheel_resizes, r.known), (true, 12));
-        assert_eq!(r.unknown, [("FlipBrushY".to_owned(), "Y".to_owned())]);
-        assert!(read_tvpaint(b"hello", &KeyPrefs::default()).is_err());
-    }
-
-    #[test]
-    fn several_commands_on_a_key() {
-        let file = b"[Keyboard]\r\nCtrl N=NewLayer, LayerMakeAnim\r\nY=NewLayer, AppendImage,NoIdea,LayerRight\r\n\
-            Ctrl Y=NewLayer,AppendImage,LayerRight\r\nQ=Clear,Undo\r\nCtrl B=LayerMakeAnim\r\n";
-        let mut old = KeyPrefs::default();
-        let own = old.add_chain(vec![Cmd::Clear.id(), Cmd::NextDrawing.id()]);
-        old.assign(Cmd::Chain(own), vec![from_text("Q").unwrap(), from_text("Alt+Q").unwrap()]);
-        old.assign(Cmd::Preset(2), vec![from_text("Alt+2").unwrap()]);
-        let r = read_tvpaint(file, &old).unwrap();
-        let map = check(&r.keys);
-        let find = |t: &str| from_text(t).and_then(|k| map.find(k.logical_key, k.modifiers));
-        assert_eq!(find("Ctrl+N"), Some(Cmd::NewLayer), "nothing else is left of it");
-        let steps = |t: &str| match find(t) {
-            Some(Cmd::Chain(id)) => r.keys.chain(id).unwrap().cmds().collect(),
-            _ => Vec::new(),
-        };
-        assert_eq!(steps("Y"), [Cmd::NewLayer, Cmd::NewDrawing, Cmd::NextFrame]);
-        assert_eq!(find("Y"), find("Ctrl+Y"), "the same ones are one set");
-        assert_eq!((steps("Q"), steps("Alt+Q")), (vec![Cmd::Clear, Cmd::Undo], vec![Cmd::Clear, Cmd::NextDrawing]));
-        assert_eq!((r.keys.chains.len(), find("Alt+2")), (3, Some(Cmd::Preset(2))));
-        assert_eq!(r.unknown, [("NoIdea".to_owned(), "Y".to_owned())]);
-
-        // It survives being stored, and can go again.
-        let mut p: KeyPrefs = serde_json::from_str(&serde_json::to_string(&r.keys).unwrap()).unwrap();
-        assert_eq!(p.chains, r.keys.chains);
-        let id = p.chains[1].id;
-        p.remove_chain(id);
-        assert!(!check(&p).keys.contains_key(&Cmd::Chain(id)));
-        p.reset();
-        assert_eq!((p.chains.len(), p.changed.len()), (2, 0));
-        // A set cannot run itself, nor anything that needs its key held.
-        let c = Chain { steps: ["Chain(1)", "Flip", "Undo", "What"].map(String::from).into(), ..Default::default() };
-        assert_eq!(c.cmds().collect::<Vec<_>>(), [Cmd::Undo]);
-        for (_, list) in TABLE {
-            list.iter().for_each(|e| assert_eq!(Cmd::from_id(&e.0.id()), Some(e.0)));
-        }
     }
 }

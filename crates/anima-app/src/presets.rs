@@ -162,7 +162,7 @@ pub fn show(ui: &mut Ui, e: &mut Editor, app: &mut App) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
         close = ui.button("Close").clicked();
-        e.keys.note(ui);
+        e.keys.note(app, ui);
     });
     close
 }

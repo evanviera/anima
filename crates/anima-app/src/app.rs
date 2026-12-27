@@ -413,7 +413,16 @@ impl App {
 
     pub fn set_keys(&mut self, keys: KeyPrefs) {
         self.prefs.keys = keys;
+        // Changing one of the layouts makes a set of one's own.
+        self.prefs.update_keys();
         Keymap::new(&self.prefs.keys).install(&self.files.ctx);
+    }
+
+    /// Takes another set of keys and puts one's own aside.
+    pub fn switch_keys(&mut self, keys: KeyPrefs) {
+        self.prefs.switch_keys(keys);
+        self.set_keys(self.prefs.keys.clone());
+        self.prefs.save();
     }
 
     /// What people know a command by, also one they made themselves.

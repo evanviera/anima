@@ -118,7 +118,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
 
 pub fn flip_settings(app: &mut App, ui: &mut Ui) {
     ui.set_width(330.0);
-    let (flip, around) = (Cmd::Flip.shortcut(ui.ctx()), Cmd::PreviewAround.shortcut(ui.ctx()));
+    let (flip, around) = (Cmd::Flip.key_or_name(ui.ctx()), Cmd::PreviewAround.key_or_name(ui.ctx()));
     let hint = |ui: &mut Ui, text: String| ui.label(RichText::new(text).color(theme::DIM));
     let f = &mut app.prefs.flip;
     hint(ui, format!("Tap {flip} to roll through the drawings next to this one.\nHold {flip} and move the pen sideways to flip further."));
