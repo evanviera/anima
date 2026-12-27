@@ -11,7 +11,7 @@
 
 use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose, View};
-use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value};
+use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value, OLD_OUTLINE};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
 use crate::guide::{self, Guide};
@@ -34,9 +34,9 @@ const HEADER: u64 = 24;
 /// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
 /// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
 /// by curves. 8: guides for drawing. 9: more nodes for looks, groups of nodes, and
-/// a look for the whole film. Files that do not use these are still written in the
-/// oldest version that can hold them.
-const VERSION: u32 = 9;
+/// a look for the whole film. 10: outlines that follow a shape. Files that do not use
+/// these are still written in the oldest version that can hold them.
+const VERSION: u32 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -672,6 +672,10 @@ fn look_in(d: LookDto, groups: &[Group], node_groups: &[u64], pictures: &[Arc<Fi
                 node = Node::group(id, n.pos);
             }
             (node.muted, node.folded, node.name) = (n.muted, n.folded, std::mem::take(&mut n.name));
+            if kind == Kind::Outline {
+                // Before one could choose. Files that have it say so below.
+                node.set_number("follow", OLD_OUTLINE);
+            }
             for (key, v) in n.values {
                 node.set(&key, value(v));
             }
@@ -993,6 +997,7 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
+            _ if project.looks.iter().chain(&project.node_groups).any(|l| l.has_new_outline()) => 10,
             _ if !project.node_groups.is_empty() || project.film_look.is_some() => 9,
             _ if project.looks.iter().any(|l| l.has_new_nodes()) => 9,
             _ if project.shots.iter().any(|s| s.guide.is_some()) => 8,
@@ -1483,7 +1488,14 @@ mod tests {
 
         assert_eq!(version(&with_nodes(false), "v3b"), 3, "older versions of the program can still open it");
         let p = with_nodes(true);
-        assert_eq!(version(&p, "v3b"), 9);
+        assert_eq!(version(&p, "v3b"), 10);
+        // An outline that follows all that is painted is as old as outlines are.
+        let mut old = p.clone();
+        for l in old.looks.clone() {
+            let nodes = &mut old.look_mut(l.id).unwrap().nodes;
+            nodes.iter_mut().filter(|n| n.kind == Kind::Outline).for_each(|n| n.set_number("follow", 1.0));
+        }
+        assert_eq!(version(&old, "v3b"), 9);
         // New values of nodes that there have always been.
         for (kind, key, value, want) in [
             (Kind::Glow, "type", 1.0, 3),
@@ -1529,6 +1541,22 @@ mod tests {
     }
 
     #[test]
+    fn outlines_from_before_stay_what_they_were() {
+        let p = with_nodes(true);
+        let mut dto = look_out(&p.looks[0], &p, &mut Vec::new());
+        let follow = |l: &Look| {
+            let n = l.nodes.iter().find(|n| n.kind == Kind::Outline).unwrap();
+            n.value("follow").cloned()
+        };
+        let is = |v: f32| Some(Value::Number(Keyed::new(v)));
+        assert_eq!(follow(&look_in(look_out(&p.looks[0], &p, &mut Vec::new()), &p.groups, &[], &[])), is(0.0));
+        for n in dto.nodes.iter_mut().filter(|n| n.kind == "outline") {
+            assert!(n.values.remove("follow").is_some());
+        }
+        assert_eq!(follow(&look_in(dto, &p.groups, &[], &[])), is(OLD_OUTLINE), "around all that is painted");
+    }
+
+    #[test]
     fn node_groups_are_kept() {
         let mut p = with_nodes(true);
         let look = p.looks[0].id;
@@ -1544,7 +1572,7 @@ mod tests {
         p.graph_mut(look).unwrap().node_mut(b).unwrap().set_number(&key, 33.0);
         // The outer one first: it uses one that is read later.
         p.node_groups.reverse();
-        assert_eq!(version(&p, "g1"), 9);
+        assert_eq!(version(&p, "g1"), 10);
         let q = parse(&bytes(&p, "g2")).unwrap();
         assert_eq!(q.node_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Outer", "Inner"]);
         let outer = |n: &&Node| n.group.as_ref().is_some_and(|g| g.id == q.node_groups[0].id);

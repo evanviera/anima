@@ -16,6 +16,11 @@ pub const CLEAR: Rgba = [0.0; 4];
 pub struct Pic {
     pub rect: IRect,
     pub px: Vec<Rgba>,
+    /// Paper that lies under all of it and is not in the pixels, for nodes that
+    /// go by what is painted.
+    pub paper: Option<[f32; 3]>,
+    /// Made from something that has nothing see-through in it, such as a photo.
+    pub solid: bool,
 }
 
 /// Memory of pictures that are gone, for the ones to come. To get new memory
@@ -60,7 +65,7 @@ impl Clone for Pic {
     fn clone(&self) -> Pic {
         let mut px = buffer(self.px.len());
         px.par_chunks_mut(CHUNK).zip(self.px.par_chunks(CHUNK)).for_each(|(d, s)| d.copy_from_slice(s));
-        Pic { rect: self.rect, px }
+        Pic { rect: self.rect, px, paper: self.paper, solid: self.solid }
     }
 }
 
@@ -73,10 +78,14 @@ impl Pic {
     pub fn new(rect: IRect) -> Pic {
         Pic::filled(rect, CLEAR)
     }
+    /// From one pixel for each place in `rect`.
+    pub fn of(rect: IRect, px: Vec<Rgba>) -> Pic {
+        Pic { rect, px, paper: None, solid: false }
+    }
     pub fn filled(rect: IRect, c: Rgba) -> Pic {
         let mut px = buffer(rect.area());
         px.par_chunks_mut(CHUNK).for_each(|p| p.fill(c));
-        Pic { rect, px }
+        Pic::of(rect, px)
     }
     pub fn width(&self) -> usize {
         self.rect.width() as usize
@@ -166,7 +175,7 @@ impl Pic {
         assert_eq!(px.len(), rect.area());
         let mut out = buffer(px.len());
         out.par_iter_mut().zip(px).for_each(|(d, p)| *d = p.map(|c| c as f32 / 255.0));
-        Pic { rect, px: out }
+        Pic::of(rect, out)
     }
     pub fn to_px(&self) -> Vec<Px> {
         self.px.par_iter().map(|p| limited(*p).map(to_u8)).collect()
@@ -231,7 +240,7 @@ impl Pic {
                 }
             });
         }
-        Pic { rect: IRect::new(r.y0, r.x0, r.y1, r.x1), px }
+        Pic { rect: IRect::new(r.y0, r.x0, r.y1, r.x1), px, paper: self.paper, solid: self.solid }
     }
 }
 

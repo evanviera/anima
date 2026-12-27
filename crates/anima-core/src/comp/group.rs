@@ -81,13 +81,37 @@ pub fn title<'a>(node: &'a Node, groups: &'a Groups) -> &'a str {
 /// The sockets that take something in: the number of each, and its name.
 pub fn sockets<'a>(node: &Node, groups: &'a Groups) -> Vec<(usize, &'a str)> {
     if node.kind != Kind::Group {
-        return node.kind.spec().inputs.iter().copied().enumerate().collect();
+        return node.kind.spec().inputs.iter().map(|i| i.name).enumerate().collect();
     }
     let inside = of(node, groups).map_or(&[][..], |g| &g.nodes);
     let entries = inside.iter().filter(|n| n.kind == Kind::Entry);
     let mut out: Vec<(usize, &str)> = entries.map(|n| (slot(n), n.title())).collect();
     out.sort_by_key(|s| s.0);
     out
+}
+
+/// What a socket is for, in words. That of a group is for whatever its picture
+/// goes into inside.
+pub fn about(node: &Node, groups: &Groups, input: usize) -> String {
+    about_within(node, groups, input, 0)
+}
+
+fn about_within(node: &Node, groups: &Groups, input: usize, deep: usize) -> String {
+    let plain = node.kind.spec().inputs.get(input).map_or("", |i| i.tip);
+    let Some(g) = of(node, groups).filter(|_| node.kind == Kind::Group && deep < SOCKETS) else { return plain.into() };
+    let entry = g.nodes.iter().find(|n| n.kind == Kind::Entry && slot(n) == input);
+    let mut from = entry.map(|n| n.id);
+    // Past bends.
+    for _ in 0..=g.links.len() {
+        let Some(l) = from.and_then(|id| g.links.iter().find(|l| l.from == id)) else { break };
+        let Some(n) = g.node(l.to) else { break };
+        if n.kind == Kind::Reroute {
+            from = Some(n.id);
+            continue;
+        }
+        return format!("Goes to {} inside. {}", title(n, groups), about_within(n, groups, l.input, deep + 1));
+    }
+    "Is not connected to anything inside".into()
 }
 
 /// The values of a node, in the order they are shown.
@@ -186,8 +210,7 @@ pub fn whole<'a>(project: &'a Project, shot: &'a Shot) -> Option<Cow<'a, Look>> 
         out.links.push(Link { from: end, to: id, input: on_paper as usize });
         if on_paper {
             // Paper and nothing else: there is no such group.
-            let mut paper = Node { id: inside(id, FILM), ..Node::layers(Source::Group(0), [0.0; 2]) };
-            paper.set_number("paper", 1.0);
+            let paper = Node { id: inside(id, FILM), ..Node::paper([0.0; 2]) };
             out.links.push(Link { from: paper.id, to: id, input: 0 });
             out.nodes.push(paper);
         }

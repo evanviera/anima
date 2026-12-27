@@ -253,7 +253,7 @@ pub fn spread(src: &Pic, iris: &Iris, radius: f32, lights: f32, rect: IRect) -> 
     }
     let (lit, k) = Lit::new(src, lights).discs(|_| 1.0, iris, radius, rect, &mut Vec::new());
     let px = lit.px.par_iter().map(|a| seen(a, a[4])).collect();
-    let out = Pic { rect: lit.rect, px };
+    let out = Pic::of(lit.rect, px);
     if k == 1.0 {
         out
     } else {
@@ -392,7 +392,7 @@ pub fn focus(c: &Ctx, src: &Pic, depth: Option<&Pic>) -> Pic {
     for i in 1..SIZES.len() {
         sum.par_chunks_mut(w).zip(sharper.par_chunks(w)).for_each(|(a, b)| a.copy_from_slice(b));
         add(&mut sum, i, &|at| if back(at) { at_least(i, away[at]) } else { 0.0 });
-        let next = Pic { rect: c.rect, px: sum.par_iter().map(|a| seen(a, a[4] / a[5].max(1e-6))).collect() };
+        let next = Pic::of(c.rect, sum.par_iter().map(|a| seen(a, a[4] / a[5].max(1e-6))).collect());
         out.px.par_chunks_mut(w).enumerate().for_each(|(row, line)| {
             for (x, p) in line.iter_mut().enumerate() {
                 let (k, at) = (away[first(row) + x], row * w + x);

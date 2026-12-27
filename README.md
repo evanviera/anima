@@ -305,7 +305,7 @@ While keys are moved or scaled, `X` or `Y` keeps to one direction and a number s
 ![The compositor beside the canvas](docs/compositor.png)
 
 1. **Put layers into groups** in the layer's right-click menu: BG, Mid, FG, Character or your own. Groups belong to the project. *Layer › Groups* has their names, colours and how much they **follow the camera**: below 100 % a group slides slower, as if it were far away.
-2. **Open the compositor** and make a **look** for the shot. It starts with one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. To give it to [several shots at once](#several-shots-at-once), select them first. A shot can also take a copy of its own.
+2. **Open the compositor** and make a **look** for the shot. It starts with the paper and one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. To give it to [several shots at once](#several-shots-at-once), select them first. A shot can also take a copy of its own.
 3. **Start from a preset** if you like: *Cinema*, *Night*, *Golden hour*, *Silent film*, *Home movie*, *Comic* and others. Each is a few ordinary nodes in a frame, on top of what is there, to change or take apart.
 4. **Add nodes** with `Shift+A` and type to search. Drop one on a link to put it in between.
 
@@ -322,6 +322,14 @@ While keys are moved or scaled, `X` or `Y` keeps to one direction and a number s
 | Shape and place | Transform, Grow / shrink, Distort, Corner pin, Displace |
 
 The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` duplicates, `Ctrl+J` puts a frame around nodes, `Home` shows all. Double-click a link for a bend. The eye on a node, or `Ctrl+Shift` + click, shows the picture at that point. The diamond next to a value sets a key, and keys show up in the timeline.
+
+**Help is where you point.** Hold the pointer over a node, a socket or a value to read what it is for. A yellow **!** on a node says that it changes nothing where it stands. Point at it to read why, and what to do about it.
+
+**Paper and paint are kept apart.** Outline, Rim light, Cast shadow and others that go by an edge see only what is painted, and the paper gives no light. Nodes for the picture as a whole, such as Vignette or Halftone, reach the paper as well.
+
+**Outline** follows the outer shape of a character, all that is painted, or the shapes in a finished picture. For the first two, put it right after the Layers node of the character.
+
+**Masks** show where something is painted. A photo or a gradient, with nothing see-through in it, goes by brightness instead: white is all of the effect, black is none.
 
 **Film grain** has fifteen stocks: 35 mm, 16 mm and 8 mm film, slides, black and white, and digital cameras. The grain is new in every frame, coarser on smaller film, and strongest where that stock has it.
 
