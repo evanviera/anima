@@ -19,7 +19,7 @@ use anima_core::brush::Path;
 use anima_core::camera::Pose;
 use anima_core::color::unpremultiply;
 use anima_core::geom::Affine;
-use anima_core::guide::Guide;
+use anima_core::guide::{Guide, Point};
 use anima_core::history::Cursor;
 use anima_core::render::{self, Step};
 use anima_core::{motion, BlendMode, IRect, Image, InputSample, Mask, Project, Shot, Stroke, StrokeParams, TILE};
@@ -90,12 +90,50 @@ struct Along {
     axis: Option<usize>,
     /// The direction is not looked for any more.
     settled: bool,
+    /// Where the hand went when that was so.
+    heading: Option<Point>,
+    /// Where it was when its direction was last looked at.
+    mark: Point,
+}
+
+impl Along {
+    fn new(guide: Guide, from: Point) -> Along {
+        Along { guide, axis: None, settled: false, heading: None, mark: from }
+    }
+
+    /// Whether the hand has turned off the line: it draws a circle or scribbles,
+    /// and wants no straight line. An unsteady hand, one that goes back over its
+    /// line and a flick at the end do not count. `scale` is from the paper to
+    /// points.
+    fn left(&mut self, from: Point, to: Point, scale: f32) -> bool {
+        let (Some(axis), true) = (self.axis, self.settled) else { return false };
+        let (dx, dy) = (to.0 - self.mark.0, to.1 - self.mark.1);
+        let step = dx.hypot(dy);
+        if step * scale < STEP {
+            return false;
+        }
+        self.mark = to;
+        let now = (dx / step, dy / step);
+        let first = *self.heading.get_or_insert_with(|| {
+            let (x, y) = (to.0 - from.0, to.1 - from.1);
+            let long = x.hypot(y).max(1e-3);
+            (x / long, y / long)
+        });
+        let on = self.guide.along(axis, from, to);
+        let aside = (to.0 - on.0).hypot(to.1 - on.1) * scale;
+        // More than 50 degrees.
+        aside > ASIDE && first.0 * now.0 + first.1 * now.1 < 0.64
+    }
 }
 
 /// How far the pen goes before a direction is chosen, and until it stays, in
 /// points.
 const CHOOSE: f32 = 6.0;
 const SETTLE: f32 = 36.0;
+/// How often the direction of the hand is looked at, and how far off its line
+/// it has to be to leave it, in points.
+const STEP: f32 = 12.0;
+const ASIDE: f32 = 14.0;
 /// A hand that holds still moves less than this, in points.
 const STILL: f32 = 3.5;
 /// Strokes shorter than this never become shapes, in points.
@@ -518,7 +556,7 @@ impl App {
         }
         let mut stroke = Stroke::new(self.brush_of(tool), params.clone(), target.image.clone());
         let to_layer = self.canvas.to_layer();
-        let mut along = self.snapping(tool, keys.ctrl).map(|guide| Along { guide, axis: None, settled: false });
+        let mut along = self.snapping(tool, keys.ctrl).map(|guide| Along::new(guide, m.paper));
         let mut samples = Vec::new();
         if let (true, Some(from)) = (keys.shift, self.canvas.last_point) {
             let s = InputSample { x: from.0, y: from.1, time: m.sample.time - 0.1, ..m.sample };
@@ -571,6 +609,18 @@ impl App {
             a.axis = a.guide.nearest(from, m.paper);
             a.settled = far > SETTLE;
         }
+        if a.left(from, m.paper, scale) {
+            // As it was drawn, from the beginning.
+            let to_layer = p.to_layer;
+            p.along = None;
+            let put = |s: &InputSample| {
+                let (x, y) = to_layer.apply(s.x, s.y);
+                InputSample { x, y, ..*s }
+            };
+            let all = p.samples.iter().map(put).collect();
+            p.last = (m.sample.x, m.sample.y);
+            return self.draw_again(all);
+        }
         // The pen is still where it began.
         let Some(axis) = a.axis else { return };
         let (guide, to_layer) = (a.guide, p.to_layer);
@@ -586,7 +636,13 @@ impl App {
             return;
         }
         // It turns out to go another way: from the beginning.
-        let all: Vec<InputSample> = p.samples.iter().map(put).collect();
+        let all = p.samples.iter().map(put).collect();
+        self.draw_again(all);
+    }
+
+    /// Something else in place of the stroke that is being drawn.
+    fn draw_again(&mut self, all: Vec<InputSample>) {
+        let Gesture::Paint(p) = &self.canvas.gesture else { return };
         let (tool, params, base) = (p.tool, p.params.clone(), p.target.image.clone());
         let mut stroke = Stroke::new(self.brush_of(tool), params, base.clone());
         all.into_iter().for_each(|s| stroke.push(s));
@@ -615,6 +671,10 @@ impl App {
             for s in &mut samples {
                 (s.x, s.y) = a.guide.along(axis, from, (s.x, s.y));
             }
+            // A line that goes back over itself is still a line.
+            let far = |s: &InputSample| (s.x - from.0).hypot(s.y - from.1);
+            let end = (0..samples.len()).max_by(|a, b| far(&samples[*a]).total_cmp(&far(&samples[*b])));
+            samples.truncate(end.map_or(0, |i| i + 1));
         }
         let (target, tool, erase, seed) = (p.target.clone(), p.tool, p.erase, p.params.seed);
         let Some(mut held) = Held::new(target, tool, erase, samples, p.to_layer) else { return };
@@ -1846,6 +1906,41 @@ mod tests {
         let mut o = outline(&m);
         o.sort();
         assert_eq!(o, [[(5, 3), (5, 9)], [(5, 3), (11, 3)], [(5, 9), (11, 9)], [(11, 3), (11, 9)]]);
+    }
+
+    #[test]
+    fn strokes_that_turn_leave_the_guide() {
+        use anima_core::guide::Kind;
+        // Whether the hand leaves the line somewhere on its way.
+        let left = |way: &[Point]| {
+            let guide = Guide::new(Kind::Two, IRect::from_size(1920, 1080));
+            let mut a = Along::new(guide, way[0]);
+            way.iter().any(|p| {
+                if !a.settled {
+                    a.axis = guide.nearest(way[0], *p);
+                    a.settled = (p.0 - way[0].0).hypot(p.1 - way[0].1) > SETTLE;
+                }
+                a.left(way[0], *p, 1.0)
+            })
+        };
+        let circle = |r: f32| -> Vec<Point> {
+            (0..=90)
+                .map(|i| (i as f32 * 4.0).to_radians().sin_cos())
+                .map(|(s, c)| (900.0 + r * c, 500.0 + r * s))
+                .collect()
+        };
+        assert!(left(&circle(40.0)) && left(&circle(300.0)));
+        // Shading: to and fro, and a little further each time.
+        let shade = |i: i32| (500.0 + 90.0 * (i % 20 - 10).abs() as f32 / 10.0, 300.0 + i as f32);
+        assert!(left(&(0..200).map(shade).collect::<Vec<_>>()));
+        // An unsteady line, also one that goes quite another way than the guide.
+        for slope in [-0.7, -0.2, 0.1, 0.8] {
+            let line = |i: i32| (300.0 + 5.0 * i as f32, 600.0 + slope * 5.0 * i as f32 + 2.0 * (i as f32 * 0.9).sin());
+            assert!(!left(&(0..160).map(line).collect::<Vec<_>>()), "{slope}");
+        }
+        // There and back again.
+        let back = |i: i32| (900.0, 200.0 + 4.0 * (i % 100 - 50).abs() as f32);
+        assert!(!left(&(0..200).map(back).collect::<Vec<_>>()));
     }
 
     #[test]

@@ -505,7 +505,7 @@ fn header(app: &mut App, ui: &mut Ui) {
             }
             if let Some(l) = &look {
                 let n = users(app, l.id);
-                if n > 1 {
+                if n > 1 && !several {
                     let tip = format!(
                         "{n} shots use this look, and changes show in all of them. Click for a copy of its own"
                     );

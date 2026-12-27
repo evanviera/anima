@@ -442,6 +442,15 @@ fn shot_menu(app: &mut App, ui: &mut Ui) {
         }
     }
     ui.separator();
+    if picked.len() > 1 {
+        for (what, c) in [("Duplicate", Cmd::DuplicateShot), ("Delete", Cmd::DeleteShot)] {
+            if ui.button(format!("{what} {} shots", picked.len())).clicked() {
+                app.run(c, ui.ctx());
+                ui.close();
+            }
+        }
+        return;
+    }
     for c in [Cmd::NewShot, Cmd::DuplicateShot, Cmd::SplitShot, Cmd::DeleteShot] {
         commands::item(app, ui, c);
     }

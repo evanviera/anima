@@ -47,6 +47,8 @@ pub struct Palettes {
     stored: Stored,
     /// The name of the palette, or of one of its colours, being typed.
     rename: Option<(Option<usize>, String)>,
+    /// The field for the name has just appeared.
+    fresh: bool,
     /// The colour being dragged.
     held: Option<usize>,
 }
@@ -83,11 +85,16 @@ impl Palettes {
             }),
             Err(_) => Stored::default(),
         };
-        Palettes { stored, rename: None, held: None }
+        Palettes { stored, rename: None, fresh: false, held: None }
     }
 
     fn now(&self) -> Option<&Palette> {
         self.stored.list.get(self.stored.current)
+    }
+
+    fn begin_rename(&mut self) {
+        self.rename = self.now().map(|p| (None, p.name.clone()));
+        self.fresh = true;
     }
 
     fn add(&mut self, mut p: Palette) {
@@ -162,6 +169,7 @@ impl App {
             return self.toast("There is nothing on this drawing to take colours from");
         }
         self.add_palette(p);
+        self.palettes.begin_rename();
     }
 }
 
@@ -221,11 +229,10 @@ fn header(app: &mut App, ui: &mut Ui, what: &mut Do) {
         }
         if let Some((None, text)) = &mut app.palettes.rename {
             let r = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
-            let first = ui.memory(|m| m.focused().is_none());
-            if first && !r.lost_focus() {
+            if std::mem::take(&mut app.palettes.fresh) {
                 r.request_focus();
-            }
-            if r.lost_focus() {
+                theme::select_all(ui.ctx(), r.id, text.chars().count());
+            } else if r.lost_focus() {
                 finish_name(app, ui);
             }
             return;
@@ -407,7 +414,7 @@ fn act(app: &mut App, what: Do) {
         Do::Choose(i) => (s.current, s.open) = (i, true),
         Do::New => {
             app.palettes.add(Palette::new("New palette", &[]));
-            app.palettes.rename = app.palettes.now().map(|p| (None, p.name.clone()));
+            app.palettes.begin_rename();
         }
         Do::Copy => {
             if let Some(p) = app.palettes.now().cloned() {
@@ -418,7 +425,7 @@ fn act(app: &mut App, what: Do) {
         Do::Import => return app.pick_palettes(),
         Do::Export(ext) => return app.export_palette(ext),
         Do::Rename => {
-            app.palettes.rename = app.palettes.now().map(|p| (None, p.name.clone()));
+            app.palettes.begin_rename();
             return;
         }
         Do::Delete => {
@@ -473,7 +480,7 @@ mod tests {
 
     #[test]
     fn a_new_palette_gets_a_name_of_its_own() {
-        let mut p = Palettes { stored: Stored::default(), rename: None, held: None };
+        let mut p = Palettes { stored: Stored::default(), rename: None, fresh: false, held: None };
         let n = p.stored.list.len();
         for _ in 0..2 {
             p.add(Palette::new("Skin", &[0xff0000]));

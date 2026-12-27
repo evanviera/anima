@@ -10,7 +10,7 @@ use crate::theme;
 use crate::timing::plural;
 use anima_core::camera::{self, Camera};
 use anima_core::geom::Affine;
-use anima_core::motion::{self, Channel, Curve, Motion};
+use anima_core::motion::{self, Channel, Curve, Key, Motion};
 use anima_core::sketch::{fit, per_frame, steady, Track};
 use anima_core::Project;
 use egui::{vec2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui};
@@ -104,7 +104,9 @@ impl Take {
         for (c, keys) in moved.into_iter().zip(curves) {
             let old = out.curve(c);
             let around = old.keys().iter().filter(|k| k.frame < from || k.frame > to).cloned();
-            let mut new = Curve::with_keys(old.value, around.chain(keys));
+            // Nobody wants to read that something is at -0.0001.
+            let tidy = keys.into_iter().map(|k| Key { value: (k.value * 1e3).round() / 1e3 + 0.0, ..k });
+            let mut new = Curve::with_keys(old.value, around.chain(tidy));
             (new.before, new.after) = (old.before, old.after);
             *out.curve_mut(c) = new;
         }
@@ -180,7 +182,8 @@ impl App {
         let frame = from as i32;
         let take = |layer: Option<usize>, before: Motion| {
             let pose = before.pose(frame);
-            Take { layer, start: values(|c| pose.get(c)), before, list: Vec::new() }
+            let start = values(|c| pose.get(c));
+            Take { layer, start, before, list: vec![(from as f32, start)] }
         };
         let s = self.shot();
         let takes = match &what {
@@ -369,12 +372,13 @@ impl Run {
 /// it. Then the usual options have to wait: true.
 pub fn options(app: &mut App, ui: &mut Ui) -> bool {
     let (on, last) = (app.record.armed || app.recording(), app.can_smooth());
-    let dot = egui::RichText::new("⏺ Record").color(if on { Color32::WHITE } else { RED });
-    let mut b = egui::Button::new(dot);
+    let mut b = egui::Button::new(egui::RichText::new("     Record").color(theme::TEXT));
     if on {
         b = b.fill(RED.gamma_multiply(0.75));
     }
-    if ui.add(b).on_hover_text(Cmd::Record.tip(ui.ctx())).clicked() {
+    let r = ui.add(b).on_hover_text(Cmd::Record.tip(ui.ctx()));
+    ui.painter().circle_filled(r.rect.left_center() + vec2(15.0, 0.0), 5.0, if on { Color32::WHITE } else { RED });
+    if r.clicked() {
         app.run(Cmd::Record, ui.ctx());
     }
     ui.add_space(4.0);

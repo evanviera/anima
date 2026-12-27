@@ -243,13 +243,22 @@ fn parts_in(r: IRect) -> impl Iterator<Item = ((i32, i32), IRect)> {
 fn crisp(px: &[[u8; 4]], w: usize, x: f32, y: f32) -> [u8; 4] {
     let (fx, fy) = (x.floor(), y.floor());
     let (ax, ay) = (x - fx, y - fy);
+    let h = px.len() / w;
+    let (ix, iy) = (fx as isize - 1, fy as isize - 1);
+    // Between the lines, and inside of areas, all of them are the same.
+    if ix >= 0 && iy >= 0 && ix as usize + 4 <= w && iy as usize + 4 <= h {
+        let at = iy as usize * w + ix as usize;
+        let first = u32::from_ne_bytes(px[at]);
+        let same = |j: usize| px[at + j * w..at + j * w + 4].iter().all(|p| u32::from_ne_bytes(*p) == first);
+        if (0..4).all(same) {
+            return px[at];
+        }
+    }
     let weights = |t: f32| {
         let (t2, t3) = (t * t, t * t * t);
         [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
     };
     let (wx, wy) = (weights(ax), weights(ay));
-    let h = px.len() / w;
-    let (ix, iy) = (fx as isize - 1, fy as isize - 1);
     let mut sum = [0.0f32; 4];
     // It must not be brighter than what is around it.
     let (mut low, mut high) = ([255.0f32; 4], [0.0f32; 4]);

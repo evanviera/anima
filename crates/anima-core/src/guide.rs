@@ -497,7 +497,7 @@ pub fn clipped(a: Point, b: Point, [x0, y0, x1, y1]: [f32; 4]) -> Option<(Point,
             t1 = t1.min(q / p);
         }
     }
-    (t0 < t1).then(|| ((a.0 + d.0 * t0, a.1 + d.1 * t0), (a.0 + d.0 * t1, a.1 + d.1 * t1)))
+    (t0 < t1).then_some(((a.0 + d.0 * t0, a.1 + d.1 * t0), (a.0 + d.0 * t1, a.1 + d.1 * t1)))
 }
 
 /// A rectangle in perspective.
