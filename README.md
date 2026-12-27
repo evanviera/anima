@@ -306,13 +306,32 @@ While keys are moved or scaled, `X` or `Y` keeps to one direction and a number s
 
 1. **Put layers into groups** in the layer's right-click menu: BG, Mid, FG, Character or your own. Groups belong to the project. *Layer › Groups* has their names, colours and how much they **follow the camera**: below 100 % a group slides slower, as if it were far away.
 2. **Open the compositor** and make a **look** for the shot. It starts with one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. To give it to [several shots at once](#several-shots-at-once), select them first. A shot can also take a copy of its own.
-3. **Add nodes** with `Shift+A` and type to search. Drop one on a link to put it in between.
+3. **Start from a preset** if you like: *Cinema*, *Night*, *Golden hour*, *Silent film*, *Home movie*, *Comic* and others. Each is a few ordinary nodes in a frame, on top of what is there, to change or take apart.
+4. **Add nodes** with `Shift+A` and type to search. Drop one on a link to put it in between.
 
-| In and out | Combine | Colour | Light | Blur and lens | Shape and finish |
-|---|---|---|---|---|---|
-| Layers, Picture, Colour, Noise, Output | Mix, Mask | Adjust, Curves, Colour balance, Gradient map, Flat colour, Select colour, Replace colour | Tone and highlight, Rim light, Cast shadow, Glow, Light wrap | Blur, Lens blur, Lens | Transform, Grow / shrink, Distort, Grain |
+| | |
+|---|---|
+| In and out | Layers, Picture, Colour, Noise, Shape, Output |
+| Combine | Mix, Mask |
+| Colour | Adjust, Levels, Curves, Colour balance, Gradient map, Flat colour, Select colour, Replace colour, Colour table (LUT) |
+| Light | Tone and highlight, Rim light, Cast shadow, Glow, Glare, Light rays, Light wrap, Haze, Lamps |
+| Blur and focus | Blur, Lens blur, Focus, Sharpen |
+| Camera and lens | Lens, Colour fringes, Vignette, Camera shake, Letterbox |
+| Film and style | Film grain, Simple grain, Old film, Old screen, Halftone, Posterise, Painterly, Outline |
+| Time | Motion blur, Echo, Hold frames |
+| Shape and place | Transform, Grow / shrink, Distort, Corner pin, Displace |
 
 The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` duplicates, `Ctrl+J` puts a frame around nodes, `Home` shows all. Double-click a link for a bend. The eye on a node, or `Ctrl+Shift` + click, shows the picture at that point. The diamond next to a value sets a key, and keys show up in the timeline.
+
+**Film grain** has fifteen stocks: 35 mm, 16 mm and 8 mm film, slides, black and white, and digital cameras. The grain is new in every frame, coarser on smaller film, and strongest where that stock has it.
+
+**Lamps** makes bright parts brighter than white. They look the same, but glow, stars, rays and lens blur after it treat them as real light. Set *From brightness* of those above 100 %, and white shirts and paper stay out of it.
+
+**Places can be dragged on the canvas.** With the final picture on, select a node that has a place, such as Corner pin, Light rays or Vignette, and move its points.
+
+**Node groups** make one node out of several. Select them and press `Ctrl+G`; `Tab` goes in and out. Each shot that uses the group can set its values in its own way, while a change inside goes to all of them. A group can be kept for all your projects. `Ctrl+Alt+G` takes it apart.
+
+**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies in the edit are left as they are. *Look › Save for all projects* puts any look among the presets.
 
 **The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
 

@@ -6,9 +6,11 @@ use crate::keyrows::diamond;
 use crate::nodes::dropper;
 use crate::theme::{self, Icon};
 use anima_core::color::to_u8;
-use anima_core::comp::{curve_at, gradient_at, Curve, Gradient, Kind, Node, Param, Source, Unit, Value, What};
+use anima_core::comp::group::{shown, Shown};
+use anima_core::comp::{curve_at, gradient_at, Curve, Gradient, Kind, Look, Node, Param, Source, Unit, Value, What};
 use anima_core::BlendMode;
 use egui::{pos2, vec2, Align2, Color32, FontId, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui};
+use std::sync::Arc;
 
 pub const ROW: f32 = 22.0;
 /// Room for the diamond on the right.
@@ -34,48 +36,73 @@ fn matters(node: &Node, key: &str, frame: i32) -> bool {
         (Kind::Colour, "angle") => is("type") == 1,
         (Kind::Rim, "angle") => is("round") == 0,
         (Kind::Shadow, "ground") => is("feet") == 0,
-        (Kind::Glow, "from") => is("type") == 0,
+        (Kind::Shape, "round") => is("type") == 1,
+        (Kind::Glow, "from") => is("type") != 1,
+        (Kind::Glare, "rays" | "colour") if is("type") == 1 => false,
+        (Kind::Glare, "rays" | "length") => is("type") < 2,
+        (Kind::Glare, "disc") => is("type") == 2,
+        (Kind::Glare, "streak") => is("type") == 1,
+        (Kind::Rays, "speed") => is("shimmer") > 0,
         (Kind::Blur, "angle") => is("type") == 1,
         (Kind::Blur, "x" | "y") => is("type") == 2,
-        (Kind::LensBlur, "turn") => is("shape") > 0,
+        (Kind::LensBlur, "turn") => !matches!(is("shape"), 0 | 5),
+        (Kind::LensBlur, "round") => (1..=4).contains(&is("shape")),
+        (Kind::Focus, "x") => is("type") < 2 && (is("type") == 1 || is("turn") != 0),
+        (Kind::Focus, "y") => is("type") < 2,
+        (Kind::Focus, "turn") => is("type") == 0,
+        (Kind::Focus, "focus") => is("type") == 2,
+        (Kind::Fringes, "angle") => is("type") == 1,
+        (Kind::Fringes, "x" | "y") => is("type") == 0,
+        (Kind::Letterbox, "ratio") => is("format") == 5,
         (Kind::Distort, "speed") => is("type") < 2,
         (Kind::Distort, "hold") => is("type") == 2,
+        (Kind::Halftone, "ink") => is("mode") < 2,
+        (Kind::Halftone, "paper") => is("mode") != 1,
+        (Kind::Outline, "hold" | "seed") => is("rough") > 0,
+        (Kind::Painterly, "hold" | "seed") => is("marks") > 0,
+        (Kind::OldFilm, "size") => is("dust") > 0,
+        (Kind::OldScreen, "line") => is("lines") > 0,
+        (Kind::Echo, "colour") => is("tint") > 0,
+        (Kind::Haze, "from" | "to") => is("type") > 0,
+        (Kind::Haze, "size" | "drift" | "change" | "seed") => is("uneven") > 0,
+        // The place of the socket is a matter of the group.
+        (Kind::Entry, "slot") => false,
         _ => true,
     }
 }
 
-/// The rows to show: which value, and how high.
-pub fn rows(node: &Node, frame: i32) -> Vec<(usize, f32)> {
-    let params = node.kind.spec().params.iter().enumerate();
-    let shown = params.filter(|(_, p)| matters(node, p.key, frame));
-    shown
-        .map(|(i, p)| match (&p.what, &node.values[i]) {
-            (What::Curves, _) => (i, 150.0),
-            (What::Gradient, _) => (i, 58.0),
-            (_, Value::Palette(p)) => (i, (p.len() as f32 + 1.0) * ROW),
-            _ => (i, ROW),
-        })
-        .collect()
+/// The rows to show: which of the values [`shown`] lists, and how high.
+pub fn rows(node: &Node, groups: &[Arc<Look>], frame: i32) -> Vec<(usize, f32)> {
+    let all = shown(node, groups);
+    // What a group has on show is there because somebody wanted it.
+    let all = all.iter().enumerate().filter(|(_, s)| node.kind == Kind::Group || matters(node, s.key, frame));
+    all.map(|(i, s)| match (&s.param.what, s.value) {
+        (What::Curves, _) => (i, 150.0),
+        (What::Gradient, _) => (i, 58.0),
+        (_, Value::Palette(p)) => (i, (p.len() as f32 + 1.0) * ROW),
+        _ => (i, ROW),
+    })
+    .collect()
 }
 
 /// One row. Returns the new value if it was changed.
-pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i32) -> Option<Change> {
-    let (param, value) = (&node.kind.spec().params[i], &node.values[i]);
-    let builder = egui::UiBuilder::new().id_salt((node.id, param.key)).max_rect(rect);
+pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: u64, this: &Shown, frame: i32) -> Option<Change> {
+    let Shown { label: name, param, value, .. } = *this;
+    let builder = egui::UiBuilder::new().id_salt((node, this.key)).max_rect(rect);
     let mut ui = ui.new_child(builder);
     let ui = &mut ui;
     let line = rect.shrink2(vec2(0.0, 1.0)).with_max_x(rect.right() - KEY);
     let mut out = None;
     match value {
         Value::Number(k) => {
-            if let Some(v) = number(ui, line, param, k.at(frame)) {
+            if let Some(v) = number(ui, line, param, name, k.at(frame)) {
                 let mut k = k.clone();
                 k.set(frame, v);
                 out = Some(Value::Number(k));
             }
         }
         Value::Colour(k) => {
-            label(ui, line, param);
+            label(ui, line, param, name);
             let at =
                 Rect::from_min_max(pos2(line.right() - 62.0, line.top()), pos2(line.right() - 20.0, line.bottom()));
             if let Some(c) = swatch(app, ui, at, 0, k.at(frame).map(to_u8)) {
@@ -87,6 +114,7 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
         Value::Source(s) => out = source(app, ui, line, param, s).map(Value::Source),
         Value::Pictures(list) => {
             let text = match list.as_slice() {
+                [] if matches!(param.what, What::Table) => "Choose a file …".to_owned(),
                 [] => "Choose files …".to_owned(),
                 [one] => one.name.clone(),
                 all => format!("{} pictures", all.len()),
@@ -150,9 +178,9 @@ pub fn show(app: &App, ui: &mut Ui, rect: Rect, node: &Node, i: usize, frame: i3
     out.map(Change::Set)
 }
 
-fn label(ui: &Ui, rect: Rect, param: &Param) {
+fn label(ui: &Ui, rect: Rect, param: &Param, name: &str) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    p.text(rect.left_center(), Align2::LEFT_CENTER, param.label, FontId::proportional(11.5), theme::TEXT);
+    p.text(rect.left_center(), Align2::LEFT_CENTER, name, FontId::proportional(11.5), theme::TEXT);
     if !param.tip.is_empty() {
         ui.interact(rect, ui.scope_id().with("label"), Sense::hover()).on_hover_text(param.tip);
     }
@@ -202,10 +230,10 @@ fn tipped(r: egui::Response, tip: &str) -> egui::Response {
     }
 }
 
-fn number(ui: &mut Ui, line: Rect, param: &Param, now: f32) -> Option<f32> {
+fn number(ui: &mut Ui, line: Rect, param: &Param, name: &str, now: f32) -> Option<f32> {
     let choose = |ui: &mut Ui, text: String, list: &mut dyn FnMut(&mut Ui)| {
         // Values such as "Type" speak for themselves.
-        let text = if param.label == "Type" { text } else { format!("{}: {text}", param.label) };
+        let text = if name == "Type" { text } else { format!("{name}: {text}") };
         ui.scope_builder(egui::UiBuilder::new().max_rect(line), |ui| {
             ui.spacing_mut().interact_size.y = line.height();
             let list = egui::ComboBox::from_id_salt("choice")
@@ -220,11 +248,11 @@ fn number(ui: &mut Ui, line: Rect, param: &Param, now: f32) -> Option<f32> {
     let mut new = now;
     match param.what {
         What::Number { min, max, unit, .. } => {
-            label(ui, line.with_max_x(line.right() - 74.0), param);
+            label(ui, line.with_max_x(line.right() - 74.0), param, name);
             let (speed, decimals) = match unit {
                 Unit::Pixels => (if max <= 100.0 { 0.2 } else { 1.0 }, 1),
                 Unit::Percent | Unit::Degrees => (0.5, 1),
-                Unit::Frames => (0.05, 0),
+                Unit::Frames | Unit::Whole => (0.05, 0),
                 Unit::None if max > 1000.0 => (0.2, 0),
                 Unit::None => ((max - min) as f64 / 500.0, 2),
             };
@@ -247,7 +275,7 @@ fn number(ui: &mut Ui, line: Rect, param: &Param, now: f32) -> Option<f32> {
             let mut on = now >= 0.5;
             ui.scope_builder(egui::UiBuilder::new().max_rect(line), |ui| {
                 ui.spacing_mut().icon_width = 13.0;
-                let text = egui::RichText::new(param.label).size(11.5);
+                let text = egui::RichText::new(name).size(11.5);
                 if tipped(ui.checkbox(&mut on, text), param.tip).changed() {
                     new = on as u8 as f32;
                 }

@@ -21,22 +21,33 @@ struct Entry {
 /// Everything a thumbnail of a shot depends on.
 struct Seen {
     shot: Arc<Shot>,
-    look: Option<Arc<Look>>,
+    /// Its own, and that of the film.
+    looks: [Option<Arc<Look>>; 2],
     groups: Vec<Group>,
+    node_groups: Vec<Arc<Look>>,
     paper: (Option<[u8; 3]>, IRect),
 }
 
 impl Seen {
     fn new(p: &Project, shot: &Arc<Shot>) -> Seen {
         let paper = (p.background, p.canvas());
-        Seen { shot: shot.clone(), look: p.look_of(shot).cloned(), groups: p.groups.clone(), paper }
+        let (groups, node_groups) = (p.groups.clone(), p.node_groups.clone());
+        Seen { shot: shot.clone(), looks: Seen::looks(p, shot), groups, node_groups, paper }
+    }
+    fn looks(p: &Project, shot: &Shot) -> [Option<Arc<Look>>; 2] {
+        [p.look_of(shot).cloned(), p.look_of_film().cloned()]
     }
     fn is(&self, p: &Project, shot: &Arc<Shot>) -> bool {
-        let look = match (&self.look, p.look_of(shot)) {
+        let same_look = |(a, b): (&Option<Arc<Look>>, &Option<Arc<Look>>)| match (a, b) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        let same = Arc::ptr_eq(&self.shot, shot) && look && self.paper == (p.background, p.canvas());
+        let look = self.looks.iter().zip(&Seen::looks(p, shot)).all(same_look);
+        // Without a look nobody uses them.
+        let inside = self.looks.iter().all(Option::is_none)
+            || self.node_groups.len() == p.node_groups.len()
+                && self.node_groups.iter().zip(&p.node_groups).all(|(a, b)| Arc::ptr_eq(a, b));
+        let same = Arc::ptr_eq(&self.shot, shot) && look && inside && self.paper == (p.background, p.canvas());
         // Depths only matter to the camera and to a look.
         same && (self.groups == p.groups || anima_core::comp::is_plain(p, shot))
     }

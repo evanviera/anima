@@ -336,6 +336,19 @@ impl Curve {
         a.value + cubic(p.map(|p| p.1), time_at(p.map(|p| p.0), x))
     }
 
+    /// The value a part of a frame before or after one, while a shutter is
+    /// open. Where it jumps from key to key it does so while the shutter is
+    /// shut.
+    pub fn near(&self, frame: i32, off: f32) -> f32 {
+        let time = frame as f32 + off;
+        let there = self.folded(time).map_or(time, |f| f.0);
+        let before = self.keys.iter().rev().find(|k| k.frame as f32 <= there);
+        if off == 0.0 || before.is_some_and(|k| k.ease == Ease::Hold) {
+            return self.at(frame as f32);
+        }
+        self.at(time)
+    }
+
     /// Changes the value: for all time without keys, otherwise with a key at
     /// `frame`, or where a loop shows it from.
     pub fn set(&mut self, frame: i32, value: f32) {
@@ -728,10 +741,15 @@ impl Motion {
     /// Takes the drawing to where it is at `frame`. None if that is where it
     /// was drawn.
     pub fn place(&self, frame: i32) -> Option<Affine> {
+        self.place_near(frame, 0.0)
+    }
+    /// The same a part of a frame before or after that; see [`Curve::near`].
+    pub fn place_near(&self, frame: i32, off: f32) -> Option<Affine> {
         if self.curves.iter().all(|c| !c.is_keyed()) && self.stays() {
             return None;
         }
-        let m = self.pose(frame).matrix(self.pivot.unwrap_or_default());
+        let pose = Pose::from_fn(|c| c.sane(self.curve(c).near(frame, off)));
+        let m = pose.matrix(self.pivot.unwrap_or_default());
         (!same_place(&m, &Affine::IDENTITY)).then_some(m)
     }
 
@@ -887,10 +905,13 @@ pub fn join(first: Option<Affine>, next: Option<Affine>) -> Option<Affine> {
 
 /// Where the folders around a layer take it.
 pub fn around(layers: &[Arc<Layer>], idx: usize, frame: u32) -> Option<Affine> {
+    around_near(layers, idx, frame, 0.0)
+}
+fn around_near(layers: &[Arc<Layer>], idx: usize, frame: u32, off: f32) -> Option<Affine> {
     let mut out = None;
     let mut at = idx;
     while let Some(p) = parent(layers, at) {
-        out = join(out, layers[p].motion.place(frame as i32));
+        out = join(out, layers[p].motion.place_near(frame as i32, off));
         at = p;
     }
     out
@@ -899,7 +920,11 @@ pub fn around(layers: &[Arc<Layer>], idx: usize, frame: u32) -> Option<Affine> {
 /// Takes the drawing of a layer to where it is seen at `frame`, together with
 /// the folders around it. None if that is where it was drawn.
 pub fn place(layers: &[Arc<Layer>], idx: usize, frame: u32) -> Option<Affine> {
-    let m = join(of(layers, idx).place(frame as i32), around(layers, idx, frame));
+    place_near(layers, idx, frame, 0.0)
+}
+/// The same a part of a frame before or after that; see [`Curve::near`].
+pub fn place_near(layers: &[Arc<Layer>], idx: usize, frame: u32, off: f32) -> Option<Affine> {
+    let m = join(of(layers, idx).place_near(frame as i32, off), around_near(layers, idx, frame, off));
     m.filter(|m| !same_place(m, &Affine::IDENTITY))
 }
 

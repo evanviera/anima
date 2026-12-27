@@ -158,6 +158,9 @@ pub fn shot(p: &Project, a: GetShot) -> Result<Value, String> {
     if let Some(l) = p.look_of(s) {
         out["look"] = json!(l.name);
     }
+    if let Some(l) = p.look_of_film() {
+        out["look_of_the_film"] = json!(l.name);
+    }
     let mut room = MOST;
     let mut left = 0;
     let mut layers = Vec::new();

@@ -215,6 +215,17 @@ impl Camera {
             Way::Curves(m) => there(m, frame as f32),
         }
     }
+    /// Where it is a part of a frame before or after one, while a shutter is
+    /// open. Cuts are made while it is shut.
+    pub fn near(&self, frame: i32, off: f32) -> Pose {
+        match &self.0 {
+            Way::Whole(v) => v.near(frame, off),
+            Way::Curves(m) => {
+                let to = |p: Pose, c| p.with(c, m.curve(c).near(frame, off));
+                Camera::CHANNELS.into_iter().fold(Pose::default(), to).sane()
+            }
+        }
+    }
     /// Where it is at any moment, also between frames.
     pub fn at_time(&self, time: f32) -> Pose {
         match &self.0 {

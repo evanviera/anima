@@ -1,14 +1,24 @@
 //! What each node does. A node gets its pictures with at least the area it
 //! asked for in [`needs`] and fills `ctx.rect`.
 
+mod air;
+mod bokeh;
+mod brush;
+mod camera;
 mod color;
+mod flare;
+mod ink;
 mod lens;
 mod light;
 mod noise;
 mod shape;
 mod source;
+mod stock;
+mod time;
+mod worn;
 
 pub use color::{curve_at, gradient_at};
+pub use time::{gather, times, Moment, Times};
 
 use super::eval::{go_on, hash_affine, Scene};
 use super::{jumps, Kind, Node, Value};
@@ -43,7 +53,7 @@ impl Ctx<'_> {
             // From one key to the next without anything between.
             return last_key(k, frame).round();
         }
-        k.at(frame)
+        k.near(frame, self.scene.off)
     }
     /// Percent as 0..=1.
     pub fn part(&self, key: &str) -> f32 {
@@ -122,6 +132,9 @@ pub fn needs(c: &Ctx, input: usize) -> IRect {
         Kind::Mask if input == 1 => r.inflate(blur_reach(c.px("soft") / 2.0)),
         Kind::Tone if input == 1 => r.inflate(blur_reach(c.px("tone_soft") / 2.0)),
         Kind::Tone if input == 2 => r.inflate(blur_reach(c.px("light_soft") / 2.0)),
+        Kind::Glare | Kind::Rays => flare::needs(c),
+        Kind::Focus if input < 2 => more(c.px("size") / 2.0 + 9.0),
+        Kind::Displace if input == 1 => shape::map_needs(c),
         _ if input > 0 && c.node.kind != Kind::LightWrap => r,
         Kind::Rim => more(c.px("width") + blur_reach(c.px("soft").max(c.px("width")) / 2.0) as f32 + 2.0),
         Kind::Shadow => light::shadow_needs(c),
@@ -129,10 +142,21 @@ pub fn needs(c: &Ctx, input: usize) -> IRect {
         Kind::LightWrap => r.inflate(blur_reach(c.px("size") / 2.0)),
         Kind::Blur => lens::blur_needs(c),
         Kind::LensBlur => more(c.px("size") / 2.0 + 9.0),
+        Kind::Sharpen => lens::sharpen_needs(c),
         Kind::Lens => lens::lens_needs(c),
+        Kind::Fringes => lens::fringes_needs(c),
+        Kind::Shake => camera::shake_needs(c),
         Kind::Transform => shape::transform(c).invert().map_or(IRect::new(0, 0, 0, 0), |m| m.map_rect(&r).inflate(6)),
         Kind::Grow => more(c.px("size").abs() + c.px("soft") + 2.0),
         Kind::Distort => more(c.px("amount") + 2.0),
+        Kind::Displace => shape::displace_needs(c),
+        Kind::CornerPin => c.scene.rect().inflate(4),
+        Kind::FilmGrain => stock::needs(c),
+        Kind::Posterise => ink::posterise_needs(c),
+        Kind::Outline => ink::outline_needs(c),
+        Kind::Painterly => brush::needs(c),
+        Kind::OldFilm => worn::old_film_needs(c),
+        Kind::OldScreen => worn::old_screen_needs(c),
         _ => r,
     }
 }
@@ -144,6 +168,7 @@ pub fn seen(c: &Ctx, input: usize) -> IRect {
         Kind::Transform if input == 0 => {
             shape::transform(c).invert().map_or(IRect::new(0, 0, 0, 0), |m| m.map_rect(&c.seen))
         }
+        Kind::CornerPin if input == 0 => c.scene.rect(),
         _ => c.seen,
     }
 }
@@ -172,9 +197,17 @@ pub fn stamp(c: &Ctx) -> u64 {
                 hash_affine(&c.scene.camera(1.0), &mut h);
             }
         }
+        Kind::Shape if c.is_on("camera") => hash_affine(&c.scene.camera(1.0), &mut h),
+        Kind::Rays if flare::shimmers(c) => c.scene.frame.hash(&mut h),
+        Kind::Shake if camera::shakes(c) => step("hold").hash(&mut h),
         Kind::Distort if c.choice("type") == 2 => step("hold").hash(&mut h),
         Kind::Distort if c.number("speed") != 0.0 => c.scene.frame.hash(&mut h),
-        Kind::Grain => step("hold").hash(&mut h),
+        Kind::Grain | Kind::FilmGrain => step("hold").hash(&mut h),
+        // Scratches and what goes on in a tape move all the time.
+        Kind::OldFilm | Kind::OldScreen => c.scene.frame.hash(&mut h),
+        Kind::Outline if c.number("rough") > 0.0 => step("hold").hash(&mut h),
+        Kind::Painterly if c.number("marks") > 0.0 && c.number("hold") >= 1.0 => step("hold").hash(&mut h),
+        Kind::Haze if air::drifts(c) => c.scene.frame.hash(&mut h),
         _ => {}
     }
     h.finish()
@@ -190,36 +223,77 @@ pub fn run(c: &Ctx, inputs: Inputs) -> Pic {
         Kind::Picture => return go_on(source::picture(c), c.seen, None),
         Kind::Colour => return source::colour(c),
         Kind::Noise => return source::clouds(c),
+        Kind::Shape => return source::shape(c),
         Kind::Mix => return mix(c, inputs),
         _ => {}
     }
     let Some(pic) = first() else {
         return match (c.node.kind, inputs.get(1).cloned().flatten()) {
             (Kind::LightWrap, Some(back)) if c.is_on("together") => back.cropped(c.rect),
+            // The light of a layer by itself.
+            (Kind::Glare, Some(own)) => flare::glare(c, &Pic::new(c.rect), Some(&own)),
+            (Kind::Rays, Some(own)) => flare::rays(c, &Pic::new(c.rect), Some(&own)),
             _ => Pic::new(c.rect),
         };
     };
+    // Dots, steps and brush strokes are print and paint: nothing shines there.
+    // Nor does it in a map or in what comes off a screen.
+    let print = matches!(
+        c.node.kind,
+        Kind::Halftone | Kind::Posterise | Kind::Painterly | Kind::Outline | Kind::OldFilm | Kind::OldScreen
+    );
+    let pic = if print { Arc::new(pic.limited().into_owned()) } else { pic };
+    let map = inputs.get(1).cloned().flatten();
+    let map = map.as_deref().map(Pic::limited);
+    let map = map.as_deref();
     match c.node.kind {
-        Kind::Mask => mask(c, &pic, inputs[1].as_deref()),
+        Kind::Mask => mask(c, &pic, map),
+        Kind::Lamps => color::lamps(c, &pic),
         Kind::Adjust => color::adjust(c, &pic),
+        Kind::Levels => color::levels(c, &pic),
         Kind::Curves => color::curves(c, &pic),
         Kind::Balance => color::balance(c, &pic),
         Kind::GradientMap => color::gradient_map(c, &pic),
         Kind::Flat => color::flat(c, &pic),
+        Kind::Lut => color::lut(c, &pic),
         Kind::SelectColour => color::select(c, &pic),
         Kind::ReplaceColour => color::replace(c, &pic),
         Kind::Tone => light::tone(c, &pic, inputs[1].as_deref(), inputs[2].as_deref()),
         Kind::Rim => light::rim(c, &pic),
         Kind::Shadow => light::shadow(c, &pic),
         Kind::Glow => light::glow(c, &pic),
+        Kind::Glare => flare::glare(c, &pic, inputs[1].as_deref()),
+        Kind::Rays => flare::rays(c, &pic, inputs[1].as_deref()),
         Kind::LightWrap => light::wrap(c, &pic, inputs[1].as_deref()),
         Kind::Blur => lens::blur(c, &pic),
-        Kind::LensBlur => lens::lens_blur(c, &pic),
+        Kind::LensBlur => bokeh::lens_blur(c, &pic),
+        Kind::Focus => bokeh::focus(c, &pic, map),
+        Kind::Sharpen => lens::sharpen(c, &pic),
         Kind::Lens => lens::lens(c, &pic),
+        Kind::Fringes => lens::fringes(c, &pic),
+        Kind::Vignette => lens::vignette(c, &pic),
+        Kind::Shake => camera::shake(c, &pic),
+        Kind::Letterbox => camera::letterbox(c, &pic),
         Kind::Transform => shape::moved(c, &pic),
         Kind::Grow => shape::grow(c, &pic),
         Kind::Distort => shape::distort(c, &pic),
+        Kind::Displace => shape::displace(c, &pic, map),
+        Kind::CornerPin => shape::corner_pin(c, &pic),
+        // Without anything that moves there is nothing to gather.
+        Kind::MotionBlur => match inputs.get(2).cloned().flatten() {
+            Some(all) => all.cropped(c.rect),
+            None => pic.cropped(c.rect),
+        },
+        Kind::Echo => time::echo(c, &pic, inputs.get(2).cloned().flatten().as_deref()),
         Kind::Grain => shape::grain(c, &pic),
+        Kind::FilmGrain => stock::film_grain(c, &pic),
+        Kind::Haze => air::haze(c, &pic, map),
+        Kind::Halftone => ink::halftone(c, &pic),
+        Kind::Posterise => ink::posterise(c, &pic),
+        Kind::Outline => ink::outline(c, &pic),
+        Kind::Painterly => brush::painterly(c, &pic),
+        Kind::OldFilm => worn::old_film(c, &pic),
+        Kind::OldScreen => worn::old_screen(c, &pic),
         // The output and anything that only passes on.
         _ => pic.cropped(c.rect),
     }
@@ -273,4 +347,17 @@ fn tinted(d: [f32; 4], colour: [f32; 3], a: f32, mode: BlendMode) -> [f32; 4] {
         return d;
     }
     over(d, [colour[0] * a, colour[1] * a, colour[2] * a, a], mode, true)
+}
+
+/// A colour with another brightness. What gets too bright turns pale instead
+/// of changing its hue.
+fn luma_scaled(v: [f32; 3], to: f32) -> [f32; 3] {
+    let l = color::luma(v);
+    let v = if l > 1e-4 { v.map(|v| v * to / l) } else { [to; 3] };
+    let most = v[0].max(v[1]).max(v[2]);
+    if most <= 1.0 {
+        return v;
+    }
+    let k = ((1.0 - to) / (most - to).max(1e-6)).clamp(0.0, 1.0);
+    v.map(|v| (to + (v - to) * k).clamp(0.0, 1.0))
 }

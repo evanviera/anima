@@ -211,6 +211,18 @@ impl<T: Between> Keyed<T> {
         }
     }
 
+    /// The value a part of a frame before or after one, while a shutter is
+    /// open. Where it jumps from key to key it does so while the shutter is
+    /// shut.
+    pub fn near(&self, frame: i32, off: f32) -> T {
+        let time = frame as f32 + off;
+        let before = self.keys.iter().rev().find(|k| k.frame as f32 <= time);
+        if off == 0.0 || before.is_some_and(|k| k.ease == Ease::Hold) {
+            return self.at(frame);
+        }
+        self.at_time(time)
+    }
+
     /// Changes the value: for all time without keys, otherwise with a key at
     /// `frame`.
     pub fn set(&mut self, frame: i32, value: T) {

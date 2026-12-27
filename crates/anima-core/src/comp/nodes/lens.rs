@@ -1,10 +1,9 @@
 //! Blurs, and what a lens does to a picture.
 
-use super::color::{from_linear, luma, to_linear};
-use super::Ctx;
-use crate::geom::{Affine, IRect};
-use crate::pic::{self, blend_at, blur_reach, sample, warp, Pic, CLEAR};
-use rayon::prelude::*;
+use super::color::luma;
+use super::{tinted, Ctx};
+use crate::geom::IRect;
+use crate::pic::{self, blend_at, blur_reach, sample, straight, with_alpha, Pic, CLEAR};
 
 /// Furthest corner of a rectangle from a point.
 fn furthest(r: IRect, p: (f32, f32)) -> f32 {
@@ -84,147 +83,6 @@ fn along(src: &Pic, rect: IRect, length: f32, place: impl Fn(f32, f32, f32) -> (
     pass(&first, rect, far, step * near as f32)
 }
 
-/// How far the disc reaches to the left and right in each of its rows, and
-/// how much the row counts.
-fn disc(radius: f32, blades: usize, turn: f32) -> Vec<(i32, f32, f32, f32)> {
-    let n = radius.ceil() as i32;
-    let mut rows = Vec::new();
-    for dy in -n..=n {
-        let y = dy as f32;
-        let (left, right) = if blades == 0 {
-            let y = y.abs().min(radius);
-            let half = (radius * radius - y * y).max(0.0).sqrt();
-            (half, half)
-        } else {
-            let corner = |i: usize| {
-                let a = turn + i as f32 * std::f32::consts::TAU / blades as f32;
-                (radius * a.cos(), radius * a.sin())
-            };
-            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-            for i in 0..blades {
-                let (a, b) = (corner(i), corner((i + 1) % blades));
-                if (a.1 <= y) != (b.1 <= y) {
-                    let x = a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0);
-                    (lo, hi) = (lo.min(x), hi.max(x));
-                }
-            }
-            if lo > hi {
-                continue;
-            }
-            (-lo, hi)
-        };
-        let weight = (radius + 0.5 - y.abs()).clamp(0.0, 1.0);
-        rows.push((dy, left, right, weight));
-    }
-    rows
-}
-
-/// Light, weight and opacity.
-struct Lit {
-    rect: IRect,
-    px: Vec<[f32; 5]>,
-}
-
-impl Lit {
-    fn half(&self) -> Lit {
-        let r = self.rect;
-        let rect =
-            IRect::new(r.x0.div_euclid(2), r.y0.div_euclid(2), (r.x1 + 1).div_euclid(2), (r.y1 + 1).div_euclid(2));
-        let (w, from) = (rect.width() as usize, r.width() as usize);
-        let mut px = vec![[0f32; 5]; w * rect.height() as usize];
-        px.par_chunks_mut(w.max(1)).enumerate().for_each(|(row, out)| {
-            let y = (rect.y0 + row as i32) * 2;
-            for (i, o) in out.iter_mut().enumerate() {
-                let x = (rect.x0 + i as i32) * 2;
-                for (x, y) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
-                    if r.contains(x, y) {
-                        let p = &self.px[(y - r.y0) as usize * from + (x - r.x0) as usize];
-                        (0..5).for_each(|c| o[c] += p[c] * 0.25);
-                    }
-                }
-            }
-        });
-        Lit { rect, px }
-    }
-}
-
-pub fn lens_blur(c: &Ctx, src: &Pic) -> Pic {
-    let radius = c.px("size") / 2.0;
-    if radius < 0.3 {
-        return src.cropped(c.rect);
-    }
-    let blades = [0, 6, 5][c.choice("shape").min(2)];
-    let boost = c.part("lights") * 12.0;
-    // Light adds up in linear light, not in the numbers of the picture. Lights
-    // are counted several times so that they show as discs.
-    let mut lit = Lit { rect: src.rect, px: vec![[0.0; 5]; src.px.len()] };
-    lit.px.par_iter_mut().zip(&src.px).filter(|(_, p)| p[3] > 0.0).for_each(|(l, p)| {
-        let v = pic::straight(*p).map(to_linear);
-        let k = p[3] * (1.0 + boost * luma(v).powi(3));
-        *l = [v[0] * k, v[1] * k, v[2] * k, k, p[3]];
-    });
-    // Large discs are worked out at half the size, and again.
-    let (mut r, mut k) = (radius, 1.0f32);
-    while r > 14.0 {
-        lit = lit.half();
-        (r, k) = (r / 2.0, k * 2.0);
-    }
-    let rows = disc(r, blades, c.number("turn").to_radians());
-
-    // Running sums make each row of the disc cost the same however wide it is.
-    let s = lit.rect;
-    let w = s.width() as usize;
-    let mut sums = vec![[0f64; 5]; (w + 1) * s.height() as usize];
-    sums.par_chunks_mut(w + 1).zip(lit.px.par_chunks(w.max(1))).for_each(|(row, line)| {
-        let mut sum = [0f64; 5];
-        for (p, at) in line.iter().zip(&mut row[1..]) {
-            (0..5).for_each(|c| sum[c] += p[c] as f64);
-            *at = sum;
-        }
-    });
-    let rect = if k == 1.0 {
-        c.rect
-    } else {
-        let d = |v: i32, up: i32| (v as f32 / k).floor() as i32 + up;
-        IRect::new(d(c.rect.x0, -3), d(c.rect.y0, -3), d(c.rect.x1, 4), d(c.rect.y1, 4))
-    };
-    let total: f32 = rows.iter().map(|r| r.3 * (r.1 + r.2 + 1.0)).sum();
-    let mut out = Pic::new(rect);
-    out.rows(|y, row| {
-        let mut acc = vec![[0f32; 5]; row.len()];
-        for &(dy, left, right, weight) in &rows {
-            let from = y + dy;
-            if from < s.y0 || from >= s.y1 || weight <= 0.0 {
-                continue;
-            }
-            let line = &sums[(from - s.y0) as usize * (w + 1)..][..w + 1];
-            let at = |x: f32| -> [f64; 5] {
-                let x = x.clamp(0.0, w as f32);
-                let i = (x as usize).min(w.saturating_sub(1));
-                let t = (x - i as f32) as f64;
-                std::array::from_fn(|c| line[i][c] + (line[(i + 1).min(w)][c] - line[i][c]) * t)
-            };
-            for (i, a) in acc.iter_mut().enumerate() {
-                let x = (rect.x0 - s.x0) as f32 + i as f32;
-                let (lo, hi) = (at(x - left), at(x + 1.0 + right));
-                (0..5).for_each(|c| a[c] += (hi[c] - lo[c]) as f32 * weight);
-            }
-        }
-        for (p, a) in row.iter_mut().zip(&acc) {
-            if a[3] > 1e-6 {
-                let alpha = (a[4] / total).min(1.0);
-                let v = [a[0], a[1], a[2]].map(|v| from_linear((v / a[3]).clamp(0.0, 1.0)));
-                *p = pic::with_alpha(v, alpha);
-            }
-        }
-    });
-    if k == 1.0 {
-        out
-    } else {
-        warp(&out, &Affine::scale(k, k), c.rect)
-    }
-}
-
 /// How much further out a pixel looks for its colour, at distance `r` from
 /// the middle (1 is the corner).
 fn bent(c: &Ctx, r: f32) -> f32 {
@@ -274,5 +132,130 @@ pub fn lens(c: &Ctx, src: &Pic) -> Pic {
             }
         });
     }
+    out
+}
+
+/// How far the colours come apart at most, in pixels of the result, and at
+/// `(x, y)`: the way red goes. Blue goes the other way.
+fn apart(c: &Ctx) -> impl Fn(f32, f32) -> (f32, f32) {
+    let size = c.px("size");
+    let (dx, dy) = c.direction("angle");
+    let (cx, cy) = c.point("x", "y");
+    let (w, h) = c.frame_size();
+    let half = w.hypot(h) / 2.0;
+    let aside = c.choice("type") == 1;
+    move |x, y| {
+        if aside {
+            return (dx * size, dy * size);
+        }
+        let (x, y) = (x - cx, y - cy);
+        let r = x.hypot(y) / half;
+        // More and more towards the corners, and not without end after them.
+        let k = size * r.min(1.5) / half * (1.5 / r.max(1.5));
+        (x * k, y * k)
+    }
+}
+
+pub fn fringes_needs(c: &Ctx) -> IRect {
+    c.rect.inflate((c.px("size") * 2.25).ceil() as i32 + 3)
+}
+
+pub fn fringes(c: &Ctx, src: &Pic) -> Pic {
+    let size = c.px("size");
+    if size < 0.05 {
+        return src.cropped(c.rect);
+    }
+    let apart = apart(c);
+    if !c.is_on("smooth") {
+        return Pic::from_fn(c.rect, |x, y| {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (dx, dy) = apart(x, y);
+            let (red, mid, blue) = (sample(src, x - dx, y - dy), sample(src, x, y), sample(src, x + dx, y + dy));
+            [red[0], mid[1], blue[2], red[3].max(mid[3]).max(blue[3])]
+        });
+    }
+    // From red over green to blue, each fading into the next.
+    let n = (size * 1.5).ceil().clamp(4.0, 24.0) as i32 | 1;
+    let steps: Vec<(f32, [f32; 3])> = (0..n)
+        .map(|i| {
+            let t = 2.0 * i as f32 / (n - 1) as f32 - 1.0;
+            (t, [-1.0, 0.0, 1.0].map(|at: f32| (1.0 - (t - at).abs()).max(0.0)))
+        })
+        .collect();
+    let total: [f32; 3] = std::array::from_fn(|c| steps.iter().map(|s| s.1[c]).sum());
+    Pic::from_fn(c.rect, |x, y| {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (dx, dy) = apart(x, y);
+        let (mut light, mut cover) = ([0f32; 3], [0f32; 3]);
+        for (t, k) in &steps {
+            let p = blend_at(src, x + dx * t, y + dy * t);
+            for c in 0..3 {
+                light[c] += p[c] * k[c];
+                cover[c] += p[3] * k[c];
+            }
+        }
+        let a = (0..3).map(|c| cover[c] / total[c]).fold(0.0, f32::max).min(1.0);
+        [light[0] / total[0], light[1] / total[1], light[2] / total[2], a]
+    })
+}
+
+pub fn vignette(c: &Ctx, src: &Pic) -> Pic {
+    let (w, h) = c.frame_size();
+    let (cx, cy) = c.point("x", "y");
+    let (open, soft, mode, colour) = (c.part("open"), c.part("soft"), c.blend("mode"), c.colour("colour"));
+    // From the shape of the frame to an oval that touches its sides.
+    let power = 2.0 + 10.0 * (1.0 - c.part("round")).powi(2);
+    let mut out = src.cropped(c.rect);
+    let x0 = c.rect.x0;
+    out.rows(|y, row| {
+        let v = ((y as f32 + 0.5 - cy) / (h / 2.0)).abs();
+        for (i, p) in row.iter_mut().enumerate().filter(|(_, p)| p[3] > 0.0) {
+            let u = (((x0 + i as i32) as f32 + 0.5 - cx) / (w / 2.0)).abs();
+            let r = if power == 2.0 { u.hypot(v) } else { (u.powf(power) + v.powf(power)).powf(1.0 / power) };
+            let t = ((r - open) / soft + 0.5).clamp(0.0, 1.0);
+            *p = tinted(*p, colour, t * t * (3.0 - 2.0 * t), mode);
+        }
+    });
+    out
+}
+
+/// Spread of the blur that "clarity" compares with.
+fn wide(c: &Ctx) -> f32 {
+    let (w, h) = c.frame_size();
+    w.hypot(h) * 0.018
+}
+
+pub fn sharpen_needs(c: &Ctx) -> IRect {
+    let far = if c.number("clarity") == 0.0 { 0.0 } else { wide(c) };
+    c.rect.inflate(blur_reach(far.max(c.px("size"))))
+}
+
+pub fn sharpen(c: &Ctx, src: &Pic) -> Pic {
+    let (amount, clarity, skip) = (c.part("amount"), c.part("clarity"), c.part("skip"));
+    let mut out = src.cropped(c.rect);
+    let x0 = c.rect.x0;
+    // Without the opacity, so that nothing happens where paint ends.
+    let sigma = c.px("size");
+    let fine = (amount > 0.0 && sigma > 0.05).then(|| pic::blur(src, sigma, sigma));
+    let far = (clarity != 0.0).then(|| pic::blur(src, wide(c), wide(c)));
+    out.rows(|y, row| {
+        for (i, p) in row.iter_mut().enumerate().filter(|(_, p)| p[3] > 0.0) {
+            let x = x0 + i as i32;
+            // By brightness alone, which leaves the colours what they are.
+            let (mut new, k) = (straight(*p), pic::shine(*p));
+            let l = luma(new);
+            if let Some(b) = &fine {
+                let d = l - luma(straight(b.at(x, y)));
+                let k = if skip > 0.0 { ((d.abs() - skip * 0.5) / skip).clamp(0.0, 1.0) } else { 1.0 };
+                new = new.map(|v| v + d * amount * 2.0 * k);
+            }
+            if let Some(b) = &far {
+                // Black and white have nowhere to go.
+                let d = (l - luma(straight(b.at(x, y)))) * clarity * 2.4 * l * (1.0 - l);
+                new = new.map(|v| v + d);
+            }
+            *p = with_alpha(new.map(|v| v.clamp(0.0, 1.0) * k), p[3]);
+        }
+    });
     out
 }

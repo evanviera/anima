@@ -205,6 +205,9 @@ fn from_blender<'a>(map: &str, function: &str, with: impl Fn(&str) -> Option<&'a
         "node.mute_toggle" => Cmd::Node(N::Mute),
         "node.hide_toggle" => Cmd::Node(N::Fold),
         "node.join" => Cmd::Node(N::Frame),
+        "node.group_make" => Cmd::Node(N::Group),
+        "node.group_ungroup" => Cmd::Node(N::Ungroup),
+        "node.group_edit" => Cmd::Node(N::Open),
         "node.select_all" => match text("action") {
             "DESELECT" => Cmd::Node(N::Nothing),
             "INVERT" => return None,
