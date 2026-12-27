@@ -231,7 +231,7 @@ impl App {
         if mix.is_empty() {
             return;
         }
-        let looped = self.prefs.loop_playback || p.home().is_some();
+        let looped = p.goes_around(&self.prefs);
         let delay = self.speaker.play(mix, from, part, looped, 1.0);
         p.wait(delay);
     }

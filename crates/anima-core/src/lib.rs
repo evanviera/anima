@@ -10,7 +10,12 @@
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
 //! * [`camera`]  the 2D camera of a shot, and [`keyed`] values in general
+//! * [`clean`]   clean shapes from rough strokes
+//! * [`guide`]   perspective and other grids to draw along
 //! * [`motion`]  layers that move: curves with keys, and making drawings of it
+//! * [`sketch`]  moves acted out by hand, as curves with few keys
+//! * [`push`]    pushing paint into place
+//! * [`palette`] colours that belong together, and files with them
 //! * [`pic`]     floating point pictures: resampling and blurs
 //! * [`comp`]    the node compositor
 //! * [`regions`] colouring in between lines from rough strokes
@@ -30,6 +35,7 @@ mod bits;
 pub mod blend;
 pub mod brush;
 pub mod camera;
+pub mod clean;
 pub mod color;
 pub mod comp;
 pub mod doc;
@@ -38,17 +44,21 @@ pub mod file;
 pub mod fill;
 pub mod film;
 pub mod geom;
+pub mod guide;
 pub mod history;
 pub mod image;
 pub mod keyed;
 pub mod mask;
 pub mod motion;
+pub mod palette;
 pub mod pic;
 pub mod preset;
 pub mod psd;
+pub mod push;
 pub mod recolor;
 pub mod regions;
 pub mod render;
+pub mod sketch;
 pub mod sound;
 pub mod stack;
 pub mod timing;

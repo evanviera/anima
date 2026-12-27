@@ -4,13 +4,15 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 
 ![Anima](docs/screenshot.png)
 
-- **Pixel brushes** with pressure, tilt, texture, dual brushes and scattering. **Photoshop `.abr` brushes** import directly.
+- **Pixel brushes** with pressure, tilt, texture, dual brushes and scattering. **Photoshop `.abr` brushes** import directly. There is a set for storyboards.
+- **[Perspective guides](#perspective-guides)** that you put on your drawing by its corners and edges, or that fit themselves to it. Your lines go along them.
+- **[Draw and hold](#draw-and-hold):** hold the pen still at the end of a rough line, circle or box, and it becomes a clean one. **[Push](#pushing-lines)** a line that is not quite right into place.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
-- **Layer motion:** move, scale, turn and fade whole layers with keys, refine the curves in a graph that works like Blender's, and turn the result into drawings when you want to go on by hand.
+- **Layer motion:** move, scale, turn and fade whole layers with keys, or [record a move](#recording-a-move) with the pen while the shot plays. Refine the curves in a graph that works like Blender's, and turn the result into drawings when you want to go on by hand.
 - **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
-- **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
+- **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. Several selected shots get the same look at once. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
 - **Editor:** cut the film right in the app. Every clip is the shot itself, so what you draw is in the film at once. Tracks, trims, dissolves, punch-ins, titles, music, movies and your own voice.
 - **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
 - **Your keys:** every key can be changed, kept in presets and shared as a file. There are layouts in the style of TVPaint and Storyboard Pro, and the key files of TVPaint, Storyboard Pro and Blender can be imported.
@@ -69,9 +71,12 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Light table, shift and trace | `O`, `Q` |
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
 | Show everything / only what is selected | `Home` / `Shift+Home` |
+| Push lines into place | `Shift+U` |
+| Perspective: tool / show the guide / draw along it | `Shift+P` / `Ctrl+;` / `Ctrl+Shift+;` |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
 | Camera tool / camera key / look through the camera | `Shift+C` / `Shift+D` / `Shift+T` |
 | Layer motion tool / key / graph | `Shift+M` / `Shift+A` / `Shift+F6` |
+| Record a move of the camera or of layers with the pen | `Shift+W` |
 | Compositor | `Shift+G` |
 | Final picture over the drawing | hold `Y`, or tap it to keep it on |
 | Switch between drawing and editing the film | `Shift+Tab` |
@@ -164,6 +169,48 @@ Sketch in blue or red, ink in black, all on one layer if you like. The eraser ha
 
 Black lines stay whole where a rough line ran underneath, without a coloured fringe.
 
+## Perspective guides
+
+![A guide with two vanishing points, and lines that go along it](docs/perspective.png)
+
+Every shot can have a guide of its own, with one, two or three vanishing points, isometric or as squares. It is never part of the picture.
+
+1. **Take the perspective tool** (`Shift+P`) and click where a corner is, for example the nearest corner of a house.
+2. **Pull the arms of the corner along the edges** that you have drawn. The vanishing points follow, however far away they are. Drag the horizon up or down.
+3. **Draw.** With the magnet on, strokes of the brush and the line tool go along the guide. A small cross under the pen shows the directions, and the one that you begin to go is taken.
+
+- **Match the drawing** does it the other way around: trace a few edges of what is there already, two for each direction, and the guide fits to them.
+- **Vanishing points outside of the window** are arrows at its edge. Drag these like the points themselves.
+- With `Alt`, an arm or a point **turns the whole scene**, so that the other directions come along as they would in a real place. The dots at the ends of the horizon tilt it.
+- **A stroke that turns is no line**, and stays as you draw it: circles, curves and scribbles work with the magnet on. For a straight line that goes its own way, hold `Ctrl` as you begin.
+- **Rectangles and ellipses** of the shape tool can lie on the floor or stand on one of the sides. Choose which beside the options of the tool.
+- `Ctrl+;` hides the guide, `Ctrl+Shift+;` turns the magnet on and off. Strength, spacing, and *More*, which gives the guide to other shots, are in the options of the tool.
+
+## Draw and hold
+
+Draw a rough line, arc, circle, triangle or box with any brush, and **keep the pen still at the end** for a moment. It becomes a clean one, with your brush and the pressure of your hand.
+
+- **Slide while you hold:** lines get longer and turn, shapes grow, shrink and turn. `Shift` makes them even: circles, squares, lines in steps of 15°.
+- **After you lift the pen**, a small bar at the top has what else it could be, such as a circle instead of an ellipse, or a rectangle instead of a triangle. *Edit points* shows points to move. *As drawn* gives you your own stroke back.
+- Lines and boxes go along the [perspective guide](#perspective-guides) if they nearly do so already.
+- `Esc` while you hold takes the stroke back.
+
+How long you have to hold is in the *Brush settings*, and so is the switch to turn it off. Airbrushes never do it, because they are held still to spray.
+
+## Pushing lines
+
+With the push tool (`Shift+U`), drag a line to where it should be. Its size and strength are in its options, and with a pen, pressure counts as well. It can go over the same place again and again, and the lines stay sharp.
+
+It moves the lines of **all selected layers** together, so rough, ink and colour stay on top of each other. If something is selected on the canvas, only that moves. For a quick change press `Shift+U`, push, and go back to your brush with `B`.
+
+## Palettes
+
+Below the colour picker are your palettes. They belong to you, not to the project, and are there wherever you work.
+
+- **+** puts the current colour into the palette. Drag colours to sort them. Right-click one to name, replace or remove it.
+- **The menu** has your other palettes, and makes new ones, also from the colours of the current drawing.
+- **Import** reads palettes of Procreate (`.swatches`), Photoshop and Illustrator (`.ase`, `.aco`, `.act`), GIMP and Krita (`.gpl`) and lists of colour codes (`.hex`). From a picture it takes the main colours. You can also drop these palettes on the window. **Export** writes them for Procreate, Photoshop and Illustrator, or GIMP and Krita.
+
 ## Replacing colours
 
 `Edit > Replace colours…` (`Ctrl+Alt+R`) lists the colours of a drawing, a layer or a whole shot. Give any number of them a new colour or remove them, see it on the canvas right away, then press **Replace**. This also works on the marks of colour layers. `Enter` does the same again on other drawings.
@@ -179,6 +226,16 @@ From then on commands go for all of them: new, duplicated, split and deleted dra
 - With a folder selected, the transform tool moves everything in it.
 - What was copied from several layers goes back onto as many selected layers, or onto new ones if only one is selected.
 
+## Several shots at once
+
+`Ctrl` + click on a shot adds it to the selection, `Shift` + click selects all up to it. *Select all shots* is in the right-click menu. The current shot, which you see and draw on, always belongs to them.
+
+- **The same look for all of them:** choose a look in the [compositor](#compositor), and every selected shot has it. If the current shot has the right one already, press **Use in all selected shots**. *Look* in the right-click menu does the same without the compositor, and also for selected clips in the editor.
+- Drag them to another place together, duplicate or delete them.
+- They can share a [perspective guide](#perspective-guides), too.
+
+Each of these is one step to undo.
+
 ## Camera
 
 Every shot has a camera. Until you move it, it shows the whole paper, and nothing is different.
@@ -188,6 +245,8 @@ With the camera tool, drag inside the frame to pan, a corner to zoom and just ou
 While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: position, zoom and turn, each with a curve and keys of its own. They are bent like those of [layers](#layer-motion).
 
 **How dark it is outside of the frame** is set with the *Outside* slider in the corner of the canvas, or beside the options of the camera tool. All the way up it is black, and nothing out there can be seen. Double-click for the usual.
+
+The camera can also be [moved by hand](#recording-a-move) while the shot plays.
 
 Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
@@ -209,7 +268,22 @@ Whole layers and folders can move by themselves, without a new drawing for every
 - What moves a **folder** moves everything in it, on top of how the layers in it move. Colour layers follow their lines.
 - *Copy motion* and *Paste motion* give one layer the motion of another.
 
-**In the graph**, while the pointer is over it:
+### Recording a move
+
+Move the camera or a layer by hand while the shot plays, with the timing of your hand.
+
+1. Go to the frame where the move begins and take the layer motion or the camera tool.
+2. Press **Record** (`Shift+W`), then drag. The shot plays from the moment the pen touches the canvas until you lift it or the shot is over. Drag inside to move, a corner to scale or zoom, just outside of a corner to turn.
+3. The move is there as a few Bezier keys, which you can bend in the graph like any others.
+
+- **Smoothing** takes the trembling out. It can still be changed after the take, for as long as you do nothing else.
+- For difficult moves, let the shot play at **half speed or slower** while you record. It plays at full speed afterwards.
+- Everything else plays along, also what you recorded before. So you can record a move first and then turn the layer in a second take.
+- Several selected layers are recorded together. `Esc` throws a take away, and the keys around a take stay as they are.
+
+### In the graph
+
+While the pointer is over it:
 
 | | |
 |---|---|
@@ -231,7 +305,7 @@ While keys are moved or scaled, `X` or `Y` keeps to one direction and a number s
 ![The compositor beside the canvas](docs/compositor.png)
 
 1. **Put layers into groups** in the layer's right-click menu: BG, Mid, FG, Character or your own. Groups belong to the project. *Layer › Groups* has their names, colours and how much they **follow the camera**: below 100 % a group slides slower, as if it were far away.
-2. **Open the compositor** and make a **look** for the shot. It starts with one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. A shot can also take a copy of its own.
+2. **Open the compositor** and make a **look** for the shot. It starts with one branch for each group. Several shots can share a look, and one that fits by its groups works in all of them. To give it to [several shots at once](#several-shots-at-once), select them first. A shot can also take a copy of its own.
 3. **Start from a preset** if you like: *Cinema*, *Night*, *Golden hour*, *Silent film*, *Home movie*, *Comic* and others. Each is a few ordinary nodes in a frame, on top of what is there, to change or take apart.
 4. **Add nodes** with `Shift+A` and type to search. Drop one on a link to put it in between.
 

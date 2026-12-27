@@ -315,6 +315,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     reader.map_err(|e| e.to_string())?.decode().map_err(|e| e.to_string())
 }
 
+/// Only the pixels of a picture, in rows.
+pub fn read_pixels(path: &Path) -> Result<Vec<Px>, String> {
+    let pic = decode(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    Ok(pic.to_rgba8().pixels().map(|p| crate::color::premultiply(p.0)).collect())
+}
+
 /// Reads a picture, centred on the canvas. It keeps its size, so that a
 /// camera can travel over a large background, unless it does not even fit on
 /// the `sheet`, the whole area that can be painted on.

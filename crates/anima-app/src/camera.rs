@@ -5,6 +5,7 @@ use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
 use crate::graph::curve_choices;
 use crate::panels::bar_slider;
+use crate::record;
 use crate::theme::{self, Icon};
 use anima_core::camera::Pose;
 use anima_core::geom::{Affine, IRect};
@@ -228,6 +229,9 @@ impl App {
 }
 
 pub fn options(app: &mut App, ui: &mut Ui) {
+    if record::options(app, ui) {
+        return;
+    }
     let old = app.pose();
     let mut pose = old;
     let mut zoom = pose.zoom * 100.0;

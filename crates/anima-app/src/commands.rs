@@ -132,6 +132,12 @@ pub enum Cmd {
     LookThrough,
     NodeEditor,
     Groups,
+    ShowGuide,
+    SnapGuide,
+    MatchGuide,
+    RemoveGuide,
+    /// The next drag is a move that is recorded.
+    Record,
 
     MotionKey,
     PrevMotionKey,
@@ -284,9 +290,11 @@ pub const TABLE: &[Section] = &[
             (Use(Tool::Rect), "Rectangle selection", &[k(N, Key::M)]),
             (Use(Tool::Lasso), "Lasso selection", &[k(N, Key::L)]),
             (Use(Tool::Transform), "Move and transform", &[k(N, Key::V)]),
+            (Use(Tool::Push), "Push lines into place", &[k(S, Key::U)]),
             (Use(Tool::Motion), "Move and animate whole layers", &[k(S, Key::M)]),
             (Use(Tool::Pegs), "Shift and trace", &[k(N, Key::Q)]),
             (Use(Tool::Camera), "Camera", &[k(S, Key::C)]),
+            (Use(Tool::Guide), "Perspective", &[k(S, Key::P)]),
             (Use(Tool::Hand), "Pan", &[k(N, Key::H)]),
             (Bigger, "Bigger brush", &[k(N, Key::CloseBracket)]),
             (Smaller, "Smaller brush", &[k(N, Key::OpenBracket)]),
@@ -373,6 +381,7 @@ pub const TABLE: &[Section] = &[
     (
         "Motion",
         &[
+            (Record, "Record a move with the pen", &[k(S, Key::W)]),
             (MotionKey, "Set / remove layer key", &[k(S, Key::A)]),
             (PrevMotionKey, "Previous layer key", &[k(A, Key::Comma)]),
             (NextMotionKey, "Next layer key", &[k(A, Key::Period)]),
@@ -416,6 +425,10 @@ pub const TABLE: &[Section] = &[
             (RotateRight, "Turn right by 15°", &[k(S, Key::PageUp)]),
             (ResetRotation, "Reset rotation", &[k(S, Key::R)]),
             (LookThrough, "Look through the camera", &[k(S, Key::T)]),
+            (ShowGuide, "Show the perspective guide", &[k(C, Key::Semicolon)]),
+            (SnapGuide, "Draw along the guide", &[k(CS, Key::Semicolon)]),
+            (MatchGuide, "Match the guide to the drawing", &[]),
+            (RemoveGuide, "Remove the guide", &[]),
             (HidePanels, "Hide panels", &[k(N, Key::Tab)]),
             (FullScreen, "Full screen", &[k(N, Key::F11)]),
             (EditMode, "Switch between Draw and Edit", &[k(S, Key::Tab)]),

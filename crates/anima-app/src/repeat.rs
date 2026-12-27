@@ -9,6 +9,7 @@ use anima_core::color::to_u8;
 use anima_core::fill::{flood_in, FillOptions};
 use anima_core::geom::Affine;
 use anima_core::image::{tile_rect, TILE};
+use anima_core::push::{seen_from, Push, Shove};
 use anima_core::recolor::Recolor;
 use anima_core::regions::{self, Areas, Request};
 use anima_core::transform::{paste, transform};
@@ -46,6 +47,8 @@ pub enum Action {
     ClearRough,
     /// Gives colours other ones.
     Recolor(Arc<Recolor>),
+    /// Pushes paint along, on the layer that was the current one.
+    Push(Vec<Shove>),
 }
 
 /// Where a drawing is seen: layer and frame.
@@ -162,6 +165,7 @@ impl App {
         match tool {
             Tool::Eraser => &self.eraser,
             Tool::Smudge => &self.smudge,
+            Tool::Push => &self.pusher,
             _ => &self.brush,
         }
     }
@@ -250,6 +254,17 @@ impl App {
                 let masks = self.masks(None);
                 let how = how.clone();
                 ("Replace colours", Box::new(move |at, i| how.image(i, masks.on(at.0).as_deref())))
+            }
+            Action::Push(list) => {
+                let (masks, current) = (self.masks(None), self.cursor.layer);
+                let there = |i| self.between(current, i).map_or_else(|| list.clone(), |m| seen_from(list, &m));
+                let lists: Vec<_> = (0..self.shot().layers.len()).map(there).collect();
+                let go = move |at: Spot, i: &Arc<Image>| {
+                    let mut p = Push::default();
+                    lists[at.0].iter().for_each(|s| p.shove(s));
+                    p.apply(i, sheet, masks.on(at.0).as_deref())
+                };
+                ("Push", Box::new(go))
             }
         }
     }

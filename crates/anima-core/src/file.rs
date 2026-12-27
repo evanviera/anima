@@ -14,6 +14,7 @@ use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
+use crate::guide::{self, Guide};
 use crate::image::{Image, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::motion::{self, Beyond, Channel, Curve, Grip, Motion};
@@ -32,9 +33,10 @@ const HEADER: u64 = 24;
 /// 1: the first one. 2: sound, and layers that colour in lines. 3: cameras,
 /// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
 /// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
-/// by curves. 8: more nodes for looks, for lenses, light and the camera. Files that
-/// do not use these are still written in the oldest version that can hold them.
-const VERSION: u32 = 8;
+/// by curves. 8: guides for drawing. 9: more nodes for looks, groups of nodes, and
+/// a look for the whole film. Files that do not use these are still written in the
+/// oldest version that can hold them.
+const VERSION: u32 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -724,6 +726,21 @@ struct ShotDto {
     /// By place in the list of looks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     look: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guide: Option<GuideDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GuideDto {
+    kind: guide::Kind,
+    eye: (f32, f32),
+    #[serde(default)]
+    tilt: f32,
+    one: f32,
+    two: [f32; 2],
+    third: (f32, f32),
+    corner: (f32, f32),
+    spacing: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -878,6 +895,10 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
             camera: s.camera.whole().filter(|v| **v != View::default()).map(view_out),
             camera_curves: s.camera.whole().is_none().then(|| camera_out(&s.camera)),
             look: place(s.look),
+            guide: s.guide.map(|g| {
+                let Guide { kind, eye, tilt, one, two, third, corner, spacing } = g.sane();
+                GuideDto { kind, eye, tilt, one, two, third, corner, spacing }
+            }),
             layers: s
                 .layers
                 .iter()
@@ -972,8 +993,9 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
-            _ if !project.node_groups.is_empty() || project.film_look.is_some() => 8,
-            _ if project.looks.iter().any(|l| l.has_new_nodes()) => 8,
+            _ if !project.node_groups.is_empty() || project.film_look.is_some() => 9,
+            _ if project.looks.iter().any(|l| l.has_new_nodes()) => 9,
+            _ if project.shots.iter().any(|s| s.guide.is_some()) => 8,
             _ if project.shots.iter().any(|s| s.camera.whole().is_none()) => 7,
             _ if needs_new_curves(project) => 6,
             _ if moving => 5,
@@ -1111,6 +1133,10 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
             None => s.camera.map(|v| view_in(v).into()).unwrap_or_default(),
         };
         shot.look = s.look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
+        shot.guide = s.guide.map(|g| {
+            let GuideDto { kind, eye, tilt, one, two, third, corner, spacing } = g;
+            Guide { kind, eye, tilt, one, two, third, corner, spacing }.sane()
+        });
         let mut layers = Vec::new();
         let mut colored = Vec::new();
         let mut follows = Vec::new();
@@ -1367,6 +1393,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shot_keeps_its_guide() {
+        let mut p = project();
+        let before = version(&p, "guide-none");
+        for kind in crate::guide::Kind::ALL {
+            let mut g = Guide::new(kind, p.canvas());
+            g.move_by(12.0, -7.5);
+            g.spacing = 77.0;
+            p.shot_mut(0).guide = Some(g);
+            let back = parse(&bytes(&p, "guide")).unwrap();
+            assert_eq!(back.shots[0].guide, p.shots[0].guide, "{kind:?}");
+        }
+        assert!(before < 8 && version(&p, "guide-version") == 8);
+        p.shot_mut(0).guide = None;
+        assert_eq!(version(&p, "guide-gone"), before);
+    }
+
+    #[test]
     fn a_camera_keeps_its_curves() {
         let mut p = project();
         let c = &mut p.shot_mut(0).camera;
@@ -1440,20 +1483,20 @@ mod tests {
 
         assert_eq!(version(&with_nodes(false), "v3b"), 3, "older versions of the program can still open it");
         let p = with_nodes(true);
-        assert_eq!(version(&p, "v3b"), 8);
+        assert_eq!(version(&p, "v3b"), 9);
         // New values of nodes that there have always been.
         for (kind, key, value, want) in [
             (Kind::Glow, "type", 1.0, 3),
-            (Kind::Glow, "type", 2.0, 8),
+            (Kind::Glow, "type", 2.0, 9),
             (Kind::LensBlur, "shape", 2.0, 3),
-            (Kind::LensBlur, "shape", 6.0, 8),
-            (Kind::LensBlur, "rim", 20.0, 8),
+            (Kind::LensBlur, "shape", 6.0, 9),
+            (Kind::LensBlur, "rim", 20.0, 9),
         ] {
             let mut p = with_nodes(false);
             let id = p.looks[0].id;
             let n = p.look_mut(id).unwrap().nodes.iter_mut().find(|n| n.kind == kind).unwrap();
             n.set_number(key, value);
-            assert_eq!(version(&p, "v8"), want, "{kind:?} {key} {value}");
+            assert_eq!(version(&p, "v9"), want, "{kind:?} {key} {value}");
         }
         let q = parse(&bytes(&p, "v3c")).unwrap();
         assert!(p.groups.iter().zip(&q.groups).all(|(a, b)| a.same_as(b)) && q.groups.len() == 5);
@@ -1501,7 +1544,7 @@ mod tests {
         p.graph_mut(look).unwrap().node_mut(b).unwrap().set_number(&key, 33.0);
         // The outer one first: it uses one that is read later.
         p.node_groups.reverse();
-        assert_eq!(version(&p, "g1"), 8);
+        assert_eq!(version(&p, "g1"), 9);
         let q = parse(&bytes(&p, "g2")).unwrap();
         assert_eq!(q.node_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Outer", "Inner"]);
         let outer = |n: &&Node| n.group.as_ref().is_some_and(|g| g.id == q.node_groups[0].id);
@@ -1513,7 +1556,7 @@ mod tests {
         // Without any look they are still there.
         let mut only = Project::new("p", 8, 8, 24.0);
         only.node_groups = p.node_groups.clone();
-        assert_eq!((version(&only, "g3"), parse(&bytes(&only, "g4")).unwrap().node_groups.len()), (8, 2));
+        assert_eq!((version(&only, "g3"), parse(&bytes(&only, "g4")).unwrap().node_groups.len()), (9, 2));
         // Links to groups and nodes that do not exist.
         let good = bytes(&p, "g5");
         for (from, to) in [("\"group\":0", "\"group\":7"), ("\"group\":1", "\"group\":0"), ("\"node\":0", "\"node\":9")]

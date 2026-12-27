@@ -111,7 +111,7 @@ impl Iris {
             let mut cuts: Vec<f32> = (0..line.len())
                 .filter_map(|i| {
                     let (a, b) = (line[i], line[(i + 1) % line.len()]);
-                    ((a.1 <= y) != (b.1 <= y)).then(|| a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0))
+                    ((a.1 <= y) != (b.1 <= y)).then_some(a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0))
                 })
                 .collect();
             cuts.sort_by(f32::total_cmp);

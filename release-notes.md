@@ -1,16 +1,20 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
-**Real Bezier curves in the graph, for layers and for the camera.** Before, the camera only had ready-made easings.
+**The compositor has about twice as many nodes,** to make shots look filmed, printed, painted or old.
 
-- **Constant, Linear and Bezier** are buttons above the curves. Bounce, overshoot and the others are under *Presets*.
-- **Handles are always there** on the curve in hand. Drag their ends to bend it: the longer a handle, the stronger it pulls. `Alt` moves only one side, `Shift` keeps it flat.
-- **Handles can be automatic, aligned, free, vector or flat**, and the key in hand can be set in numbers: frame, value, and length and height of both handles.
-- **Position, zoom and turn of the camera** now have keys of their own.
+- **Camera and lens:** *Focus* keeps what is near or far sharp and blurs the rest, and there are colour fringes, a vignette, camera shake and bars for wide formats.
+- **Light:** *Glare* for stars and streaks, light rays, haze, and *Lamps*, which makes bright parts count as real light. A lamp then glows, and a white shirt does not.
+- **Film grain** with fifteen stocks, from 65 mm and Super 8 to news reels and camcorders. Each has its own size, clumps and colours, and the grain is new in every frame.
+- **Style:** halftone, posterise, painterly, outline, old film and old screen.
+- **Time and place:** motion blur, echo, hold frames, corner pin and displace.
+- **Colour and finish:** levels, sharpen, and colour tables (LUTs) from `.cube` files.
 
-**How dark it is outside of the camera's frame** is a slider in the corner of the canvas and in the options of the camera tool. All the way up it is black, and nothing out there can be seen.
+**Presets.** Twelve looks to begin with, such as *Cinema*, *Night*, *Golden hour*, *Silent film* and *Comic*. They are made of ordinary nodes that you can change, and your own looks can be saved beside them for all projects.
 
-**Playing in Draw keeps to the edit.** Every shot plays from its in to its out, with *Play all* and on its own, and *Play all* leaves out shots that the edit does not use. Turn off *As edited* beside *Play all* to play everything there is.
+**Node groups** (`Ctrl+G`, or `Cmd+G` on a Mac) make one node out of several, to use again in other shots. Each shot can set the values of the group in its own way, while a change inside goes to all of them. `Tab` goes in and out.
 
-**A small button after the last drawing** of a layer shows and changes what comes next: nothing, hold, repeat or ping-pong.
+**A look for the whole film.** Switch from *Shot* to *Film* at the top of the compositor. This look goes on top of every shot, for the grade, the grain and the bars.
 
-Projects in which the curves of the camera were changed cannot be opened in older versions.
+**Points on the canvas.** Select a node that has a place, such as *Corner pin*, *Light rays* or *Vignette*, and move its points on the picture.
+
+*Grain* is now called *Simple grain*. Projects that use the new nodes, node groups or a look for the film cannot be opened in older versions.

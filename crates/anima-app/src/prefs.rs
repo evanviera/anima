@@ -250,6 +250,9 @@ pub struct Prefs {
     /// AI apps on this computer may work with the project.
     pub ai: bool,
     pub updates: crate::update::UpdatePrefs,
+    pub guides: crate::guides::GuidePrefs,
+    pub hold: crate::held::HoldPrefs,
+    pub record: crate::record::RecordPrefs,
 }
 
 /// How dark it is outside of the frame until somebody changes that.
@@ -288,6 +291,9 @@ impl Default for Prefs {
             pen_pressure: true,
             ai: false,
             updates: Default::default(),
+            guides: Default::default(),
+            hold: Default::default(),
+            record: Default::default(),
         }
     }
 }

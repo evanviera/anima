@@ -8,7 +8,7 @@ use super::timeline::{dissolve_rect, paint_edge, volume_at, volume_y, wave_rect,
 use super::{timecode, Do, Tool};
 use crate::app::App;
 use crate::commands::{self, Cmd};
-use crate::theme;
+use crate::{shots, theme};
 use anima_core::doc::new_id;
 use anima_core::film::{Cut, Edge, Place, Source, Strip, Trim};
 use anima_core::keyed::{Ease, Key};
@@ -935,6 +935,13 @@ fn carried(app: &mut App, ui: &Ui, g: &Grid, pointer: Option<Pos2>, keys: Modifi
 
 // ---- Menus ---------------------------------------------------------------------------
 
+fn shot_of(s: &Strip) -> Option<u64> {
+    match s.source {
+        Source::Shot(id) => Some(id),
+        _ => None,
+    }
+}
+
 fn menu(app: &mut App, ui: &mut Ui) {
     let Some(on) = app.film.view.under else { return };
     let item = |app: &mut App, ui: &mut Ui, d: Do| commands::item(app, ui, Cmd::Film(d));
@@ -1000,6 +1007,13 @@ fn menu(app: &mut App, ui: &mut Ui) {
     let shot = matches!(s.source, Source::Shot(_));
     if shot {
         item(app, ui, Do::Draw);
+        // Of all selected clips, for each shot once.
+        let ids: Vec<u64> = app.film.selected.iter().filter_map(|id| shot_of(cut.strip(*id)?)).collect();
+        let all = app.project.shots.iter().enumerate();
+        let list: Vec<usize> = all.filter(|(_, s)| ids.contains(&s.id)).map(|(i, _)| i).collect();
+        if !list.is_empty() {
+            shots::look_menu(app, ui, &list);
+        }
     }
     item(app, ui, Do::Match);
     ui.separator();

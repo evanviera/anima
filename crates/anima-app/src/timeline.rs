@@ -3,8 +3,10 @@
 use crate::app::App;
 use crate::commands::{self, Cmd};
 use crate::glide::{self, closer, Step, View};
+use crate::keys::in_words;
 use crate::layers::Picked;
 use crate::light_table;
+use crate::shots::{self, PickedShots};
 use crate::sounds::{self, Place};
 use crate::theme::{self, Icon};
 use crate::{groups, keyrows, layers, nodes, presets, timing};
@@ -81,6 +83,7 @@ pub struct Timeline {
     pub range: Option<RangeInclusive<usize>>,
     /// Layers that are selected as well.
     pub picked: Picked,
+    pub shots: PickedShots,
     /// The exposure is about to be typed.
     pub type_exposure: bool,
     /// What was chosen the last time drawings were repeated.
@@ -106,6 +109,7 @@ impl Default for Timeline {
             goal: None,
             range: None,
             picked: Picked::default(),
+            shots: PickedShots::default(),
             type_exposure: false,
             repeat: timing::Repeat::default(),
             reveal_frame: false,
@@ -313,6 +317,7 @@ fn shots(app: &mut App, ui: &mut Ui) {
             let mut gap = None;
             let pointer = ui.input(|i| i.pointer.latest_pos());
             let shots = app.project.shots.clone();
+            let picked = app.picked_shots();
             let mut last = Rect::NOTHING;
             for (i, shot) in shots.iter().enumerate() {
                 let (rect, r) = ui.allocate_exact_size(SHOT + vec2(0.0, 12.0), Sense::click_and_drag());
@@ -321,7 +326,7 @@ fn shots(app: &mut App, ui: &mut Ui) {
                     ui.scroll_to_rect(rect, None);
                 }
                 if ui.is_rect_visible(rect) {
-                    shot_card(app, ui, rect, i, &r);
+                    shot_card(app, ui, rect, i, &r, picked.len() > 1 && picked.contains(&i));
                 }
                 let editing = matches!(&app.timeline.rename, Some((Rename::Shot(id), ..)) if *id == shot.id);
                 if editing {
@@ -330,9 +335,14 @@ fn shots(app: &mut App, ui: &mut Ui) {
                         app.edit("Rename shot", |p, _| p.shot_mut(i).name = name);
                     }
                 }
-                if r.clicked() || r.secondary_clicked() {
+                let keys = ui.input(|i| i.modifiers);
+                if r.clicked() && keys.command {
+                    app.toggle_shot(i);
+                } else if r.clicked() && keys.shift {
+                    app.pick_shots_up_to(i);
+                } else if r.clicked() || (r.secondary_clicked() && !picked.contains(&i)) {
                     app.stop();
-                    app.go_to_shot(i);
+                    app.only_shot(i);
                 }
                 if r.double_clicked() {
                     app.timeline.rename = Some((Rename::Shot(shot.id), shot.name.clone(), true));
@@ -354,14 +364,7 @@ fn shots(app: &mut App, ui: &mut Ui) {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 if ui.input(|i| i.pointer.any_released()) {
                     app.timeline.drag = None;
-                    let to = if to > from { to - 1 } else { to };
-                    if to != from {
-                        app.edit("Move shot", |p, c| {
-                            let id = p.shots[c.shot].id;
-                            p.move_shot(from, to);
-                            c.shot = p.shots.iter().position(|s| s.id == id).unwrap_or(0);
-                        });
-                    }
+                    app.move_shots(from, to);
                 }
             }
             let (rect, r) = ui.allocate_exact_size(vec2(34.0, SHOT.y), Sense::click());
@@ -376,7 +379,7 @@ fn shots(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn shot_card(app: &mut App, ui: &Ui, rect: Rect, i: usize, r: &Response) {
+fn shot_card(app: &mut App, ui: &Ui, rect: Rect, i: usize, r: &Response, picked: bool) {
     let current = i == app.cursor.shot;
     let shot = app.project.shots[i].clone();
     let p = ui.painter();
@@ -395,13 +398,22 @@ fn shot_card(app: &mut App, ui: &Ui, rect: Rect, i: usize, r: &Response) {
     }
     if current {
         p.rect_stroke(card, 3.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
+    } else if picked {
+        p.rect_stroke(card, 3.0, Stroke::new(2.0, theme::ACCENT.gamma_multiply(0.55)), StrokeKind::Outside);
     } else if r.hovered() {
         p.rect_stroke(card, 3.0, Stroke::new(1.0, theme::DIM), StrokeKind::Outside);
+    }
+    if picked {
+        let tick = Rect::from_min_size(card.min + vec2(3.0, 3.0), Vec2::splat(12.0));
+        p.rect_filled(tick, 6.0, theme::ACCENT);
+        let at = |x: f32, y: f32| tick.min + vec2(x, y);
+        let way = vec![at(3.2, 6.2), at(5.2, 8.4), at(8.9, 3.9)];
+        p.add(egui::Shape::line(way, Stroke::new(1.6, Color32::WHITE)));
     }
     let y = rect.bottom() - 9.0;
     let len =
         p.text(pos2(rect.right(), y), Align2::RIGHT_CENTER, shot.range().len(), FontId::proportional(10.0), theme::DIM);
-    let color = if current { theme::TEXT } else { theme::DIM };
+    let color = if current || picked { theme::TEXT } else { theme::DIM };
     let name = Rect::from_min_max(pos2(rect.left(), y - 8.0), pos2(len.left() - 4.0, y + 8.0));
     p.with_clip_rect(name.intersect(p.clip_rect())).text(
         name.left_center(),
@@ -413,10 +425,31 @@ fn shot_card(app: &mut App, ui: &Ui, rect: Rect, i: usize, r: &Response) {
 }
 
 fn shot_menu(app: &mut App, ui: &mut Ui) {
-    if ui.button("Rename").clicked() {
+    let picked = app.picked_shots();
+    if picked.len() > 1 {
+        ui.weak(format!("{} shots selected", picked.len()));
+    } else if ui.button("Rename").clicked() {
         let s = app.shot();
         app.timeline.rename = Some((Rename::Shot(s.id), s.name.clone(), true));
         ui.close();
+    }
+    shots::look_menu(app, ui, &picked);
+    if picked.len() < app.project.shots.len() {
+        let tip = in_words("Ctrl+click adds one shot to the selection, Shift+click all shots up to it");
+        if ui.button("Select all shots").on_hover_text(tip).clicked() {
+            app.pick_all_shots();
+            ui.close();
+        }
+    }
+    ui.separator();
+    if picked.len() > 1 {
+        for (what, c) in [("Duplicate", Cmd::DuplicateShot), ("Delete", Cmd::DeleteShot)] {
+            if ui.button(format!("{what} {} shots", picked.len())).clicked() {
+                app.run(c, ui.ctx());
+                ui.close();
+            }
+        }
+        return;
     }
     for c in [Cmd::NewShot, Cmd::DuplicateShot, Cmd::SplitShot, Cmd::DeleteShot] {
         commands::item(app, ui, c);

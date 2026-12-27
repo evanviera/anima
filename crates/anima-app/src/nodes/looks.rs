@@ -2,7 +2,7 @@
 //! whole film.
 
 use super::library::{self, Saved, Shelf};
-use super::{graph, look_list, users};
+use super::{graph, look_list_here, users};
 use crate::app::App;
 use crate::theme;
 use anima_core::comp::starters::{Starter, STARTERS};
@@ -26,13 +26,15 @@ impl App {
         }
     }
 
-    /// Lets this shot, or the whole film, have another look.
-    pub(super) fn use_look(&mut self, label: &str, id: Option<u64>) {
-        let film = self.nodes.film;
-        self.edit(label, |p, c| match film {
-            true => p.film_look = id,
-            false => p.shot_mut(c.shot).look = id,
-        });
+    /// Lets the selected shots, or the whole film, have another look.
+    pub(super) fn use_look(&mut self, id: Option<u64>) {
+        if !self.nodes.film {
+            return self.give_look(&self.picked_shots(), id);
+        }
+        if self.project.film_look != id {
+            self.edit(if id.is_some() { "Use look" } else { "No look" }, |p, _| p.film_look = id);
+            self.preview.kept |= id.is_some();
+        }
     }
 
     /// Goes from the look of the shot to that of the film, or back.
@@ -88,12 +90,12 @@ impl App {
     fn add_saved_look(&mut self, s: &Saved) {
         match library::read(Shelf::Looks, &s.path) {
             Ok((from, id)) => {
-                let film = self.nodes.film;
-                self.edit(&format!("Use look {}", s.name), |p, c| {
+                let (film, shots) = (self.nodes.film, self.picked_shots());
+                self.edit(&format!("Use look {}", s.name), |p, _| {
                     let id = p.adopt_look(&from, id);
                     match film {
                         true => p.film_look = id,
-                        false => p.shot_mut(c.shot).look = id,
+                        false => shots.iter().for_each(|i| p.shot_mut(*i).look = id),
                     }
                 });
                 self.preview.kept |= self.nodes.open;
@@ -188,17 +190,21 @@ pub(super) fn switch(app: &mut App, ui: &mut Ui) {
 /// What there is to see without a look.
 pub(super) fn nothing(app: &mut App, ui: &mut Ui) {
     let film = app.nodes.film;
+    let (new, other) = match (film, app.picked_shots().len()) {
+        (true, _) => ("New look for the film".into(), "Use the look of a shot".into()),
+        (_, 1) => ("New look for this shot".into(), "Use a look of another shot".into()),
+        (_, n) => (format!("New look for {n} shots"), format!("Use a look for {n} shots")),
+    };
     ui.vertical_centered(|ui| {
         ui.label(match film {
             true => "The film has no look of its own. It would go on top of every shot.",
             false => "This shot has no look: its layers are shown as they are.",
         });
-        if ui.button(if film { "New look for the film" } else { "New look for this shot" }).clicked() {
+        if ui.button(new).clicked() {
             app.new_look();
         }
         if !app.project.looks.is_empty() {
-            let text = if film { "Use the look of a shot" } else { "Use a look of another shot" };
-            ui.menu_button(text, |ui| look_list(app, ui));
+            ui.menu_button(other, |ui| look_list_here(app, ui));
         }
         if !film {
             ui.weak(

@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::canvas::View;
 use crate::commands::{Cmd, Place};
 use crate::files::{Pick, PickKind, PICTURES};
-use crate::keys::{self, Keymap};
+use crate::keys::{self, in_words, Keymap};
 use crate::theme::{self, Icon};
 use anima_core::comp::{group, Backdrop, Family, File, Kind, Link, Look, Node, Value, What, SPECS};
 use anima_core::Project;
@@ -243,19 +243,20 @@ impl App {
         self.nodes.zoom = (room.x / b.width()).min(room.y / b.height()).clamp(0.15, 1.0);
     }
 
+    /// The film gets it, or all selected shots.
     fn use_new_look(&mut self, label: &str, look: Look) {
-        let (id, film) = (look.id, self.nodes.film);
-        self.edit(label, |p, c| {
+        let (id, film, list) = (look.id, self.nodes.film, self.picked_shots());
+        self.edit(label, |p, _| {
             p.looks.push(Arc::new(look));
             match film {
                 true => p.film_look = Some(id),
-                false => p.shot_mut(c.shot).look = Some(id),
+                false => list.iter().for_each(|i| p.shot_mut(*i).look = Some(id)),
             }
         });
         self.preview.kept |= self.nodes.open;
     }
 
-    /// A copy of the look that only this shot uses.
+    /// A copy of the look that only the film uses, or the selected shots.
     fn own_look(&mut self) {
         let Some(look) = self.look().cloned() else { return };
         let whose = if self.nodes.film { "Film" } else { &self.shot().name };
@@ -599,23 +600,47 @@ fn users(app: &App, id: u64) -> usize {
     app.project.shots.iter().filter(|s| s.look == Some(id)).count()
 }
 
-fn look_list(app: &mut App, ui: &mut Ui) {
-    let now = app.look().map(|l| l.id);
-    for l in app.project.looks.clone() {
+/// All looks to choose from. `now` is the one in use, if it is the same
+/// everywhere.
+fn choose_look(app: &App, ui: &mut Ui, now: Option<Option<u64>>, none: &str) -> Option<Option<u64>> {
+    let mut chosen = None;
+    for l in &app.project.looks {
         let text = format!("{}   ({})", l.name, looks::used_by(app, l.id));
-        if ui.selectable_label(now == Some(l.id), text).clicked() && now != Some(l.id) {
-            app.use_look("Use look", Some(l.id));
-            app.preview.kept = true;
+        if ui.selectable_label(now == Some(Some(l.id)), text).clicked() {
+            chosen = Some(Some(l.id));
             ui.close();
         }
     }
     if !app.project.looks.is_empty() {
         ui.separator();
     }
-    let text = if app.nodes.film { "No look on top of the shots" } else { "No look: the layers as they are" };
-    if ui.selectable_label(now.is_none(), text).clicked() && now.is_some() {
-        app.use_look("No look", None);
+    if ui.selectable_label(now == Some(None), none).clicked() {
+        chosen = Some(None);
         ui.close();
+    }
+    chosen
+}
+
+/// All looks, to choose one for these shots.
+pub fn look_list(app: &mut App, ui: &mut Ui, shots: &[usize]) {
+    let looks = |i: &usize| app.project.shots[*i].look;
+    // None if they differ.
+    let now = shots.first().map(looks).filter(|l| shots.iter().all(|i| looks(i) == *l));
+    if shots.len() > 1 {
+        ui.weak(format!("For the {} selected shots", shots.len()));
+    }
+    if let Some(look) = choose_look(app, ui, now, "No look: the layers as they are") {
+        app.give_look(shots, look);
+    }
+}
+
+/// The same for what is worked on: the film, or the selected shots.
+fn look_list_here(app: &mut App, ui: &mut Ui) {
+    if !app.nodes.film {
+        return look_list(app, ui, &app.picked_shots());
+    }
+    if let Some(look) = choose_look(app, ui, Some(app.project.film_look), "No look on top of the shots") {
+        app.use_look(look);
     }
 }
 
@@ -628,7 +653,7 @@ fn header(app: &mut App, ui: &mut Ui) {
                 return groups::header(app, ui);
             }
             looks::switch(app, ui);
-            let look = app.look().cloned();
+            let (look, film, picked) = (app.look().cloned(), app.nodes.film, app.picked_shots());
             let name = look.as_ref().map_or("No look".to_owned(), |l| l.name.clone());
             if let Some((text, fresh)) = &mut app.nodes.rename_look {
                 let r = ui.add_sized([170.0, 22.0], egui::TextEdit::singleline(text));
@@ -646,19 +671,41 @@ fn header(app: &mut App, ui: &mut Ui) {
                     .height(500.0)
                     .selected_text(name)
                     .truncate()
-                    .show_ui(ui, |ui| look_list(app, ui))
+                    .show_ui(ui, |ui| look_list_here(app, ui))
                     .response
-                    .on_hover_text(match app.nodes.film {
-                        true => "The look that goes on top of every shot",
-                        false => "The look of this shot. Several shots can share one",
+                    .on_hover_text(match film {
+                        true => "The look that goes on top of every shot".into(),
+                        false => in_words(
+                            "The look of this shot. Several shots can share one: Ctrl+click or Shift+click them in \
+                             the strip of shots, and what you choose here is for all of them",
+                        ),
                     });
             }
-            if theme::icon_button(ui, Icon::Plus, 22.0, false, "New look").clicked() {
+            let several = !film && picked.len() > 1;
+            let tip = match (film, several) {
+                (true, _) => "New look for the film",
+                (_, true) => "New look for the selected shots",
+                _ => "New look for this shot",
+            };
+            if theme::icon_button(ui, Icon::Plus, 22.0, false, tip).clicked() {
                 app.new_look();
+            }
+            if several {
+                let now = app.shot().look;
+                let others = picked.iter().filter(|i| app.project.shots[**i].look != now).count();
+                let text = format!("Use in all {} selected shots", picked.len());
+                if let (Some(l), 1..) = (&look, others) {
+                    let b = egui::Button::new(text).fill(theme::ACCENT_DIM);
+                    if ui.add(b).on_hover_text(format!("Gives them “{}”", l.name)).clicked() {
+                        app.give_look(&picked, now);
+                    }
+                } else {
+                    ui.label(egui::RichText::new(format!("{} shots selected", picked.len())).color(theme::ACCENT));
+                }
             }
             if let Some(l) = &look {
                 let n = users(app, l.id);
-                if n > 1 && !app.nodes.film {
+                if n > 1 && !several && !film {
                     let tip = format!(
                         "{n} shots use this look, and changes show in all of them. Click for a copy of its own"
                     );
@@ -703,7 +750,13 @@ fn look_menu(app: &mut App, ui: &mut Ui, l: &Arc<Look>) {
         app.nodes.rename_look = Some((l.name.clone(), true));
         ui.close();
     }
-    let copy = if app.nodes.film { "Copy for the film" } else { "Copy for this shot" };
+    let (film, picked) = (app.nodes.film, app.picked_shots());
+    let several = !film && picked.len() > 1;
+    let copy = match (film, several) {
+        (true, _) => "Copy for the film",
+        (_, true) => "Copy for the selected shots",
+        _ => "Copy for this shot",
+    };
     if ui.button(copy).on_hover_text("Changes to the copy do not show in other shots").clicked() {
         app.own_look();
         ui.close();
@@ -712,10 +765,8 @@ fn look_menu(app: &mut App, ui: &mut Ui, l: &Arc<Look>) {
         app.save_look(l);
         ui.close();
     }
-    if !app.nodes.film && ui.button("Use in all shots").clicked() {
-        app.edit("Use look in all shots", |p, _| {
-            (0..p.shots.len()).for_each(|i| p.shot_mut(i).look = Some(l.id));
-        });
+    if !film && ui.button("Use in all shots").clicked() {
+        app.give_look(&(0..app.project.shots.len()).collect::<Vec<_>>(), Some(l.id));
         ui.close();
     }
     ui.separator();
@@ -724,8 +775,13 @@ fn look_menu(app: &mut App, ui: &mut Ui, l: &Arc<Look>) {
         ui.close();
     }
     ui.separator();
-    if ui.button(if app.nodes.film { "Take it off the film" } else { "Take it off this shot" }).clicked() {
-        app.use_look("No look", None);
+    let off = match (film, several) {
+        (true, _) => "Take it off the film",
+        (_, true) => "Take it off the selected shots",
+        _ => "Take it off this shot",
+    };
+    if ui.button(off).clicked() {
+        app.use_look(None);
         ui.close();
     }
     let text = format!("Delete look (used by {})", looks::used_by(app, l.id));
