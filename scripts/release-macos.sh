@@ -12,6 +12,8 @@
 # keychain, and where the file with the update key is, which is remembered in
 # the settings of this copy of the repository.
 set -euo pipefail
+# With it, cd says where it went, and that ends up in what is read from it.
+unset CDPATH
 cd "$(dirname "$0")/.."
 export ANIMA_NOTARY_PROFILE=${ANIMA_NOTARY_PROFILE:-anima}
 draft=false
@@ -46,7 +48,7 @@ missing=()
 if ! account; then
   if asking; then
     echo "Apple has to know who asks it to check Anima. Its own tool keeps this in the keychain."
-    echo "Press Enter at the question for an API key. The password is an app-specific one from account.apple.com."
+    echo "The password is an app-specific one from account.apple.com."
     xcrun notarytool store-credentials "$ANIMA_NOTARY_PROFILE" --team-id "$APPLE_TEAM_ID" || true
   fi
   account || missing+=("the Apple account")
