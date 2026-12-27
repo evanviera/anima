@@ -358,7 +358,7 @@ impl App {
         let u = unit(f.held.0);
         let typed: Option<f32> = f.typed.parse().ok();
         let (new, now, said) = if f.how == How::Scale {
-            let of = |c: Channel| frames_of(&f.list, c).into_iter().filter_map(move |t| Some((c, t)));
+            let of = |c: Channel| frames_of(&f.list, c).into_iter().map(move |t| (c, t));
             let keys = |c| of(c).filter_map(|(c, t)| f.before.curve(c).key_at(t));
             let about =
                 plot.at(f.held.0, middle(f.list.iter().map(|s| s.1 as f32)), middle(keys(f.held.0).map(|k| k.value)));

@@ -622,7 +622,7 @@ pub fn key_buttons(app: &mut App, ui: &mut Ui) {
     egui::ComboBox::from_id_salt("motion-ease")
         .width(116.0)
         .selected_text(same.map_or("Different", |e| e.label()))
-        .show_ui(ui, |ui| new = ease_choices(ui, same.into(), false))
+        .show_ui(ui, |ui| new = ease_choices(ui, same, false))
         .response
         .on_hover_text("How the layer goes from this key to the next. The graph has more to say about it.");
     if let Some(e) = new {

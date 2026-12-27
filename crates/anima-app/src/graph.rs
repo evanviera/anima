@@ -915,10 +915,7 @@ fn drag(app: &mut App, ui: &Ui, plot: &Plot, p: Pos2, mods: egui::Modifiers) {
 
 fn menu(app: &mut App, ui: &mut Ui) {
     // The key does the same without the menu.
-    let name = |ui: &Ui, text: &str, act: Act| match Cmd::Curve(act).shortcut(ui.ctx()) {
-        k if k.is_empty() => text.to_owned(),
-        k => format!("{text}  ({k})"),
-    };
+    let name = |ui: &Ui, text: &str, act: Act| Cmd::Curve(act).explain(text, ui.ctx());
     let button = |app: &mut App, ui: &mut Ui, text: &str, act: Act| {
         let key = Cmd::Curve(act).shortcut(ui.ctx());
         if ui.add(egui::Button::new(text).shortcut_text(key)).clicked() {
@@ -1006,6 +1003,7 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
             all.text(pos2(x, ruler.center().y), Align2::CENTER_CENTER, f + 1, small.clone(), theme::DIM);
         }
     }
+    crate::timeline::paint_used(app, &p, rect, |f| g.x(f));
 
     // Values of the channel in hand.
     let (u, scale) = (unit(graph.active), graph.scale(graph.active));
@@ -1081,7 +1079,7 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
         p.rect(r, 0.0, theme::ACCENT.gamma_multiply(0.1), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
     }
     if !m.is_keyed() {
-        let key = Cmd::MotionKey.shortcut(ui.ctx());
+        let key = Cmd::MotionKey.key_or_name(ui.ctx());
         let text = format!("No keys yet. {key} sets one for the layer, here or on the canvas.");
         let at = pos2(rect.center().x, rect.bottom() - rect.height() * 0.2);
         p.text(at, Align2::CENTER_CENTER, text, FontId::proportional(12.0), theme::DIM);
