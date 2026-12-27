@@ -16,7 +16,7 @@ use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
 use crate::image::{Image, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
-use crate::motion::{self, Channel, Curve, Motion};
+use crate::motion::{self, Beyond, Channel, Curve, Grip, Motion};
 use crate::sound::{Clip, Sound};
 use crate::timing::Timing;
 use rayon::prelude::*;
@@ -30,9 +30,10 @@ pub const EXTENSION: &str = "anima";
 const MAGIC: &[u8; 8] = b"ANIMA\x01\r\n";
 const HEADER: u64 = 24;
 /// 1: the first one. 2: sound, and layers that colour in lines. 3: cameras,
-/// groups and looks. 4: the edited film. 5: layers that move. Files that do not
+/// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
+/// on beyond its keys, kinds of handles and more ways to ease. Files that do not
 /// use these are still written in the oldest version that can hold them.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -262,13 +263,39 @@ struct MotionDto {
     curves: BTreeMap<String, CurveDto>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct CurveDto {
     value: f32,
     /// Frame, value, easing and the handles before and after it, if they were
     /// set by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keys: Vec<(i32, f32, Ease, Handle, Handle)>,
+    #[serde(default, skip_serializing_if = "is_usual")]
+    before: Beyond,
+    #[serde(default, skip_serializing_if = "is_usual")]
+    after: Beyond,
+    /// Frames of keys whose handles are held in another way than usual.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grips: Vec<(i32, Grip)>,
+}
+
+fn is_usual<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// Whether a project has something that only came with version 6.
+fn needs_new_curves(p: &Project) -> bool {
+    fn odd<T: Between>(k: &Keyed<T>) -> bool {
+        k.keys().iter().any(|k| k.ease.is_new())
+    }
+    let layers = p.shots.iter().flat_map(|s| &s.layers);
+    let strips = p.cuts.iter().flat_map(|c| c.video.iter().chain(&c.audio)).flat_map(|t| &t.strips);
+    layers.flat_map(|l| Channel::ALL.map(|c| l.motion.curve(c))).any(|c| {
+        let new = |k: &motion::Key| k.ease.is_new() || k.grip != Grip::Joined;
+        !is_usual(&(c.before, c.after)) || c.keys().iter().any(new)
+    }) || p.shots.iter().any(|s| odd(&s.camera))
+        || p.looks.iter().any(|l| l.has_new_easing())
+        || strips.into_iter().any(|s| odd(&s.view) || odd(&s.opacity) || odd(&s.volume))
 }
 
 type Handle = Option<(f32, f32)>;
@@ -281,7 +308,9 @@ fn motion_out(m: &Motion) -> Option<MotionDto> {
     let curve = |c: Channel| {
         let curve = m.curve(c);
         let keys = curve.keys().iter().map(|k| (k.frame, k.value, k.ease, k.left, k.right)).collect();
-        (c.id().to_owned(), CurveDto { value: curve.value, keys })
+        let grips = curve.keys().iter().filter(|k| !is_usual(&k.grip)).map(|k| (k.frame, k.grip)).collect();
+        let (before, after) = (curve.before, curve.after);
+        (c.id().to_owned(), CurveDto { value: curve.value, keys, before, after, grips })
     };
     Some(MotionDto { pivot: m.pivot, curves: Channel::ALL.into_iter().filter(used).map(curve).collect() })
 }
@@ -292,6 +321,7 @@ fn motion_in(d: MotionDto) -> Motion {
     let mut out = Motion::around(d.pivot.filter(|p| point(*p)));
     for (name, curve) in d.curves {
         let Some(c) = Channel::from_id(&name) else { continue };
+        let grips: HashMap<i32, Grip> = curve.grips.into_iter().take(MAX_KEYS).collect();
         let ok = curve.keys.into_iter().filter(|k| (-limit..=limit).contains(&k.0)).take(MAX_KEYS);
         let keys = ok.map(|(frame, v, ease, left, right)| motion::Key {
             frame,
@@ -299,8 +329,11 @@ fn motion_in(d: MotionDto) -> Motion {
             ease,
             left: left.filter(|h| point(*h) && h.0 <= 0.0),
             right: right.filter(|h| point(*h) && h.0 >= 0.0),
+            grip: grips.get(&frame).copied().unwrap_or_default(),
         });
-        *out.curve_mut(c) = Curve::with_keys(c.sane(curve.value), keys);
+        let mut new = Curve::with_keys(c.sane(curve.value), keys);
+        (new.before, new.after) = (curve.before, curve.after);
+        *out.curve_mut(c) = new;
     }
     out
 }
@@ -861,6 +894,7 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
+            _ if needs_new_curves(project) => 6,
             _ if moving => 5,
             _ if !cuts.is_empty() || !media.is_empty() => 4,
             (true, _) => 3,
@@ -1217,11 +1251,23 @@ mod tests {
         let back = parse(&bytes(&p, "motion")).unwrap();
         assert_eq!(back.shots[0].layers[0].motion, p.shots[0].layers[0].motion);
         assert!(before < 5 && version(&p, "motion-version") == 5);
+        let m = &mut p.shot_mut(0).layer_mut(0).motion;
+        m.curve_mut(Channel::Y).after = Beyond::Offset;
+        m.curve_mut(Channel::X).set_handles(10, motion::Handles::Straight);
+        assert_eq!(version(&p, "motion-beyond"), 6);
+        let back = parse(&bytes(&p, "motion-beyond")).unwrap();
+        assert_eq!(back.shots[0].layers[0].motion, p.shots[0].layers[0].motion);
+        p.shot_mut(0).layer_mut(0).motion = Motion::default();
+        p.shot_mut(0).camera.add_key(4, Default::default());
+        assert!(version(&p, "motion-ease") < 6);
+        p.shot_mut(0).camera.set_ease(4, Ease::Bounce);
+        assert_eq!(version(&p, "motion-ease"), 6);
         // Nonsense does no harm.
         let key = (3, f32::INFINITY, Ease::Smooth, Some((5.0, 1.0)), Some((f32::NAN, 0.0)));
         let far = (i32::MAX, 0.0, Ease::Smooth, None, None);
-        let curve = CurveDto { value: f32::NAN, keys: vec![key, far] };
-        let curves = [("scale_x".to_owned(), curve), ("what".to_owned(), CurveDto { value: 1.0, keys: vec![] })];
+        let curve = CurveDto { value: f32::NAN, keys: vec![key, far], ..Default::default() };
+        let curves =
+            [("scale_x".to_owned(), curve), ("what".to_owned(), CurveDto { value: 1.0, ..Default::default() })];
         let m = motion_in(MotionDto { pivot: Some((f32::NAN, 0.0)), curves: curves.into() });
         assert_eq!((m.pivot, m.curve(Channel::ScaleX).keys()), (None, &[motion::Key::new(3, 1.0)][..]));
         assert_eq!(m.pose(0), motion::Pose::default());

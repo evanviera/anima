@@ -509,43 +509,72 @@ impl App {
     }
 
     pub fn pick_keys(&mut self) {
+        let all = vec![keys::EXTENSION, "cfg", "xml", "py"];
         self.pick(Pick {
-            title: "Import TVPaint keys".into(),
+            title: "Import keys".into(),
             kind: PickKind::Open,
-            filters: vec![("TVPaint keyboard files", vec!["cfg"])],
+            filters: vec![("Keys of Anima, TVPaint, Storyboard Pro or Blender", all)],
             then: Box::new(|app, mut paths| app.import_keys(paths.remove(0))),
         });
     }
 
+    /// Makes a new set of keys from a file and takes it into use.
     pub fn import_keys(&mut self, path: PathBuf) {
-        let r = std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|data| keys::read_tvpaint(&data, &self.prefs.keys));
-        match r {
-            Ok(k) => {
-                self.set_keys(k.keys);
-                self.prefs.wheel_resizes |= k.wheel_resizes;
-                self.prefs.save();
-                let mut lines = vec![format!("{} keys from the file work in Anima now.", k.known)];
-                if k.wheel_resizes {
-                    lines.push(
-                        "The mouse wheel changes the size of the brush, as in TVPaint. Ctrl + wheel zooms.".into(),
-                    );
-                }
-                if !k.unknown.is_empty() {
-                    lines.push(
-                        "Anima has nothing like these yet. Their keys do what else the file or Anima’s TVPaint layout gives them:"
-                            .into(),
-                    );
-                    let list: Vec<String> = k.unknown.iter().map(|(f, k)| format!("{f} ({k})")).collect();
-                    lines.push(list.join(", "));
-                }
-                let key = Cmd::Shortcuts.shortcut(&self.files.ctx);
-                lines.push(format!("Every key can be changed under View, Keyboard shortcuts ({key})."));
-                self.dialog = Some(Dialog::Notes { title: "TVPaint keys".into(), lines });
-            }
-            Err(e) => self.error(format!("Could not import {}: {e}", path.display())),
+        let now = self.prefs.keys.clone();
+        let r =
+            std::fs::read(&path).map_err(|e| e.to_string()).and_then(|data| keys::read(&data, &extension(&path), &now));
+        let mut r = match r {
+            Ok(r) => r,
+            Err(e) => return self.error(format!("Could not import {}: {e}", path.display())),
+        };
+        let mut lines = Vec::new();
+        r.keys.name = now.name.clone();
+        if r.keys == now {
+            lines.push(format!("All {} keys that Anima knows from this file work like that already.", r.known));
+        } else {
+            let name = r.name.take().unwrap_or_else(|| stem(&path));
+            r.keys.name = self.prefs.free_key_name(&name);
+            lines.push(format!("Your keys are now “{}”, with {} keys from the file.", r.keys.name, r.known));
+            lines.push(format!("“{}” is still there: see the list of presets.", now.title()));
+            self.switch_keys(r.keys);
         }
+        if self.prefs.keys.hand.wheel_resizes && !now.hand.wheel_resizes {
+            lines.push("The mouse wheel changes the size of the brush, as in TVPaint. Ctrl + wheel zooms.".into());
+        }
+        if r.from == "Blender" {
+            lines.push("From Blender, Anima takes getting around, the curves and the nodes.".into());
+        }
+        if !r.unknown.is_empty() {
+            lines.push("Anima has nothing like these yet:".into());
+            let list: Vec<String> = r.unknown.iter().map(|(f, k)| format!("{f} ({k})")).collect();
+            lines.push(list.join(", "));
+        }
+        let gone: Vec<String> = self.prefs.keys.without_key().into_iter().map(|c| self.label(c)).collect();
+        if !gone.is_empty() {
+            lines.push("These have no key now, because the file uses it for something else:".into());
+            lines.push(gone.join(", "));
+        }
+        let tip = "Every key can be changed under View, Keyboard shortcuts";
+        lines.push(Cmd::Shortcuts.explain(tip, &self.files.ctx));
+        self.dialog = Some(Dialog::Notes { title: format!("Keys from {}", r.from), lines });
+    }
+
+    /// Writes the keys in use to a file for others.
+    pub fn export_keys(&mut self) {
+        let keys = self.prefs.keys.clone();
+        let name = format!("{}.{}", keys.title(), keys::EXTENSION);
+        self.pick(Pick {
+            title: "Export keys".into(),
+            kind: PickKind::Save(name),
+            filters: vec![("Anima keys", vec![keys::EXTENSION])],
+            then: Box::new(move |app, mut paths| {
+                let path = paths.remove(0);
+                match prefs::write_safely(&path, &keys.to_file()) {
+                    Ok(()) => app.toast(format!("Saved “{}” to {}", keys.title(), path.display())),
+                    Err(e) => app.error(format!("Could not save {}: {e}", path.display())),
+                }
+            }),
+        });
     }
 
     pub fn pick_brushes(&mut self) {
@@ -605,7 +634,7 @@ impl App {
         for path in paths {
             match extension(&path).as_str() {
                 "abr" => self.import_brushes(path),
-                "cfg" => self.import_keys(path),
+                keys::EXTENSION | "cfg" | "xml" | "py" => self.import_keys(path),
                 e if sound::EXTENSIONS.contains(&e) => sounds.push(path),
                 e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),
                 e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),

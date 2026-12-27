@@ -373,6 +373,16 @@ pub struct Cut {
     pub marks: Option<(u32, u32)>,
 }
 
+/// What a clip shows of its shot, in frames of the shot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Use {
+    pub strip: u64,
+    /// From its in to its out point.
+    pub range: Range<u32>,
+    /// Together with what is seen during a dissolve.
+    pub seen: Range<u32>,
+}
+
 impl Cut {
     pub fn new(name: impl Into<String>) -> Cut {
         Cut {
@@ -517,6 +527,26 @@ impl Cut {
         let letter = if video { 'V' } else { 'A' };
         let name = (1..).map(|i| format!("{letter}{i}")).find(|n| list.iter().all(|t| t.name != *n)).unwrap();
         list.push(Track::new(name));
+    }
+
+    /// Which frames of a shot the film shows, clip by clip.
+    pub fn uses(&self, shot: u64) -> Vec<Use> {
+        let mut out = Vec::new();
+        for t in self.active(true) {
+            for (i, s) in t.strips.iter().enumerate().filter(|(_, s)| s.on && s.source == Source::Shot(shot)) {
+                let frames = |a: i64, b: i64| {
+                    let (x, y) = (s.source_frame(a), s.source_frame(b - 1));
+                    let start = x.min(y).max(0) as u32;
+                    start..(x.max(y).max(0) as u32).max(start) + 1
+                };
+                let (start, len) = (s.start as i64, s.len as i64);
+                let before = t.dissolve(i).map_or(0, |(f, _)| f as i64 - start);
+                let next = Some(i + 1).filter(|n| *n < t.strips.len()).and_then(|n| t.dissolve(n));
+                let after = next.map_or(len, |(f, n)| (f + n) as i64 - start);
+                out.push(Use { strip: s.id, range: frames(0, len), seen: frames(before, after) });
+            }
+        }
+        out
     }
 
     /// Where a shot is seen first.

@@ -3,8 +3,9 @@
 use crate::app::{App, Form, Target, Tool};
 use crate::camera;
 use crate::commands::Cmd;
+use crate::glide::closer;
 use crate::gpu::{self, CanvasCallback, DrawItem, Job, Op, ViewUniform};
-use crate::keys::Keymap;
+use crate::keys::{Go, Keymap};
 use crate::motion_tool;
 use crate::nodes::dropper;
 use crate::repeat::{stroke_label, Action};
@@ -168,6 +169,8 @@ pub struct Canvas {
     pub view: View,
     /// Fit the picture into the window at the next opportunity.
     pub fit: bool,
+    /// Brings this part of the paper into view next time.
+    pub fit_to: Option<IRect>,
     pub float: Option<Float>,
     /// The view stays with the frame of the camera instead of the paper.
     pub look_through: bool,
@@ -202,6 +205,7 @@ impl Default for Canvas {
         Canvas {
             view: View { center: (0.0, 0.0), zoom: 1.0, rot: 0.0, flip: false },
             fit: true,
+            fit_to: None,
             float: None,
             look_through: false,
             other_view: None,
@@ -388,6 +392,20 @@ struct Keys {
     zoom: bool,
     rotate: bool,
     size: bool,
+}
+
+impl Keys {
+    /// With what a drag does while these modifiers are held.
+    fn going(self, go: Go) -> Keys {
+        let keys = Keys { shift: false, alt: false, ctrl: false, ..self };
+        match go {
+            Go::Own => self,
+            Go::Pan => Keys { pan: true, ..keys },
+            Go::Zoom => Keys { zoom: true, ..keys },
+            Go::Rotate => Keys { rotate: true, ..keys },
+            Go::Size => Keys { size: true, ..keys },
+        }
+    }
 }
 
 impl App {
@@ -618,7 +636,7 @@ impl App {
             }
             Gesture::Pan => self.canvas.pan_by(m.pos - prev, ppp),
             Gesture::Zoom { start, zoom } => {
-                let (start, want) = (*start, *zoom * ((m.pos.x - start.x) * 0.008).exp());
+                let (start, want) = (*start, *zoom * closer((m.pos.x - start.x) - (m.pos.y - start.y)));
                 let factor = want / self.canvas.view.zoom;
                 self.canvas.zoom_at(start, factor, ppp);
             }
@@ -785,7 +803,7 @@ impl App {
             match e {
                 egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let fine = unit == egui::MouseWheelUnit::Point;
-                    let sizes = modifiers.shift || (self.prefs.wheel_resizes && !modifiers.command);
+                    let sizes = modifiers.shift || (self.prefs.keys.hand.wheel_resizes && !modifiers.command);
                     if !fine && sizes {
                         // Some systems turn the wheel sideways with Shift.
                         let up = delta.x + delta.y > 0.0;
@@ -960,11 +978,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         app.canvas.switch_view();
     }
     app.canvas.through = if app.canvas.look_through { pose.to_frame(paper, 1.0) } else { Affine::IDENTITY };
-    if app.canvas.fit && rect.width() > 50.0 {
+    if (app.canvas.fit || app.canvas.fit_to.is_some()) && rect.width() > 50.0 {
         app.canvas.fit = false;
         // The canvas, and the frame if it is somewhere else.
         let frame = pose.to_paper(paper, 1.0).map_rect(&paper);
         let all = if app.canvas.look_through { paper } else { paper.union(&frame) };
+        let part = app.canvas.fit_to.take().map(|r| app.canvas.through.map_rect(&r));
+        let all = part.filter(|r| !r.is_empty()).unwrap_or(all);
         let (w, h) = (all.width() as f32, all.height() as f32);
         let center = (all.x0 as f32 + w / 2.0, all.y0 as f32 + h / 2.0);
         let room = rect.size() * ppp - Vec2::splat(48.0 * ppp);
@@ -986,7 +1006,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     // ---- Pointer ----
     let typing = ctx.egui_wants_keyboard_input();
     let map = Keymap::get(&ctx);
-    let keys = ctx.input(|i| Keys {
+    let held = ctx.input(|i| Keys {
         shift: i.modifiers.shift,
         alt: i.modifiers.alt,
         ctrl: i.modifiers.command,
@@ -995,6 +1015,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         rotate: !typing && map.held(i, Cmd::Rotate),
         size: !typing && map.held(i, Cmd::Size),
     });
+    // Not in the middle of something, where they mean other things.
+    let (hand, busy) = (app.prefs.keys.hand, app.canvas.busy());
+    let going = |k: Keys, m: egui::Modifiers| if busy { k } else { k.going(hand.on_canvas(m)) };
+    let keys = going(held, ctx.input(|i| i.modifiers));
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
         dropper::stop(&ctx);
     }
@@ -1008,7 +1032,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         // Within a slow frame a key can go up right after the button did.
         let then = events[k..].iter().find_map(|e| e.1.map(|b| b.2));
         let keys = match then {
-            Some(m) => Keys { shift: m.shift, alt: m.alt, ctrl: m.command, ..keys },
+            Some(m) => going(Keys { shift: m.shift, alt: m.alt, ctrl: m.command, ..held }, m),
             None => keys,
         };
         match button {

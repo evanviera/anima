@@ -437,7 +437,9 @@ impl App {
                 self.try_cut("Detach sound", 0, |_, c| made = c.detach_sound(id));
                 if let Some(sound) = made {
                     self.film.selected = vec![id, sound];
-                    self.toast("The sound has a clip of its own. Hold Alt to move or trim only one of the two");
+                    self.toast(
+                        "The sound has a clip of its own. Press Alt on the way to move or trim only one of the two",
+                    );
                 }
             }
             Do::Enable => {

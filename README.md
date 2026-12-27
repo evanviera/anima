@@ -8,12 +8,12 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
-- **Layer motion:** move, scale, turn and fade whole layers with keys, refine the curves in a graph, and turn the result into drawings when you want to go on by hand.
+- **Layer motion:** move, scale, turn and fade whole layers with keys, refine the curves in a graph that works like Blender's, and turn the result into drawings when you want to go on by hand.
 - **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
 - **Compositor** with nodes: glow, blur, tone and rim light, shadows, colour, grain, paper and more, for groups such as background and characters. A tap on `Y` shows the result right on the drawing, and you can paint on under it.
 - **Editor:** cut the film right in the app. Every clip is the shot itself, so what you draw is in the film at once. Tracks, trims, dissolves, punch-ins, titles, music, movies and your own voice.
 - **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
-- **Your keys:** every key can be changed. There is a TVPaint layout, and TVPaint keyboard files (`.cfg`) can be imported.
+- **Your keys:** every key can be changed, kept in presets and shared as a file. There are layouts in the style of TVPaint and Storyboard Pro, and the key files of TVPaint, Storyboard Pro and Blender can be imported.
 - Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
 - **Imports** TVPaint projects and Photoshop files as real layers.
 - **Exports** PNG sequences and GIF, and MP4 and ProRes 4444 if [ffmpeg](https://ffmpeg.org) is installed.
@@ -60,6 +60,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Mark as key, breakdown, in-between, to fix | `1` `2` `3` `4` |
 | Light table, shift and trace | `O`, `Q` |
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
+| Show everything / only what is selected | `Home` / `Shift+Home` |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
 | Camera tool / camera key / look through the camera | `Shift+C` / `Shift+D` / `Shift+T` |
 | Layer motion tool / key / graph | `Shift+M` / `Shift+A` / `Shift+F6` |
@@ -68,7 +69,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Switch between drawing and editing the film | `Shift+Tab` |
 | Look up and change keys | `F1` |
 
-These are the keys of Anima's own layout. For the TVPaint layout press `F1` and choose *TVPaint style*, or drop your TVPaint keyboard file on the window.
+These are the keys of Anima's own layout. For another one press `F1` and choose *TVPaint style* or *Storyboard Pro style*, or drop your own key file on the window. More on this under [Your keys](#your-keys).
 
 - **Auto new** adds a drawing when you paint on an empty frame.
 - **Auto split** splits a hold when you paint in the middle of it, so the frames before stay as they were. With it off you change the drawing for as long as it is held.
@@ -79,6 +80,24 @@ These are the keys of Anima's own layout. For the TVPaint layout press `F1` and 
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.
+
+## Getting around
+
+Hold these keys and drag with the pen or the mouse, no matter what is under it:
+
+| | Timelines, graph, compositor | Canvas |
+|---|---|---|
+| `Alt` + drag | move around | pick a colour |
+| `Shift+Alt` + drag | zoom | move around |
+| `Ctrl+Alt` + drag | zoom | zoom |
+| `Ctrl+Shift+Alt` + drag | | rotate the paper |
+
+- **`Home` shows all of what the pointer is over:** the whole shot in the timeline, all keys in the graph, all nodes, the whole film or the paper. `Shift+Home` or `.` on the number pad shows only what is selected there.
+- Drag the **ends of the scroll bar** under a timeline to zoom, its middle to move.
+- The middle mouse button moves around as well, and zooms with `Ctrl`. The wheel moves the timeline up and down, sideways with `Shift`, and zooms it with `Ctrl`.
+- What `Alt` does to a drag, such as copying drawings or keys, still works: press it once the drag has begun.
+
+`F1`, *Mouse and pen* has choices for each of these.
 
 ## Timing
 
@@ -106,9 +125,22 @@ New layers can arrive with their name, colour label, group, blend mode and the r
 * A preset can be a layer for drawings, a colour layer for the lines of the current layer, or a folder.
 * Each one can have a key. One of them can be what every new layer is made with.
 
+## Your keys
+
+`F1` or *View › Keyboard shortcuts* opens the list of all commands. Search for a command, or choose *Find by pressing a key* to see what a key does. The **+** adds a key and a click on a key takes it away. If another command had it, Anima says so and can undo it.
+
+- **Presets.** *Anima*, *TVPaint style* and *Storyboard Pro style* come with the program and stay as they are. As soon as you change a key, a preset of your own is made. You can have as many as you like, and duplicate, rename and delete them. *Changed by you* lists what is different, and each command has a way back.
+- **Export…** saves a preset as an `.animakeys` file for another computer or for other people. What belongs to your own project, the keys of layer presets, stays out of it.
+- **Import…**, or dropping the file on the window, makes a new preset and leaves the others alone. Besides Anima's own files it reads those of
+  - **TVPaint** (`.cfg`): the keys of functions that Anima has take over.
+  - **Storyboard Pro** (`.xml`): these files hold only what you have changed there, so the rest comes from *Storyboard Pro style*.
+  - **Blender** (`.py`, from *Export Key Configuration*): getting around with mouse and pen, the graph and the nodes. The rest stays as it was.
+
+  A list shows what Anima has nothing for, and which commands have no key any more.
+
 ## Several commands on one key
 
-Under `View > Keyboard shortcuts`, **New set of commands** puts several commands on one key. They run in order and are undone in one step. For example *New layer: Rough*, *New layer: Clean*, *New layer: Colour*, *Layer below* sets up a character with a single key. TVPaint keyboard files with several functions on a key are read the same way.
+Under `View > Keyboard shortcuts`, *Several on one key*, **New set of commands** puts several commands on one key. They run in order and are undone in one step. For example *New layer: Rough*, *New layer: Clean*, *New layer: Colour*, *Layer below* sets up a character with a single key. TVPaint keyboard files with several functions on a key are read the same way.
 
 ## Rough lines
 
@@ -132,7 +164,7 @@ Black lines stay whole where a rough line ran underneath, without a coloured fri
 
 From then on commands go for all of them: new, duplicated, split and deleted drawings, exposures and everything else about timing, marks, clearing, moving and transforming, copy and paste, opacity, blend mode, visibility, locks, labels, groups, folders and merging. Locked layers are left alone.
 
-- `Shift` + click on a drawing of another layer selects the block in between, over all layers from here to there. Drag the block to move it in time, with `Alt` for a copy.
+- `Shift` + click on a drawing of another layer selects the block in between, over all layers from here to there. Drag the block to move it in time, and press `Alt` on the way for a copy.
 - Edges of drawings that lie at the same frame are dragged together.
 - With a folder selected, the transform tool moves everything in it.
 - What was copied from several layers goes back onto as many selected layers, or onto new ones if only one is selected.
@@ -153,15 +185,32 @@ Whole layers and folders can move by themselves, without a new drawing for every
 
 1. **Choose the layer motion tool** (`Shift+M`). Drag the layer to move it, a handle to scale it and next to the box to turn it. `Shift` keeps to the proportions, one direction or steps of 15°, and `Alt` scales from the opposite side. Without keys this counts for the whole shot.
 2. **Set the first key** with `Shift+A` or the diamond at the top. From then on every change sets a key at the frame you are on. The path of the layer is on the canvas, with its keys, which can be dragged there too.
-3. **Refine it in the graph** (`Shift+F6`) under the timeline. Every value has a curve: position, scale, rotation and opacity. Drag keys and handles, double-click a curve to add a key, drag a box around several. `Shift` keeps to one direction, `Alt` bends only one side of a key. The right-click menu has the easing, `Home` shows all of the curves, and the wheel zooms.
+3. **Refine it in the graph** (`Shift+F6`) under the timeline. Every value has a curve: position, scale, rotation and opacity. Drag keys and handles, double-click a curve to add a key, drag a box around several. `Shift` keeps to one direction, and `Alt`, pressed on the way, bends only one side of a key. The keys are those of Blender, listed below.
 4. **Turn it into drawings** when you want to go on by hand. *Motion › Turn motion into drawings…* makes real drawings where the layer moves, on ones, twos or as you like. The moving layer can stay below, hidden. You never have to do this: moving layers play and export as they are.
 
 - Drag the **pivot** with `Ctrl` to turn and scale around another point. It snaps to the corners, the edges and the middle.
-- The keys of the selected layers have a **row in the timeline**. Drag them, with `Alt` to copy, or right-click for the easing. A layer that is moved in time takes its keys along.
+- The keys of the selected layers have a **row in the timeline**. Drag them, press `Alt` on the way to copy them, or right-click for the easing. A layer that is moved in time takes its keys along.
 - You can **draw on a layer that has moved**. The strokes land where you see them. *Motion › Show layers without motion* puts everything back to where it was drawn for a while.
 - Drawings and motion go together: a walk cycle on repeat that crosses the picture needs one key at each end.
 - What moves a **folder** moves everything in it, on top of how the layers in it move. Colour layers follow their lines.
 - *Copy motion* and *Paste motion* give one layer the motion of another.
+
+**In the graph**, while the pointer is over it:
+
+| | |
+|---|---|
+| How it goes on to the next key: even, slow start or end, hold, bounce, spring… | `T` |
+| Kind of handles | `V` |
+| What comes before the first and after the last key | `Shift+E` |
+| Move, scale, duplicate keys | `G` `S` `Shift+D` |
+| Add a key at the playhead, delete | `I`, `X` |
+| Select all, none, the others, with a box | `A`, `Alt+A`, `Ctrl+I`, `B` |
+| Select all up to the playhead / from there on | `[` / `]` |
+| Hide curves, hide the others, show all | `H` `Shift+H` `Alt+H` |
+
+While keys are moved or scaled, `X` or `Y` keeps to one direction and a number sets the exact amount. A click or `Enter` keeps it, the right button or `Esc` puts it back.
+
+**After the last key** a curve can hold its value, go on straight, repeat, repeat and add up (for a walk that keeps going), or go back and forth. The same goes for the time before the first key. The graph and the path on the canvas show how it goes on in a paler line.
 
 ## Compositor
 
@@ -186,7 +235,7 @@ The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` dupl
 Switch between *Draw* and *Edit* at the top right or with `Shift+Tab`. The first time, all shots are laid out in order with their sounds. There is nothing to render: a clip shows its shot as it is right now, with camera and compositor.
 
 - **Double-click a clip** to draw on that shot at that frame. `Shift+Tab` brings you back to the same place. While you draw, you see and hear the sound that the film has there.
-- **A clip that was never trimmed stands for the whole shot.** When the shot gets longer or shorter, so does the clip, and what comes after moves along. Once you trim it, your cut stays. *Whole shot* on the right goes back.
+- **A clip that was never trimmed stands for the whole shot.** When the shot gets longer or shorter, so does the clip, and what comes after moves along. Once you trim it, your cut stays, and the timeline of the shot shows in blue which frames the film uses. The others are dimmed, but nothing is deleted. *Whole shot* on the right goes back.
 - **A clip can be longer than its shot:** it holds the last drawing.
 - **Several edits:** the menu at the right of the timeline duplicates, renames and switches between versions of the film.
 
@@ -205,7 +254,7 @@ The tools and keys are those of Premiere, and all of them can be changed under `
 | New empty shot here | `Ctrl+Shift+N` |
 | Record your voice | `Shift+R` |
 
-Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt` a move makes a copy and a trim takes only one of two linked clips.
+Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt`, pressed on the way, a move makes a copy and a trim takes only one of two linked clips.
 
 **Punch in:** take the tool and draw a frame on the picture. The clip zooms to it; with a frame for the start and one for the end it becomes a slow push. This belongs to the clip and leaves the camera of the shot alone.
 
@@ -260,9 +309,9 @@ Layers, folders, clipping, blend modes, opacity, locks, masks and solid colour l
 
 Everything is converted to 8-bit RGB and masks are applied to the paint. Text and shapes come in as pixels. Adjustment layers and layer effects are left out.
 
-### TVPaint keys (`.cfg`)
+### Keys (`.animakeys`, `.cfg`, `.xml`, `.py`)
 
-The keys of functions that Anima has take over; a list shows the ones it does not have.
+From Anima, TVPaint, Storyboard Pro and Blender. See [Your keys](#your-keys).
 
 ### Sound
 

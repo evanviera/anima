@@ -5,6 +5,7 @@ use crate::doc::Layer;
 use crate::geom::{Affine, IRect};
 use crate::image::Image;
 use crate::keyed::Ease;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// What of a layer can change over time.
@@ -57,6 +58,70 @@ impl Channel {
     }
 }
 
+/// How a curve goes on before its first key or after its last one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Beyond {
+    #[default]
+    Hold,
+    /// As steep as it is at the key.
+    Straight,
+    /// Over and over from the first key to the last one.
+    Cycle,
+    /// The same, but every round begins where the last one ended.
+    Offset,
+    /// Every other round backwards.
+    Mirror,
+}
+
+impl Beyond {
+    pub const ALL: [Beyond; 5] = [Beyond::Hold, Beyond::Straight, Beyond::Cycle, Beyond::Offset, Beyond::Mirror];
+
+    pub fn label(self) -> &'static str {
+        ["Hold", "Go on straight", "Cycle", "Cycle and add up", "Back and forth"][self as usize]
+    }
+    pub fn loops(self) -> bool {
+        self > Beyond::Straight
+    }
+}
+
+/// What holds the handles of a key together, if they were set by hand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Grip {
+    /// They turn together as long as they are in line.
+    #[default]
+    Joined,
+    Free,
+    /// They always point at the keys next to it.
+    Straight,
+}
+
+/// The kinds of handles one can choose from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Handles {
+    Auto,
+    Joined,
+    Free,
+    Straight,
+    Level,
+}
+
+impl Handles {
+    pub const ALL: [Handles; 5] = [Handles::Auto, Handles::Joined, Handles::Free, Handles::Straight, Handles::Level];
+
+    pub fn label(self) -> &'static str {
+        ["Automatic", "Joined", "Free", "Straight", "Level"][self as usize]
+    }
+    pub fn about(self) -> &'static str {
+        match self {
+            Handles::Auto => "The curve finds its way through the key by itself",
+            Handles::Joined => "Both sides of the key bend together",
+            Handles::Free => "Both sides of the key bend on their own",
+            Handles::Straight => "Straight to the next key and from the last one, with a corner here",
+            Handles::Level => "The curve comes to rest at the key",
+        }
+    }
+}
+
 /// A value at a frame. The handles say where the curve is heading there, as
 /// (frames, value) from the key; without one it runs smoothly by itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,11 +132,12 @@ pub struct Key {
     pub ease: Ease,
     pub left: Option<(f32, f32)>,
     pub right: Option<(f32, f32)>,
+    pub grip: Grip,
 }
 
 impl Key {
     pub fn new(frame: i32, value: f32) -> Key {
-        Key { frame, value, ease: Ease::Smooth, left: None, right: None }
+        Key { frame, value, ease: Ease::Smooth, left: None, right: None, grip: Grip::Joined }
     }
 }
 
@@ -86,13 +152,16 @@ pub enum Side {
 pub struct Curve {
     /// Counts as long as there are no keys.
     pub value: f32,
+    /// How it goes on before the first key and after the last one.
+    pub before: Beyond,
+    pub after: Beyond,
     /// In order of time, one per frame at most.
     keys: Vec<Key>,
 }
 
 impl Curve {
     pub fn new(value: f32) -> Curve {
-        Curve { value, keys: Vec::new() }
+        Curve { value, before: Beyond::Hold, after: Beyond::Hold, keys: Vec::new() }
     }
 
     /// From stored keys in any order; of several on one frame the last counts.
@@ -120,21 +189,43 @@ impl Curve {
         self.keys.iter().all(|k| k.value == self.keys[0].value && level(k))
     }
 
+    /// Whether it is a loop without a jump, so that the first key and the last
+    /// one are the same moment.
+    fn runs_on(&self) -> bool {
+        let same = self.keys.first().map(|k| k.value) == self.keys.last().map(|k| k.value);
+        [self.before, self.after].iter().any(|b| *b == Beyond::Offset || (*b == Beyond::Cycle && same))
+    }
+
+    /// The stretch on one side of a key, as (frames, value). None if there is
+    /// none, or if nothing moves in it.
+    fn stretch(&self, i: usize, side: Side) -> Option<(f32, f32)> {
+        let n = self.keys.len();
+        let a = match side {
+            Side::Left if i > 0 => i - 1,
+            Side::Right if i + 1 < n => i,
+            _ if n < 2 || !self.runs_on() => return None,
+            Side::Left => n - 2,
+            Side::Right => 0,
+        };
+        let (a, b) = (&self.keys[a], &self.keys[a + 1]);
+        (a.ease != Ease::Hold).then_some(((b.frame - a.frame) as f32, b.value - a.value))
+    }
+
     /// How steep the curve runs through a key when left to itself: level where
     /// it turns and at its ends, and never so steep that it overshoots.
     fn slope(&self, i: usize) -> f32 {
-        let k = &self.keys[i];
-        let before = i.checked_sub(1).map(|p| &self.keys[p]).filter(|p| p.ease != Ease::Hold);
-        let after = self.keys.get(i + 1).filter(|_| k.ease != Ease::Hold);
-        let (Some(p), Some(n)) = (before, after) else { return 0.0 };
-        let (rise, fall) = (k.value - p.value, n.value - k.value);
-        if rise * fall <= 0.0 {
+        let (p, n) = match (self.stretch(i, Side::Left), self.stretch(i, Side::Right)) {
+            (Some(p), Some(n)) => (p, n),
+            // Where it goes on straight, it has to go somewhere.
+            (None, Some(n)) if i == 0 && self.before == Beyond::Straight => return n.1 / n.0,
+            (Some(p), None) if i + 1 == self.keys.len() && self.after == Beyond::Straight => return p.1 / p.0,
+            _ => return 0.0,
+        };
+        if p.1 * n.1 <= 0.0 {
             return 0.0;
         }
-        let (d0, d1) = ((k.frame - p.frame) as f32, (n.frame - k.frame) as f32);
-        let most = 3.0 * (rise / d0).abs().min((fall / d1).abs());
-        let slope = (n.value - p.value) / (d0 + d1);
-        slope.clamp(-most, most)
+        let most = 3.0 * (p.1 / p.0).abs().min((n.1 / n.0).abs());
+        ((p.1 + n.1) / (p.0 + n.0)).clamp(-most, most)
     }
 
     /// The handle that shapes the curve on one side of a key, from the key.
@@ -150,10 +241,11 @@ impl Curve {
         let toward = if side == Side::Left { -1.0 } else { 1.0 };
         let auto = |slope: f32| Some((third * toward, third * toward * slope));
         match (a.ease, side) {
-            (Ease::Linear | Ease::Hold, _) => None,
+            (Ease::Smooth, _) if k.grip == Grip::Straight => Some((third * toward, toward * rise / 3.0)),
             (Ease::Smooth, _) => own.or_else(|| auto(self.slope(i))),
             (Ease::In, Side::Left) | (Ease::Out, Side::Right) => Some((third * toward, toward * rise * 2.0 / 3.0)),
             (Ease::In, Side::Right) | (Ease::Out, Side::Left) => auto(0.0),
+            _ => None,
         }
     }
 
@@ -173,34 +265,91 @@ impl Curve {
         Some([(0.0, 0.0), h, (d - g.0, rise + g.1), (d, rise)])
     }
 
+    /// The moment between the keys that a loop shows at this one, and how much
+    /// higher it is by then. None between the keys, and without a loop.
+    fn folded(&self, frame: f32) -> Option<(f32, f32)> {
+        let (a, b) = (self.keys.first()?, self.keys.last()?);
+        let (long, far) = ((b.frame - a.frame) as f32, frame - a.frame as f32);
+        // The last key counts for its frame in every round after the first one,
+        // and the first key in every round before that.
+        let (how, round) = match () {
+            _ if far < 0.0 => (self.before, (far / long).floor()),
+            _ if far > long => (self.after, (far / long).ceil() - 1.0),
+            _ => return None,
+        };
+        if long == 0.0 || !how.loops() {
+            return None;
+        }
+        let x = (far - round * long).clamp(0.0, long);
+        let back = how == Beyond::Mirror && round.rem_euclid(2.0) == 1.0;
+        let lift = if how == Beyond::Offset { round * (b.value - a.value) } else { 0.0 };
+        Some((a.frame as f32 + if back { long - x } else { x }, lift))
+    }
+
+    /// The frame between the keys that decides what is seen at this one.
+    pub fn home(&self, frame: i32) -> i32 {
+        self.folded(frame as f32).map_or(frame, |f| f.0.round() as i32)
+    }
+
+    /// How steep it is at its first or last key, for going on like that.
+    fn end_slope(&self, side: Side) -> f32 {
+        let i = if side == Side::Left { 0 } else { self.keys.len() - 1 };
+        // Its handle is on the other side, where the rest of the curve is.
+        let inner = if side == Side::Left { Side::Right } else { Side::Left };
+        if let Some(h) = self.handle(i, inner) {
+            return if h.0 == 0.0 { 0.0 } else { h.1 / h.0 };
+        }
+        let first = if side == Side::Left { Some(0) } else { i.checked_sub(1) };
+        let Some(w) = first.and_then(|a| self.keys.get(a..a + 2)) else { return 0.0 };
+        let ease = |t: f32| w[0].ease.apply(t);
+        let steep = match side {
+            _ if w[0].ease == Ease::Hold => 0.0,
+            Side::Left => ease(0.01) * 100.0,
+            Side::Right => (1.0 - ease(0.99)) * 100.0,
+        };
+        steep * (w[1].value - w[0].value) / (w[1].frame - w[0].frame) as f32
+    }
+
     /// The value at any moment, also between frames.
     pub fn at(&self, frame: f32) -> f32 {
+        if let Some((there, lift)) = self.folded(frame) {
+            return self.at(there) + lift;
+        }
+        let further = |k: &Key, how: Beyond, side: Side| match how {
+            Beyond::Straight if k.frame as f32 != frame => k.value + self.end_slope(side) * (frame - k.frame as f32),
+            _ => k.value,
+        };
         let i = self.keys.partition_point(|k| k.frame as f32 <= frame);
-        let Some(i) = i.checked_sub(1) else { return self.keys.first().map_or(self.value, |k| k.value) };
+        let Some(i) = i.checked_sub(1) else {
+            return self.keys.first().map_or(self.value, |k| further(k, self.before, Side::Left));
+        };
         let a = &self.keys[i];
-        let Some(b) = self.keys.get(i + 1) else { return a.value };
+        let Some(b) = self.keys.get(i + 1) else { return further(a, self.after, Side::Right) };
         let x = frame - a.frame as f32;
         if x == 0.0 {
             return a.value;
         }
-        match a.ease {
-            Ease::Hold => a.value,
-            Ease::Linear => a.value + (b.value - a.value) * x / (b.frame - a.frame) as f32,
-            _ => {
-                let p = self.bezier(i).expect("a curve between two keys");
-                a.value + cubic(p.map(|p| p.1), time_at(p.map(|p| p.0), x))
-            }
+        if !a.ease.bends() {
+            return a.value + (b.value - a.value) * a.ease.apply(x / (b.frame - a.frame) as f32);
         }
+        let p = self.bezier(i).expect("a curve between two keys");
+        a.value + cubic(p.map(|p| p.1), time_at(p.map(|p| p.0), x))
     }
 
     /// Changes the value: for all time without keys, otherwise with a key at
-    /// `frame`.
+    /// `frame`, or where a loop shows it from.
     pub fn set(&mut self, frame: i32, value: f32) {
         if self.keys.is_empty() {
             self.value = value;
         } else {
-            self.add_key(frame, value);
+            self.key_seen(frame, value);
         }
+    }
+
+    /// Puts a key where it is seen at `frame`.
+    fn key_seen(&mut self, frame: i32, value: f32) {
+        let (there, lift) = self.folded(frame as f32).unwrap_or((frame as f32, 0.0));
+        self.add_key(there.round() as i32, value - lift);
     }
 
     /// Puts a key at `frame`. A new one eases the way the key before it does.
@@ -210,22 +359,38 @@ impl Curve {
             Err(i) => {
                 let near = i.checked_sub(1).or((!self.keys.is_empty()).then_some(0));
                 let ease = near.map_or(Ease::Smooth, |i| match self.keys[i].ease {
+                    e @ (Ease::Linear | Ease::Hold) => e,
                     // Two slow starts in a row would stutter.
-                    Ease::In | Ease::Out => Ease::Smooth,
-                    e => e,
+                    _ => Ease::Smooth,
                 });
                 self.keys.insert(i, Key { ease, ..Key::new(frame, value) });
             }
         }
     }
 
-    /// Puts a key on the curve without changing its shape. False if there is
-    /// one already.
+    /// Puts a key on the curve without changing its shape, in a loop where it
+    /// is seen from. False if there is one already.
     pub fn split(&mut self, frame: i32) -> bool {
+        let frame = self.home(frame);
         let Err(i) = self.find(frame) else { return false };
         let value = self.at(frame as f32);
         let shape = i.checked_sub(1).and_then(|a| Some((a, self.bezier(a)?)));
+        if let Some((a, _)) = shape {
+            // The keys next to it have to go on as if it was not there.
+            let last = self.keys.len() - 1;
+            let far = [(a == 0).then_some(last), (a + 1 == last).then_some(0)];
+            let far = far.into_iter().flatten().filter(|_| self.runs_on());
+            let near: Vec<usize> = [a, a + 1].into_iter().chain(far).collect();
+            near.into_iter().for_each(|k| self.fix_handles(k));
+        }
+        let straight = match i {
+            0 => self.before == Beyond::Straight,
+            _ => i == self.keys.len() && self.after == Beyond::Straight,
+        };
         self.add_key(frame, value);
+        if straight {
+            self.keys[i.saturating_sub(1)].ease = Ease::Linear;
+        }
         if let Some((a, p)) = shape {
             let t = time_at(p.map(|p| p.0), (frame - self.keys[a].frame) as f32);
             let mid = |p: (f32, f32), q: (f32, f32)| (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t);
@@ -252,15 +417,14 @@ impl Curve {
     pub fn remove_key(&mut self, frame: i32) -> Option<Key> {
         let key = self.keys.remove(self.find(frame).ok()?);
         if self.keys.is_empty() {
-            self.value = key.value;
+            *self = Curve::new(key.value);
         }
         Some(key)
     }
 
     /// Takes all keys away, keeping what is there at `frame`.
     pub fn clear_keys(&mut self, frame: i32) {
-        self.value = self.at(frame as f32);
-        self.keys.clear();
+        *self = Curve::new(self.at(frame as f32));
     }
 
     /// Moves keys in time and value. They replace those they land on.
@@ -268,6 +432,27 @@ impl Curve {
         let moved: Vec<Key> = self.keys.iter().filter(|k| frames.contains(&k.frame)).copied().collect();
         self.keys.retain(|k| !frames.contains(&k.frame));
         moved.into_iter().for_each(|k| self.insert(Key { frame: k.frame + by, value: k.value + more, ..k }));
+    }
+
+    /// Copies keys to elsewhere in time and value.
+    pub fn copy_keys(&mut self, frames: &[i32], by: i32, more: f32) {
+        let list: Vec<Key> = self.keys.iter().filter(|k| frames.contains(&k.frame)).copied().collect();
+        list.into_iter().for_each(|k| self.insert(Key { frame: k.frame + by, value: k.value + more, ..k }));
+    }
+
+    /// Spreads keys out or brings them together around a moment and a value,
+    /// with their handles. Returns where they are then.
+    pub fn scale_keys(&mut self, frames: &[i32], about: (f32, f32), by: (f32, f32)) -> Vec<i32> {
+        let (mut list, rest): (Vec<Key>, Vec<Key>) = self.keys.iter().partition(|k| frames.contains(&k.frame));
+        self.keys = rest;
+        for k in &mut list {
+            k.frame = (about.0 + (k.frame as f32 - about.0) * by.0).round() as i32;
+            k.value = about.1 + (k.value - about.1) * by.1;
+            let far = |h: Option<(f32, f32)>| h.map(|h| (h.0 * by.0, h.1 * by.1));
+            (k.left, k.right) = (far(k.left), far(k.right));
+        }
+        list.iter().for_each(|k| self.insert(*k));
+        list.iter().map(|k| k.frame).collect()
     }
 
     /// Chooses how a key goes on to the next one.
@@ -282,8 +467,12 @@ impl Curve {
         }
     }
 
-    /// Whether the handles of a key point in opposite directions.
+    /// Whether the handles of a key turn together: those that point in opposite
+    /// directions, unless it was said that they are free.
     pub fn joined(&self, i: usize) -> bool {
+        if self.keys[i].grip != Grip::Joined {
+            return false;
+        }
         match (self.handle(i, Side::Left), self.handle(i, Side::Right)) {
             (Some(l), Some(r)) => {
                 let cross = l.0 * r.1 - l.1 * r.0;
@@ -305,6 +494,7 @@ impl Curve {
         let other = if side == Side::Left { Side::Right } else { Side::Left };
         let across = self.handle(i, other).filter(|_| join && self.curved(i, other));
         self.loosen(first);
+        self.settle(i);
         let to = if side == Side::Left { (to.0.min(0.0), to.1) } else { (to.0.max(0.0), to.1) };
         let k = &mut self.keys[i];
         *(if side == Side::Left { &mut k.left } else { &mut k.right }) = Some(to);
@@ -337,23 +527,58 @@ impl Curve {
         (self.keys[i].right, self.keys[i + 1].left) = (right, left);
     }
 
-    /// Lets the curve run smoothly through a key by itself again.
-    pub fn free_handles(&mut self, frame: i32) {
-        if let Ok(i) = self.find(frame) {
-            (self.keys[i].left, self.keys[i].right) = (None, None);
+    /// Keeps all handles of a key where they are now.
+    fn fix_handles(&mut self, i: usize) {
+        self.settle(i);
+        let of = |side| self.handle(i, side).filter(|_| self.curved(i, side));
+        let (left, right) = (of(Side::Left), of(Side::Right));
+        (self.keys[i].left, self.keys[i].right) = (left, right);
+    }
+
+    /// Keeps handles that find their way by themselves where they are now.
+    fn settle(&mut self, i: usize) {
+        if self.keys[i].grip == Grip::Straight {
+            let (left, right) = (self.handle(i, Side::Left), self.handle(i, Side::Right));
+            self.keys[i] = Key { left, right, grip: Grip::Free, ..self.keys[i] };
         }
     }
 
-    /// Makes the curve level at a key, so that it comes to rest there.
-    pub fn flatten_handles(&mut self, frame: i32) {
-        let Ok(i) = self.find(frame) else { return };
-        for (side, first) in [(Side::Left, i.checked_sub(1)), (Side::Right, Some(i))] {
-            let Some(a) = first.filter(|a| a + 1 < self.keys.len()) else { continue };
-            self.loosen(a);
-            let reach = self.handle(i, side).map_or(0.0, |h| h.0);
-            let k = &mut self.keys[i];
-            *(if side == Side::Left { &mut k.left } else { &mut k.right }) = Some((reach, 0.0));
+    /// What kind of handles a key has.
+    pub fn handles(&self, i: usize) -> Handles {
+        let k = &self.keys[i];
+        match () {
+            _ if k.grip == Grip::Straight => Handles::Straight,
+            _ if !self.joined(i) => Handles::Free,
+            _ if k.left.or(k.right).is_none() => Handles::Auto,
+            _ if [k.left, k.right].into_iter().flatten().all(|h| h.1 == 0.0) => Handles::Level,
+            _ => Handles::Joined,
         }
+    }
+
+    /// Chooses the kind of handles at a key. Ready-made easings next to it
+    /// become curves for that, but where the value holds, it goes on holding.
+    pub fn set_handles(&mut self, frame: i32, to: Handles) {
+        let Ok(i) = self.find(frame) else { return };
+        for a in [i.checked_sub(1), Some(i)].into_iter().flatten() {
+            if a + 1 < self.keys.len() && self.keys[a].ease != Ease::Hold {
+                self.loosen(a);
+            }
+        }
+        let (left, right) = (self.handle(i, Side::Left), self.handle(i, Side::Right));
+        let bare = Key { left: None, right: None, grip: Grip::Joined, ..self.keys[i] };
+        let along = |h: Option<(f32, f32)>, slope: f32| h.map(|h| (h.0, h.0 * slope));
+        self.keys[i] = match to {
+            Handles::Auto => bare,
+            Handles::Straight => Key { grip: Grip::Straight, ..bare },
+            Handles::Free => Key { left, right, grip: Grip::Free, ..bare },
+            Handles::Level => Key { left: along(left, 0.0), right: along(right, 0.0), ..bare },
+            Handles::Joined => {
+                let steep: Vec<f32> =
+                    [left, right].into_iter().flatten().filter(|h| h.0 != 0.0).map(|h| h.1 / h.0).collect();
+                let slope = steep.iter().sum::<f32>() / steep.len().max(1) as f32;
+                Key { left: along(left, slope), right: along(right, slope), ..bare }
+            }
+        };
     }
 
     pub fn shift(&mut self, by: i32) {
@@ -540,9 +765,14 @@ impl Motion {
         for c in Channel::ALL {
             let curve = self.curve_mut(c);
             if c != Channel::Opacity || curve.is_keyed() || curve.value != 1.0 {
-                curve.add_key(frame, pose.get(c));
+                curve.key_seen(frame, pose.get(c));
             }
         }
+    }
+
+    /// Whether anything goes on before the first or after the last key.
+    pub fn runs_on(&self) -> bool {
+        self.any(&Channel::ALL, |_, k| k.is_keyed() && (k.before, k.after) != (Beyond::Hold, Beyond::Hold))
     }
 
     pub fn has_key(&self, frame: i32) -> bool {
@@ -747,19 +977,96 @@ mod tests {
 
     #[test]
     fn a_split_keeps_the_shape() {
-        for ease in Ease::ALL {
+        for ease in Ease::ALL.into_iter().filter(|e| !e.is_new()) {
             let mut c = curve(&[(0, 0.0), (24, 300.0), (40, 100.0)]);
             c.set_ease(0, ease);
             c.set_handle(24, Side::Left, (-15.0, -10.0), true);
             c.set_ease(0, ease);
             let before: Vec<f32> = (0..400).map(|f| c.at(f as f32 / 10.0)).collect();
             assert!(c.split(7) && c.split(31) && !c.split(7));
+            // Next to a key that has found its way by itself so far.
+            let mut own = curve(&[(0, 0.0), (10, 50.0), (24, 300.0), (40, 320.0)]);
+            own.set_ease(24, ease);
+            let was: Vec<f32> = (0..400).map(|f| own.at(f as f32 / 10.0)).collect();
+            assert!(own.split(15) && own.split(27));
+            assert!(was.iter().enumerate().all(|(i, v)| (own.at(i as f32 / 10.0) - v).abs() < 0.15), "{ease:?}");
             assert_eq!(c.keys().len(), 5);
             for (i, v) in before.iter().enumerate() {
                 let now = c.at(i as f32 / 10.0);
                 assert!((now - v).abs() < 0.15, "{ease:?} at {}: {now} instead of {v}", i as f32 / 10.0);
             }
         }
+    }
+
+    #[test]
+    fn it_goes_on_beyond_its_keys() {
+        let mut c = curve(&[(10, 0.0), (14, 100.0), (20, 40.0)]);
+        let inside: Vec<f32> = (10..=20).map(|f| c.at(f as f32)).collect();
+        (c.before, c.after) = (Beyond::Mirror, Beyond::Cycle);
+        for (i, v) in inside.iter().enumerate() {
+            let f = i as f32;
+            let want = (*v, if i == 0 { 40.0 } else { *v }, *v, *v);
+            assert_eq!((c.at(10.0 + f), c.at(30.0 + f), c.at(10.0 - f), c.at(-10.0 + f)), want, "{i}");
+        }
+        (c.before, c.after) = (Beyond::Offset, Beyond::Offset);
+        assert_eq!((c.at(20.0), c.at(30.0), c.at(34.0), c.at(0.0), c.at(-6.0)), (40.0, 80.0, 180.0, -40.0, 20.0));
+        // One key alone has nothing to repeat.
+        let mut one = curve(&[(5, 3.0)]);
+        (one.before, one.after) = (Beyond::Cycle, Beyond::Straight);
+        assert_eq!((one.at(-9.0), one.at(99.0)), (3.0, 3.0));
+
+        // Turning on and on, at an even speed.
+        let mut c = curve(&[(0, 0.0), (12, 360.0)]);
+        assert!(c.at(1.0) < 10.0);
+        c.after = Beyond::Offset;
+        assert!((0..60).all(|f| close(c.at(f as f32), f as f32 * 30.0)));
+        c.after = Beyond::Straight;
+        assert!(c.at(1.0) < 10.0 && close(c.at(24.0) - c.at(12.0), 360.0));
+        for (ease, steep) in [(Ease::Linear, 1.0), (Ease::Out, 0.0), (Ease::In, 2.0), (Ease::Hold, 0.0)] {
+            c.set_ease(0, ease);
+            assert!(close(c.at(13.0), 360.0 + 30.0 * steep), "{ease:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_loop_goes_where_it_is_seen_from() {
+        let mut c = curve(&[(0, 0.0), (10, 100.0)]);
+        c.after = Beyond::Offset;
+        c.set(24, 230.0);
+        assert_eq!((c.at(4.0), c.at(24.0), c.home(24), c.home(7)), (30.0, 230.0, 4, 7));
+        let before: Vec<f32> = (0..50).map(|f| c.at(f as f32)).collect();
+        assert!(c.split(37) && c.key_at(7).is_some() && !c.split(47));
+        assert!((0..50).all(|f| close(c.at(f as f32), before[f])));
+        // And on a straight way out it stays on the line.
+        let mut c = curve(&[(0, 0.0), (10, 100.0)]);
+        (c.before, c.after) = (Beyond::Straight, Beyond::Straight);
+        let before: Vec<f32> = (-20..40).map(|f| c.at(f as f32)).collect();
+        assert!(c.split(20) && c.split(-5));
+        assert!((-20..40).all(|f| close(c.at(f as f32), before[(f + 20) as usize])));
+    }
+
+    #[test]
+    fn every_kind_of_handle() {
+        let new = || curve(&[(0, 0.0), (10, 100.0), (20, 110.0)]);
+        for h in Handles::ALL {
+            let mut c = new();
+            c.set_handles(10, h);
+            assert_eq!(c.handles(1), h);
+        }
+        let mut c = new();
+        c.set_handles(10, Handles::Straight);
+        assert!(close(c.handle(1, Side::Left).unwrap().1, -100.0 / 3.0));
+        c.move_keys(&[20], 0, 20.0);
+        assert!(close(c.handle(1, Side::Right).unwrap().1, 10.0), "it still points there");
+        c.set_handle(10, Side::Right, (3.0, 0.0), c.joined(1));
+        assert_eq!((c.handles(1), c.handle(1, Side::Left).map(|h| h.1.round())), (Handles::Free, Some(-33.0)));
+        c.set_handles(10, Handles::Joined);
+        assert!(c.joined(1) && close(c.handle(1, Side::Left).unwrap().1, -50.0 / 3.0));
+        // What holds goes on holding.
+        c.set_ease(10, Ease::Hold);
+        c.set_ease(0, Ease::Linear);
+        c.set_handles(10, Handles::Level);
+        assert_eq!((c.keys()[0].ease, c.keys()[1].ease), (Ease::Smooth, Ease::Hold));
     }
 
     #[test]
@@ -777,12 +1084,12 @@ mod tests {
         c.set_handle(10, Side::Left, (-500.0, 0.0), false);
         let v: Vec<f32> = (0..=100).map(|f| c.at(f as f32 / 10.0)).collect();
         assert!(v.iter().all(|v| (-0.1..=100.1).contains(v)));
-        c.free_handles(10);
+        c.set_handles(10, Handles::Auto);
         assert_eq!(c, curve(&[(0, 0.0), (10, 100.0), (20, 200.0)]));
-        c.flatten_handles(10);
+        c.set_handles(10, Handles::Level);
         assert!(c.at(11.0) - c.at(10.0) < 4.0 && c.joined(1));
         // A ready-made easing becomes a curve when it is taken hold of.
-        c.free_handles(10);
+        c.set_handles(10, Handles::Auto);
         c.set_ease(0, Ease::In);
         let was = c.at(5.0);
         let h = c.handle(0, Side::Right).unwrap();
@@ -800,6 +1107,11 @@ mod tests {
         );
         c.move_keys(&[15], 5, 0.0);
         assert_eq!(c.keys().len(), 2, "it replaces the one that was there");
+        let mut twice = c.clone();
+        assert_eq!(twice.scale_keys(&[5, 20], (5.0, 1.0), (2.0, 0.5)), [5, 35]);
+        assert_eq!((twice.at(5.0), twice.at(35.0)), (1.0, 51.0));
+        twice.copy_keys(&[35], 10, 9.0);
+        assert_eq!((twice.keys().len(), twice.at(45.0)), (3, 60.0));
         c.remove_key(5);
         c.remove_key(20);
         assert_eq!(c, Curve::new(101.0));

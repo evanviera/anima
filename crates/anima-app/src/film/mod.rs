@@ -26,7 +26,7 @@ use crate::keys::Keymap;
 use crate::theme::Icon;
 use crate::{panels, prefs};
 use anima_core::export::Progress;
-use anima_core::film::{movie, Cut, Edge, Place, Source, Strip, Track};
+use anima_core::film::{movie, Cut, Edge, Place, Source, Strip, Track, Use};
 use anima_core::sound::Mix;
 use anima_core::Project;
 use serde::{Deserialize, Serialize};
@@ -68,7 +68,7 @@ impl Tool {
     /// What to do with it, in a few words.
     fn hint(self) -> &'static str {
         match self {
-            Tool::Select => "Drag clips to move them, their edges to trim. Ctrl makes room, Alt copies",
+            Tool::Select => "Drag clips to move them, their edges to trim. Ctrl makes room, Alt on the way copies",
             Tool::After => "Click to select everything from here on. Shift: only on this track",
             Tool::Ripple => "Drag an edge: everything after it moves along",
             Tool::Roll => "Drag a cut: one clip gets longer, the other shorter",
@@ -78,7 +78,7 @@ impl Tool {
             Tool::Slide => "Drag a clip: its neighbours make room",
             Tool::Punch => "Draw a frame on the picture: the clip zooms to it",
             Tool::Hand => "Drag to move the timeline",
-            Tool::Zoom => "Click to zoom in, Alt to zoom out, or drag across a part",
+            Tool::Zoom => "Click to zoom in, Alt + click to zoom out, or drag across a part",
         }
     }
 }
@@ -393,6 +393,19 @@ impl App {
         let (cut, id) = (self.project.cut()?, self.shot().id);
         let from = self.film.drawn.and_then(|id| cut.strip(id)).filter(|s| s.source == Source::Shot(id));
         from.or_else(|| cut.first_of(id)).filter(|s| s.shift().is_some()).cloned()
+    }
+
+    /// The parts of the shot that is drawn on that the film uses, unless that
+    /// is simply all of it. The clip one came from is the first.
+    pub fn used_in_film(&self) -> Vec<Use> {
+        let Some(cut) = self.project.cut() else { return Vec::new() };
+        let (shot, mut uses) = (self.shot(), cut.uses(self.shot().id));
+        let all = shot.range();
+        if uses.iter().all(|u| u.range == all) {
+            return Vec::new();
+        }
+        uses.sort_by_key(|u| Some(u.strip) != self.film.drawn);
+        uses
     }
 
     /// The topmost shot that is seen at a frame of the film: the clip, the

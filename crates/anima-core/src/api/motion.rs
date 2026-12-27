@@ -4,7 +4,7 @@ use super::look::layer as told;
 use super::*;
 use crate::bake::Baking;
 use crate::keyed::Ease;
-use crate::motion::{self, Channel, Motion};
+use crate::motion::{self, Beyond, Channel, Motion};
 
 /// What a channel is called here, and what 1 of it is there.
 const CHANNELS: [(&str, Channel, f32); 6] = [
@@ -82,6 +82,18 @@ pub fn tools() -> Vec<Tool> {
                                     "additionalProperties": false,
                                 },
                             },
+                            "before": {
+                                "type": "string",
+                                "enum": names(&Beyond::ALL, Beyond::label),
+                                "description": "How it goes on before the first key of every value",
+                            },
+                            "after": {
+                                "type": "string",
+                                "enum": names(&Beyond::ALL, Beyond::label),
+                                "description": "How it goes on after the last key. For a loop the last key should be \
+                                                like the first one. Cycle and add up is for what gets further with \
+                                                every round, such as a turning wheel",
+                            },
                         },
                         "required": ["layer"],
                         "additionalProperties": false,
@@ -145,6 +157,17 @@ pub(super) fn describe(m: &Motion) -> Option<Value> {
     if !keys.is_empty() {
         out["keys"] = keys.into();
     }
+    for (name, of) in [("before", (|c| c.before) as fn(&motion::Curve) -> Beyond), ("after", |c| c.after)] {
+        let used: Vec<Beyond> = Channel::ALL.map(|c| m.curve(c)).into_iter().filter(|c| c.is_keyed()).map(of).collect();
+        match used.first() {
+            Some(b) if used.iter().all(|o| o == b) && *b != Beyond::Hold => out[name] = json!(b.label()),
+            Some(b) if used.iter().any(|o| o != b) => {
+                let each = CHANNELS.iter().filter(|c| m.curve(c.1).is_keyed());
+                out[name] = each.map(|c| (c.0.to_owned(), json!(of(m.curve(c.1)).label()))).collect();
+            }
+            _ => {}
+        }
+    }
     if bent {
         out["note"] = json!("The user has bent the curves between some keys by hand.");
     }
@@ -170,6 +193,8 @@ struct Move {
     remove_keys: Option<Vec<Frame>>,
     place: Option<Values>,
     keys: Option<Vec<KeyAt>>,
+    before: Option<String>,
+    after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +291,18 @@ fn apply(m: &mut Motion, a: Move) -> Result<(), String> {
             let ease = by_name(Ease::ALL.iter().map(|e| e.label()), &e, "easing").map(|i| Ease::ALL[i])?;
             m.set_ease(frame, ease);
         }
+    }
+    let beyond = |name: &Option<String>, what| match name {
+        Some(n) => by_name(Beyond::ALL.iter().map(|b| b.label()), n, what).map(|i| Some(Beyond::ALL[i])),
+        None => Ok(None),
+    };
+    let (before, after) = (beyond(&a.before, "way to go on before")?, beyond(&a.after, "way to go on after")?);
+    if before.or(after).is_some() && !m.is_keyed() {
+        return Err("It needs keys before it can go on from them".into());
+    }
+    for c in Channel::ALL.into_iter().filter(|c| m.curve(*c).is_keyed()).collect::<Vec<_>>() {
+        let c = m.curve_mut(c);
+        (c.before, c.after) = (before.unwrap_or(c.before), after.unwrap_or(c.after));
     }
     Ok(())
 }

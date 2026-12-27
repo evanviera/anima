@@ -3,7 +3,9 @@
 
 use crate::app::{App, Form, Tool};
 use crate::film::{self, Do};
+use crate::graph;
 use crate::keys::{self, Keymap};
+use crate::nodes;
 use anima_core::{Mark, StrokeMode};
 use egui::{Key, KeyboardShortcut, Modifiers};
 
@@ -145,6 +147,10 @@ pub enum Cmd {
     ClearMotion,
     BakeMotion,
 
+    /// All that belongs to the view under the pointer.
+    FrameAll,
+    /// Only what is selected there.
+    FrameSelected,
     FitView,
     ActualSize,
     ZoomIn,
@@ -164,6 +170,10 @@ pub enum Cmd {
     EditMode,
     /// Something that is done to the film.
     Film(Do),
+    /// Something for the graph while the pointer is over it.
+    Curve(graph::Act),
+    /// The same for the compositor.
+    Node(nodes::Act),
 
     // These work while the key is held down.
     Flip,
@@ -191,6 +201,18 @@ pub enum Place {
     Draw,
     Edit,
     Both,
+    /// With the pointer over the graph.
+    Graph,
+    /// With the pointer over the compositor.
+    Nodes,
+}
+
+impl Place {
+    /// Places whose keys come before those of the rest of the program, so that
+    /// they can mean something else there.
+    pub fn is_apart(self) -> bool {
+        !matches!(self, Place::Draw | Place::Both)
+    }
 }
 
 const fn k(m: Modifiers, key: Key) -> KeyboardShortcut {
@@ -298,8 +320,8 @@ pub const TABLE: &[Section] = &[
             (SelectForward, "Select one more drawing to the right", &[k(S, Key::ArrowRight)]),
             (PrevFrame, "Previous frame", &[k(N, Key::ArrowLeft)]),
             (NextFrame, "Next frame", &[k(N, Key::ArrowRight)]),
-            (FirstFrame, "First frame", &[k(N, Key::Home)]),
-            (LastFrame, "Last frame", &[k(N, Key::End)]),
+            (FirstFrame, "First frame", &[k(C, Key::Home)]),
+            (LastFrame, "Last frame", &[k(N, Key::End), k(C, Key::End)]),
             (Play, "Play / stop", &[k(N, Key::P), k(S, Key::Space)]),
             (PreviewAround, "Play the drawings around this one", &[k(N, Key::W)]),
             (OnionSkin, "Light table (onion skin)", &[k(N, Key::O)]),
@@ -379,6 +401,8 @@ pub const TABLE: &[Section] = &[
     (
         "View",
         &[
+            (FrameAll, "Show all of what is under the pointer", &[k(N, Key::Home)]),
+            (FrameSelected, "Show what is selected there", &[k(N, keys::PAD_POINT), k(S, Key::Home)]),
             (FitView, "Fit in window", &[k(C, Key::Num0)]),
             (ActualSize, "Actual pixels", &[k(C, Key::Num1)]),
             (ZoomIn, "Zoom in", &[k(C, Key::Equals), k(C, Key::Plus)]),
@@ -461,8 +485,8 @@ pub const TABLE: &[Section] = &[
             (Film(Do::Forward5), "Five frames on", &[k(S, Key::ArrowRight)]),
             (Film(Do::PrevCut), "Previous cut", &[k(N, Key::ArrowUp)]),
             (Film(Do::NextCut), "Next cut", &[k(N, Key::ArrowDown)]),
-            (Film(Do::Start), "Start", &[k(N, Key::Home)]),
-            (Film(Do::End), "End", &[k(N, Key::End)]),
+            (Film(Do::Start), "Start", &[k(C, Key::Home)]),
+            (Film(Do::End), "End", &[k(N, Key::End), k(C, Key::End)]),
             (Film(Do::MarkIn), "Mark in", &[k(N, Key::I)]),
             (Film(Do::MarkOut), "Mark out", &[k(N, Key::O)]),
             (Film(Do::MarkClip), "Mark in and out around the clip", &[k(N, Key::X)]),
@@ -491,6 +515,43 @@ pub const TABLE: &[Section] = &[
             (Film(Do::ZoomIn), "Zoom in", &[k(N, Key::Equals), k(N, Key::Plus)]),
             (Film(Do::ZoomOut), "Zoom out", &[k(N, Key::Minus)]),
             (Film(Do::ZoomFit), "Show the whole film", &[k(N, Key::Backslash)]),
+        ],
+    ),
+    (
+        GRAPH,
+        &[
+            (Curve(graph::Act::Interpolation), "How it goes on to the next key…", &[k(N, Key::T)]),
+            (Curve(graph::Act::Handles), "Kind of handles…", &[k(N, Key::V)]),
+            (Curve(graph::Act::Beyond), "Before the first and after the last key…", &[k(S, Key::E)]),
+            (Curve(graph::Act::Move), "Move keys (X or Y: only that way)", &[k(N, Key::G)]),
+            (Curve(graph::Act::Scale), "Scale keys (X or Y: only that way)", &[k(N, Key::S)]),
+            (Curve(graph::Act::Duplicate), "Duplicate keys and move them", &[k(S, Key::D)]),
+            (Curve(graph::Act::Add), "Add keys at the playhead", &[k(N, Key::I)]),
+            (Curve(graph::Act::Delete), "Delete keys", &[k(N, Key::X), k(N, Key::Delete), k(N, Key::Backspace)]),
+            (Curve(graph::Act::Box), "Select with a box", &[k(N, Key::B)]),
+            (Curve(graph::Act::All), "Select all keys, or none", &[k(N, Key::A), k(C, Key::A)]),
+            (Curve(graph::Act::Nothing), "Select nothing", &[k(A, Key::A)]),
+            (Curve(graph::Act::Invert), "Select the other keys instead", &[k(C, Key::I)]),
+            (Curve(graph::Act::Earlier), "Select all keys up to the playhead", &[k(N, Key::OpenBracket)]),
+            (Curve(graph::Act::Later), "Select all keys from the playhead on", &[k(N, Key::CloseBracket)]),
+            (Curve(graph::Act::Hide), "Hide curves", &[k(N, Key::H)]),
+            (Curve(graph::Act::HideOthers), "Hide the other curves", &[k(S, Key::H)]),
+            (Curve(graph::Act::ShowAll), "Show all curves again", &[k(A, Key::H)]),
+        ],
+    ),
+    (
+        NODES,
+        &[
+            (Node(nodes::Act::Add), "Add a node…", &[k(S, Key::A)]),
+            (Node(nodes::Act::Move), "Move nodes", &[k(N, Key::G)]),
+            (Node(nodes::Act::Duplicate), "Duplicate nodes", &[k(S, Key::D)]),
+            (Node(nodes::Act::Delete), "Delete nodes", &[k(N, Key::X), k(N, Key::Delete), k(N, Key::Backspace)]),
+            (Node(nodes::Act::Mute), "Switch nodes on / off", &[k(N, Key::M)]),
+            (Node(nodes::Act::Fold), "Fold nodes", &[k(N, Key::H)]),
+            (Node(nodes::Act::Rename), "Rename a node", &[k(N, Key::F2)]),
+            (Node(nodes::Act::Frame), "Put a frame around nodes", &[k(C, Key::J)]),
+            (Node(nodes::Act::All), "Select all nodes, or none", &[k(N, Key::A), k(C, Key::A)]),
+            (Node(nodes::Act::Nothing), "Select nothing", &[k(A, Key::A)]),
         ],
     ),
     (
@@ -528,6 +589,10 @@ pub const TABLE: &[Section] = &[
 /// The tools of Edit mode.
 pub const CUTTING: &str = "Cutting tools";
 
+/// With the pointer over one of these.
+pub const GRAPH: &str = "Graph";
+pub const NODES: &str = "Compositor";
+
 /// Sections without a menu: the first needs a key, the second is in the
 /// options of the tools.
 pub const HELD: &str = "Hold the key";
@@ -558,8 +623,11 @@ impl Cmd {
     pub fn place(self) -> Place {
         match self {
             Film(_) => Place::Edit,
+            Curve(_) => Place::Graph,
+            Node(_) => Place::Nodes,
             New | Open | Save | SaveAs | Export | ImportTvpaint | ProjectSettings | Quit => Place::Both,
             Undo | Redo | Cut | Copy | Paste | SelectAll | Deselect | Cancel => Place::Both,
+            FrameAll | FrameSelected => Place::Both,
             HidePanels | FullScreen | Shortcuts | ConnectAi | Update | EditMode => Place::Both,
             _ => Place::Draw,
         }
@@ -567,7 +635,7 @@ impl Cmd {
 
     /// Whether it can be one of several that run after each other.
     pub fn can_chain(self) -> bool {
-        !self.is_held() && self.place() != Place::Edit && !matches!(self, Chain(_) | Confirm | Quit | EditMode)
+        !self.is_held() && !self.place().is_apart() && !matches!(self, Chain(_) | Confirm | Quit | EditMode)
     }
 
     /// Empty for those that people made themselves: see [`App::label`].
@@ -579,11 +647,24 @@ impl Cmd {
         Keymap::get(ctx).main(self).map_or(String::new(), |k| keys::shown(&k, ctx))
     }
 
+    /// The key, for use in a sentence. The name of the command if it has none.
+    pub fn key_or_name(self, ctx: &egui::Context) -> String {
+        match self.shortcut(ctx) {
+            s if s.is_empty() => format!("“{}”", self.label()),
+            s => s,
+        }
+    }
+
     /// Label plus shortcut, for tooltips.
     pub fn tip(self, ctx: &egui::Context) -> String {
+        self.explain(self.label(), ctx)
+    }
+
+    /// Some other text plus shortcut.
+    pub fn explain(self, text: &str, ctx: &egui::Context) -> String {
         match self.shortcut(ctx) {
-            s if s.is_empty() => self.label().to_owned(),
-            s => format!("{}  ({s})", self.label()),
+            s if s.is_empty() => text.to_owned(),
+            s => format!("{text}  ({s})"),
         }
     }
 

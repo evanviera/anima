@@ -520,3 +520,30 @@ fn files_are_kept_once() {
     assert!(new != old && p.media.len() == 5 && p.movies().len() == 1);
     assert!(p.film().strips().any(|(_, s)| s.source == new) && !p.film().strips().any(|(_, s)| s.source == old));
 }
+
+#[test]
+fn what_the_film_uses_of_a_shot() {
+    let (p, mut c, ids) = film(&[20, 10]);
+    let shot = p.shots[0].id;
+    let uses = |c: &Cut| c.uses(shot).into_iter().map(|u| (u.range, u.seen)).collect::<Vec<_>>();
+    assert_eq!(uses(&c), [(0..20, 0..20)]);
+    c.trim(&p, ids[0], Edge::Start, 3, Trim::Ripple);
+    c.trim(&p, ids[0], Edge::End, -5, Trim::Ripple);
+    assert_eq!(uses(&c), [(3..15, 3..15)]);
+    // Two frames of the dissolve come after its out point.
+    c.strip_mut(ids[1]).unwrap().dissolve = 4;
+    assert_eq!(uses(&c), [(3..15, 3..17)]);
+    c.strip_mut(ids[1]).unwrap().dissolve = 0;
+    // Backwards, twice as fast, and standing still.
+    let s = c.strip_mut(ids[0]).unwrap();
+    (s.from, s.speed, s.len) = (15.0, -1.0, 12);
+    assert_eq!(uses(&c), [(3..15, 3..15)]);
+    let s = c.strip_mut(ids[0]).unwrap();
+    (s.from, s.speed, s.len) = (4.0, 2.0, 5);
+    assert_eq!(uses(&c), [(4..13, 4..13)]);
+    c.strip_mut(ids[0]).unwrap().speed = 0.0;
+    assert_eq!(uses(&c), [(4..5, 4..5)]);
+    // Nobody sees it.
+    c.strip_mut(ids[0]).unwrap().on = false;
+    assert!(uses(&c).is_empty());
+}

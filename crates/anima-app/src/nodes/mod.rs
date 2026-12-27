@@ -8,14 +8,30 @@ mod values;
 
 use crate::app::App;
 use crate::canvas::View;
-use crate::commands::Cmd;
+use crate::commands::{Cmd, Place};
 use crate::files::{Pick, PickKind, PICTURES};
+use crate::keys::Keymap;
 use crate::theme::{self, Icon};
 use anima_core::comp::{Backdrop, Family, File, Kind, Link, Look, Node, Spec, Value, SPECS};
 use egui::{pos2, vec2, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use graph::{End, Gesture};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// What the keyboard does to nodes while the pointer is over them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Act {
+    Add,
+    Move,
+    Duplicate,
+    Delete,
+    Mute,
+    Fold,
+    Rename,
+    Frame,
+    All,
+    Nothing,
+}
 
 /// The list of nodes to add.
 pub struct Menu {
@@ -46,7 +62,6 @@ pub struct Nodes {
     area: Rect,
     /// The pointer is over the surface, so the keys are meant for it.
     pub hovered: bool,
-    panning: bool,
     gesture: Option<Gesture>,
     drag_id: u64,
     /// The press that is going on has selected something.
@@ -73,7 +88,6 @@ impl Default for Nodes {
             zoom: 1.0,
             area: Rect::NOTHING,
             hovered: false,
-            panning: false,
             gesture: None,
             drag_id: 0,
             fresh: false,
@@ -291,7 +305,7 @@ impl App {
                     true
                 }
                 egui::Event::Key { key, pressed: true, repeat, modifiers: m, .. } => {
-                    self.node_key(*key, *m, at, *repeat)
+                    self.node_key(ctx, *key, *m, *repeat)
                 }
                 _ => false,
             };
@@ -302,40 +316,59 @@ impl App {
         ctx.input_mut(|i| i.events = rest);
     }
 
-    fn node_key(&mut self, key: Key, m: egui::Modifiers, at: Pos2, repeat: bool) -> bool {
-        let plain = m.is_none();
-        let shift = m.shift && !m.command && !m.alt;
-        match key {
-            Key::Escape if self.nodes.gesture.is_some() => {
-                if let Some(Gesture::Move { moved: true, .. }) = self.nodes.gesture.take() {
-                    self.run(Cmd::Undo, &self.files.ctx.clone());
-                }
-            }
-            _ if repeat => return false,
-            Key::A if shift => self.nodes.menu = Some(Menu::new(at, None)),
-            Key::A if plain => {
-                let Some(l) = self.look() else { return true };
+    fn node_key(&mut self, ctx: &egui::Context, key: Key, m: egui::Modifiers, repeat: bool) -> bool {
+        if key == Key::Escape && self.nodes.gesture.is_some() {
+            self.stop_moving_nodes(ctx);
+            return true;
+        }
+        if repeat {
+            return false;
+        }
+        match Keymap::get(ctx).find_in(Place::Nodes, key, m) {
+            Some(Cmd::Node(act)) => self.node_act(ctx, act),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Puts nodes back that are on their way.
+    fn stop_moving_nodes(&mut self, ctx: &egui::Context) {
+        if let Some(Gesture::Move { moved: true, .. }) = self.nodes.gesture.take() {
+            self.run(Cmd::Undo, ctx);
+        }
+    }
+
+    pub fn node_act(&mut self, ctx: &egui::Context, act: Act) {
+        let pointer = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(self.nodes.area.center());
+        let at = self.in_graph(pointer);
+        match act {
+            Act::Add => self.nodes.menu = Some(Menu::new(at, None)),
+            Act::All => {
+                let Some(l) = self.look() else { return };
                 let all: Vec<u64> = l.nodes.iter().map(|n| n.id).chain(l.backdrops.iter().map(|b| b.id)).collect();
                 self.nodes.selected = if self.nodes.selected.len() == all.len() { Vec::new() } else { all };
             }
-            Key::X | Key::Delete | Key::Backspace if plain => self.delete_nodes(false),
-            Key::M if plain => self.switch_nodes("Mute nodes", |n| &mut n.muted),
-            Key::H if plain => self.switch_nodes("Fold nodes", |n| &mut n.folded),
-            Key::G if plain => self.grab_nodes(at, true, false),
-            Key::D if shift => self.duplicate_nodes(),
-            Key::F2 if plain => {
-                let Some(id) = self.nodes.selected.first().copied() else { return true };
+            Act::Nothing => self.nodes.selected.clear(),
+            Act::Delete => self.delete_nodes(false),
+            Act::Mute => self.switch_nodes("Mute nodes", |n| &mut n.muted),
+            Act::Fold => self.switch_nodes("Fold nodes", |n| &mut n.folded),
+            Act::Move => self.grab_nodes(at, true, false),
+            Act::Duplicate => self.duplicate_nodes(),
+            Act::Rename => {
+                let Some(id) = self.nodes.selected.first().copied() else { return };
                 let name = self.look().and_then(|l| {
                     let frame = l.backdrops.iter().find(|b| b.id == id).map(|b| b.name.clone());
                     l.node(id).map(|n| n.title().to_owned()).or(frame)
                 });
                 self.nodes.rename = name.map(|n| (id, n, true));
             }
-            Key::J if m.command && !m.shift && !m.alt => self.add_frame(at),
-            Key::Home if plain => self.fit_nodes(&[]),
-            _ => return false,
+            Act::Frame => self.add_frame(at),
         }
-        true
+    }
+
+    pub fn frame_nodes(&mut self, only_selected: bool) {
+        let picked = if only_selected { self.nodes.selected.clone() } else { Vec::new() };
+        self.fit_nodes(&picked);
     }
 
     fn pick_node_pictures(&mut self, id: u64) {

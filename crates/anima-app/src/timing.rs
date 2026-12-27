@@ -395,7 +395,7 @@ pub fn exposure_field(app: &mut App, ui: &mut Ui) {
     let range = range.filter(|_| free || app.several());
     let digits = n.to_string().len();
     let field = egui::DragValue::new(&mut n).range(1..=9_999).speed(0.1).prefix("× ").update_while_editing(false);
-    let tip = format!("Exposure of this drawing, or of the selected ones  ({})", Cmd::SetExposure.shortcut(ui.ctx()));
+    let tip = Cmd::SetExposure.explain("Exposure of this drawing, or of the selected ones", ui.ctx());
     let r = ui.add_enabled_ui(range.is_some(), |ui| ui.add_sized([46.0, 22.0], field)).inner.on_hover_text(tip);
     if std::mem::take(&mut app.timeline.type_exposure) {
         r.request_focus();

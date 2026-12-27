@@ -2,9 +2,9 @@
 
 use super::{from_timecode, timecode, Do, Speed, Tool};
 use crate::app::App;
-use crate::camera::ease_list;
 use crate::commands::Cmd;
 use crate::dialogs::{self, Outcome};
+use crate::graph::ease_choices;
 use crate::keyrows::diamond;
 use crate::theme::{self, Icon};
 use anima_core::camera::{untouched, Pose};
@@ -177,7 +177,7 @@ fn keyed_percent(
         row(ui, "", |ui| {
             let ease = key.ease;
             ui.menu_button(ease.label(), |ui| {
-                if let Some(e) = ease_list(ui, ease) {
+                if let Some(e) = ease_choices(ui, ease.into(), false) {
                     app.edit_selected("Easing", 0, |s| of(s).set_ease(n, e));
                     ui.close();
                 }
@@ -511,7 +511,7 @@ fn film(app: &mut App, ui: &mut Ui) {
         }
     });
     section(ui, "Good to know");
-    let key = |c: Cmd| c.shortcut(ui.ctx());
+    let key = |c: Cmd| c.key_or_name(ui.ctx());
     let draw = key(Cmd::EditMode);
     for t in [
         format!("Double-click a clip to draw on its shot. {draw} brings you back here."),
@@ -522,7 +522,8 @@ fn film(app: &mut App, ui: &mut Ui) {
             key(Cmd::Film(Do::Halt)),
             key(Cmd::Film(Do::Forward))
         ),
-        "Ctrl makes room for what you drop. Alt takes only one of two linked clips, or a copy.".to_owned(),
+        "Ctrl makes room for what you drop. Alt, pressed on the way, takes a copy or only one of two linked clips."
+            .to_owned(),
     ] {
         ui.add(egui::Label::new(egui::RichText::new(t).color(theme::DIM)).wrap());
     }

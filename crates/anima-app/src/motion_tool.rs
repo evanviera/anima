@@ -2,15 +2,15 @@
 //! the commands about its keys. The curves are in `graph.rs`.
 
 use crate::app::{App, Tool};
-use crate::camera::ease_list;
 use crate::commands::{self, Cmd};
 use crate::dialogs::{self, Dialog, Outcome};
+use crate::graph::ease_choices;
 use crate::theme::{self, Icon};
 use crate::timing::plural;
 use crate::transform_tool::{self, Placement, Rig};
 use anima_core::geom::{Affine, IRect};
 use anima_core::keyed::Ease;
-use anima_core::motion::{self, Channel, Motion, Pose};
+use anima_core::motion::{self, Beyond, Channel, Curve, Motion, Pose};
 use anima_core::Baking;
 use egui::{pos2, Color32, CursorIcon, Painter, Pos2, Shape, Stroke, Ui};
 use std::cell::RefCell;
@@ -231,7 +231,13 @@ impl App {
             let m = motion::around(&s.layers, *one, f.max(0) as u32).unwrap_or(Affine::IDENTITY);
             (f, m.apply(p.0, p.1), keys.binary_search(&f).is_ok())
         };
-        let out: Vec<_> = ((*a).max(0)..=(*b).min(end)).map(spot).collect();
+        // It may be on its way for longer than from the first key to the last.
+        let goes_on = |of: fn(&Curve) -> Beyond| {
+            [Channel::X, Channel::Y].into_iter().any(|c| of(l.motion.curve(c)) != Beyond::Hold)
+        };
+        let from = if goes_on(|c| c.before) { 0 } else { (*a).max(0) };
+        let to = if goes_on(|c| c.after) { end } else { (*b).min(end) };
+        let out: Vec<_> = (from..=to).map(spot).collect();
         let far = |p: &(i32, (f32, f32), bool)| (p.1 .0 - out[0].1 .0).hypot(p.1 .1 - out[0].1 .1) > 0.5;
         if out.iter().any(far) {
             out
@@ -404,6 +410,38 @@ impl App {
             [one] => self.shot().layers[*one].name.clone(),
             list => format!("{} layers", list.len()),
         }
+    }
+
+    /// Curves of the selected layers that have keys.
+    fn moving_curves(&self) -> impl Iterator<Item = &Curve> {
+        let motions = self.movers().into_iter().map(|i| &self.shot().layers[i].motion);
+        motions.flat_map(|m| Channel::ALL.into_iter().map(|c| m.curve(c))).filter(|c| c.is_keyed())
+    }
+
+    /// Whether anything moves before the first key, and after the last one.
+    pub fn motion_goes_on(&self) -> (bool, bool) {
+        let any = |of: fn(&Curve) -> Beyond| self.moving_curves().any(|c| of(c) != Beyond::Hold);
+        (any(|c| c.before), any(|c| c.after))
+    }
+
+    /// What comes before or after the keys of the selected layers. None if
+    /// that differs.
+    pub fn motion_beyond(&self, after: bool) -> Option<Beyond> {
+        let mut all = self.moving_curves().map(|c| if after { c.after } else { c.before });
+        let first = all.next()?;
+        all.all(|b| b == first).then_some(first)
+    }
+
+    pub fn set_motion_beyond(&mut self, after: bool, to: Beyond) {
+        let label = if after { "After the last key" } else { "Before the first key" };
+        self.edit_motion(label, 0, &self.movers(), |_, m| {
+            for c in Channel::ALL {
+                let curve = m.curve_mut(c);
+                if curve.is_keyed() {
+                    *(if after { &mut curve.after } else { &mut curve.before }) = to;
+                }
+            }
+        });
     }
 
     /// How the selected layers go on from their keys at a frame. None if they
@@ -584,7 +622,7 @@ pub fn key_buttons(app: &mut App, ui: &mut Ui) {
     egui::ComboBox::from_id_salt("motion-ease")
         .width(116.0)
         .selected_text(same.map_or("Different", |e| e.label()))
-        .show_ui(ui, |ui| new = ease_list(ui, same))
+        .show_ui(ui, |ui| new = ease_choices(ui, same, false))
         .response
         .on_hover_text("How the layer goes from this key to the next. The graph has more to say about it.");
     if let Some(e) = new {

@@ -7,6 +7,7 @@
 use crate::doc::{Project, MAX_FRAME};
 use crate::film::{Cut, Source, Strip, Track};
 use std::io::{Cursor, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -217,14 +218,16 @@ struct Part {
 /// How loud a part is over time.
 #[derive(Clone)]
 struct Curve {
-    /// Points per second. The first is at the `from` of the part.
+    /// When the first point is.
+    from: f64,
+    /// Points per second.
     rate: f64,
     points: Arc<[f32]>,
 }
 
 impl Curve {
-    fn at(&self, seconds: f64) -> f32 {
-        let pos = (seconds * self.rate).clamp(0.0, (self.points.len() - 1) as f64);
+    fn at(&self, time: f64) -> f32 {
+        let pos = ((time - self.from) * self.rate).clamp(0.0, (self.points.len() - 1) as f64);
         let i = pos as usize;
         let (a, b) = (self.points[i], self.points[(i + 1).min(self.points.len() - 1)]);
         a + (b - a) * (pos - i as f64) as f32
@@ -278,7 +281,7 @@ impl Mix {
         let to = out.map_or(s.end(), |d| d.0 + d.1);
         let curve = (s.volume.is_keyed() || s.fade != [0; 2] || into.is_some() || out.is_some()).then(|| {
             let points = (from..=to).map(|f| level(s, f, into, out)).collect();
-            Curve { rate: fps, points }
+            Curve { from: from as f64 / fps, rate: fps, points }
         });
         let gain = gain * if curve.is_some() { 1.0 } else { s.volume.value };
         let mut add = |clip: &Arc<Clip>, begin: f64, gain: f32| {
@@ -323,8 +326,9 @@ impl Mix {
     }
 
     /// What the sound tracks of the film have to say while a shot is drawn
-    /// that `place` shows.
-    fn add_film(&mut self, p: &Project, cut: &Cut, place: &Strip) {
+    /// that `place` shows. The frame 0 of that shot is at `zero` seconds, and
+    /// only what is within `heard` counts.
+    fn add_film(&mut self, p: &Project, cut: &Cut, place: &Strip, zero: f64, heard: Range<f64>) {
         let mut m = Mix::default();
         for t in cut.active(false) {
             // The sounds of the shot itself are there already.
@@ -332,10 +336,15 @@ impl Mix {
             (0..t.strips.len()).filter(|i| !own(i)).for_each(|i| m.add_strip(p, t, i, t.volume));
         }
         let Some(shift) = place.shift() else { return };
-        let shift = shift / p.fps.max(1.0) as f64;
+        let shift = shift / p.fps.max(1.0) as f64 + zero;
         for mut part in m.parts {
-            (part.at, part.from, part.to) = (part.at + shift, part.from + shift, part.to + shift);
-            self.parts.push(part);
+            part.at += shift;
+            part.from = (part.from + shift).max(heard.start);
+            part.to = (part.to + shift).min(heard.end);
+            part.curve.iter_mut().for_each(|c| c.from += shift);
+            if part.from < part.to {
+                self.parts.push(part);
+            }
         }
     }
 
@@ -348,20 +357,29 @@ impl Mix {
         let offset = s.range().start as i64 - p.shot_start(shot) as i64;
         m.add(&p.sounds, fps, offset, f64::MIN, f64::MAX);
         if let (Some(cut), Some(place)) = (p.cut(), place) {
-            m.add_film(p, cut, place);
+            m.add_film(p, cut, place, 0.0, f64::MIN..f64::MAX);
         }
         m
     }
 
-    /// The whole project as it plays. The first frame that plays is at 0
-    /// seconds.
-    pub fn project(p: &Project) -> Mix {
+    /// The whole project as it plays, shot after shot. The first frame that
+    /// plays is at 0 seconds. With `film`, every shot comes with what the sound
+    /// tracks of the film have there: where `seen` shows it, or else where it
+    /// comes first.
+    pub fn project(p: &Project, film: bool, seen: Option<&Strip>) -> Mix {
         let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
         let mut start = 0;
         for s in &p.shots {
             let r = s.range();
             let end = start + r.len() as i64;
-            m.add(&s.sounds, fps, start - r.start as i64, start as f64 / fps, end as f64 / fps);
+            let (from, to) = (start as f64 / fps, end as f64 / fps);
+            m.add(&s.sounds, fps, start - r.start as i64, from, to);
+            if let Some(cut) = p.cut().filter(|_| film) {
+                let seen = seen.filter(|o| o.source == Source::Shot(s.id));
+                if let Some(place) = seen.or_else(|| cut.first_of(s.id).map(|s| &**s)) {
+                    m.add_film(p, cut, place, from - r.start as f64 / fps, from..to);
+                }
+            }
             start = end;
         }
         m.add(&p.sounds, fps, 0, 0.0, start as f64 / fps);
@@ -397,7 +415,7 @@ impl Mix {
             for i in first..last {
                 let now = time + i as f64 * step;
                 let pos = (p.begin + (now - p.at) * p.speed) * audio.rate as f64;
-                let gain = p.curve.as_ref().map_or(gain, |c| gain * c.at(now - p.from));
+                let gain = p.curve.as_ref().map_or(gain, |c| gain * c.at(now));
                 let base = pos.floor();
                 let (t, i0) = ((pos - base) as f32, base as i64);
                 let near = [at(i0 - 1), at(i0), at(i0 + 1), at(i0 + 2)];
@@ -498,7 +516,7 @@ mod tests {
         let own = Mix::shot(&p, 1, None);
         assert!(!loud(&own, 0.9) && loud(&own, 1.1) && !loud(&own, 1.6));
         // In the project that is 2 s + (24 - 12) frames.
-        let all = Mix::project(&p);
+        let all = Mix::project(&p, true, None);
         assert!(!loud(&all, 2.4) && loud(&all, 2.6) && !loud(&all, 3.1));
         // A sound of the project that starts 1.5 s in and lasts for 1 s.
         p.shot_mut(1).sounds.clear();
@@ -508,7 +526,7 @@ mod tests {
         let second = Mix::shot(&p, 1, None);
         assert!(loud(&second, 0.6) && loud(&second, 0.9) && !loud(&second, 1.1), "2.0 s is frame 12 of the shot");
         p.sounds[0].muted = true;
-        assert!(Mix::project(&p).is_empty());
+        assert!(Mix::project(&p, true, None).is_empty());
     }
 
     /// The highest value in a short moment of a mix.
@@ -590,6 +608,38 @@ mod tests {
         let own = film(&p, 1);
         assert!(!loud(&own, 0.4) && loud(&own, 0.6) && !loud(&own, 1.1), "the drawings are where they were");
         assert!(!loud(&film(&p, 0), 0.5));
+    }
+
+    #[test]
+    fn playing_everything_has_the_sound_of_the_film() {
+        let mut p = Project::new("p", 10, 10, 24.0);
+        let layer = |n| Arc::new(Layer::with_instances("a", 0, vec![crate::doc::Instance::blank(n)]));
+        p.shot_mut(0).layers = vec![layer(24)];
+        let mut two = Shot::new("two");
+        two.layers = vec![layer(48)];
+        two.marks = Some((12, 47));
+        p.shots.push(Arc::new(two));
+        let cut = p.film_mut();
+        // Music under all of the film, silent for its first half second and
+        // getting louder until then.
+        let mut s = Strip::new(Source::Sound(tone(48_000, 4.0, 300.0)), 12, 48);
+        s.fade = [24, 0];
+        cut.place(vec![(crate::film::Place::audio(0), s)], false);
+        let (film, all) = (Mix::film(&p, &p.film()), Mix::project(&p, true, None));
+        for ms in [100, 400, 600, 900, 990, 1010, 1300, 2000, 2400] {
+            let (a, b) = (level_at(&film, ms as f64 / 1000.0), level_at(&all, ms as f64 / 1000.0));
+            assert!((a - b).abs() < 1e-3, "{ms}: {a} {b}");
+        }
+        assert!(loud(&all, 0.9) && loud(&all, 1.5) && !loud(&all, 0.4));
+        assert!(Mix::project(&p, false, None).is_empty(), "switched off");
+        // The second shot comes twice, the second time without any music.
+        let id = p.shots[1].id;
+        let cut = p.film_mut();
+        let again = Strip::new(Source::Shot(id), 200, 36);
+        cut.place(vec![(crate::film::Place::video(0), again)], false);
+        let place = cut.video[0].strips.iter().find(|s| s.start == 200).unwrap().clone();
+        let there = Mix::project(&p, true, Some(&place));
+        assert!(loud(&there, 0.9) && !loud(&there, 1.5) && loud(&Mix::project(&p, true, None), 1.5));
     }
 
     #[test]

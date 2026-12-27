@@ -594,6 +594,10 @@ impl Look {
     pub fn remove_keys(&mut self, nodes: &[u64], frame: i32) {
         self.values_mut(nodes).for_each(|v| v.remove_key(frame));
     }
+    /// Whether a key eases in a way that older versions do not know.
+    pub(crate) fn has_new_easing(&self) -> bool {
+        self.values(&[]).any(|v| v.key_frames().iter().any(|f| v.ease_at(*f).is_some_and(Ease::is_new)))
+    }
     pub fn ease_at(&self, nodes: &[u64], frame: i32) -> Option<Ease> {
         self.values(nodes).find_map(|v| v.ease_at(frame))
     }

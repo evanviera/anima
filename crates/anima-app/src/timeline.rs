@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::commands::{self, Cmd};
+use crate::glide::{self, closer, Step, View};
 use crate::layers::Picked;
 use crate::light_table;
 use crate::sounds::{self, Place};
@@ -71,6 +72,8 @@ pub struct Timeline {
     /// Pixels.
     pub scroll: Vec2,
     pub cell: f32,
+    /// Frames it is on the way to show, from side to side.
+    pub goal: Option<(f32, f32)>,
     /// Selected drawings of the current layer, if more than the current one.
     pub range: Option<RangeInclusive<usize>>,
     /// Layers that are selected as well.
@@ -97,6 +100,7 @@ impl Default for Timeline {
         Timeline {
             scroll: Vec2::ZERO,
             cell: 20.0,
+            goal: None,
             range: None,
             picked: Picked::default(),
             type_exposure: false,
@@ -154,6 +158,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui,
         |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            app.glide.around(View::Timeline, ui.max_rect());
             transport(app, ui);
             if app.prefs.show_shots {
                 shots(app, ui);
@@ -170,7 +175,9 @@ fn transport(app: &mut App, ui: &mut Ui) {
     bar.show(ui, |ui| {
         ui.horizontal(|ui| {
             // What there is no room for in a narrow window.
-            let (wide, tiny) = (ui.available_width() > 1270.0, ui.available_width() < 1070.0);
+            let used = app.used_in_film();
+            let room = ui.available_width() - if used.is_empty() { 0.0 } else { 90.0 };
+            let (wide, tiny) = (room > 1270.0, room < 1070.0);
             ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
             commands::icon(app, ui, Cmd::FirstFrame, Icon::First, 24.0);
             commands::icon(app, ui, Cmd::PrevDrawing, Icon::Prev, 24.0);
@@ -192,6 +199,20 @@ fn transport(app: &mut App, ui: &mut Ui) {
             let secs = len as f32 / app.project.fps;
             let more = if tiny { String::new() } else { format!("   {secs:.1} s   {} fps", app.project.fps) };
             ui.label(egui::RichText::new(format!("/ {len}{more}")).color(theme::DIM));
+            if !used.is_empty() {
+                ui.add_space(6.0);
+                let f = app.cursor.frame;
+                let (text, color) = match used.iter().find(|u| u.seen.contains(&f)) {
+                    Some(u) => (format!("Film {}–{}", u.range.start + 1, u.range.end), theme::USED),
+                    None => ("Not in the film".to_owned(), theme::DANGER),
+                };
+                let all: Vec<_> = used.iter().map(|u| format!("{}–{}", u.range.start + 1, u.range.end)).collect();
+                let tip = format!(
+                    "The film uses the frames {} of this shot. The rest is still here. Trim the clip in Edit to change it.",
+                    all.join(" and ")
+                );
+                ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
+            }
             separator(ui);
 
             commands::icon(app, ui, Cmd::NewDrawing, Icon::Plus, 24.0);
@@ -217,9 +238,9 @@ fn transport(app: &mut App, ui: &mut Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !tiny {
                     let zoom =
-                        egui::Slider::new(&mut app.timeline.cell, 3.0..=90.0).logarithmic(true).show_value(false);
+                        egui::Slider::new(&mut app.timeline.cell, CELL.0..=CELL.1).logarithmic(true).show_value(false);
                     ui.spacing_mut().slider_width = 80.0;
-                    ui.add(zoom).on_hover_text("Timeline zoom (Ctrl + wheel)");
+                    ui.add(zoom).on_hover_text("Timeline zoom");
                     ui.add_space(6.0);
                 }
                 ui.toggle_value(&mut app.prefs.show_shots, "Shots").on_hover_text("Show the shots of this project");
@@ -480,6 +501,15 @@ fn tracks(app: &mut App, ui: &mut Ui) {
 fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
     let hovered = ui.rect_contains_pointer(area) && !egui::Popup::is_any_open(ui.ctx());
     let t = &mut app.timeline;
+    t.go_to_goal(ui, body);
+    match app.glide.step(View::Timeline, area) {
+        Some(Step::Pan(by)) => {
+            t.goal = None;
+            t.scroll -= by;
+        }
+        Some(Step::Zoom(from, by)) => zoom_cells(t, body, from.x, closer(by.x + by.y)),
+        None => {}
+    }
     if hovered {
         let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or(body.center());
         for e in ui.input(|i| i.events.clone()) {
@@ -489,6 +519,7 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
                 }
                 continue;
             };
+            t.goal = None;
             let k = if unit == egui::MouseWheelUnit::Point { 1.0 } else { 40.0 };
             if modifiers.command {
                 zoom_cells(t, body, pointer.x, (delta.y * k * 0.004).exp());
@@ -521,29 +552,24 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
     t.scroll.x = t.scroll.x.max(0.0);
 }
 
+/// How wide a frame can be.
+pub const CELL: (f32, f32) = (0.2, 120.0);
+
 pub fn zoom_cells(t: &mut Timeline, body: Rect, at: f32, factor: f32) {
     let f = (at - body.left() + t.scroll.x) / t.cell;
-    t.cell = (t.cell * factor).clamp(3.0, 90.0);
+    t.goal = None;
+    t.cell = (t.cell * factor).clamp(CELL.0, CELL.1);
     t.scroll.x = f * t.cell - (at - body.left());
 }
 
 fn scrollbar(app: &mut App, ui: &mut Ui, g: &Grid) {
-    let total = (app.shot().len() as f32 + 24.0) * g.cell;
-    let view = g.rect.width();
-    if total <= view && g.scroll.x <= 0.0 {
-        return;
-    }
-    let total = total.max(g.scroll.x + view);
-    let track = Rect::from_min_max(pos2(g.rect.left(), g.rect.bottom() - 9.0), g.rect.max);
-    let k = track.width() / total;
-    let w = (view * k).max(24.0);
-    let x = track.left() + g.scroll.x * k;
-    let r = ui.interact(track, Id::unique("timeline-scroll"), Sense::click_and_drag());
-    let color = if r.hovered() || r.dragged() { theme::DIM } else { theme::HOVER };
-    let thumb = Rect::from_min_size(pos2(x, track.top() + 2.0), vec2(w, 5.0));
-    ui.painter().rect_filled(thumb, 3.0, color);
-    if r.dragged() {
-        app.timeline.scroll.x = (g.scroll.x + r.drag_delta().x / k).max(0.0);
+    let (width, t) = (g.rect.width(), &mut app.timeline);
+    let seen = t.scroll.x / t.cell..(t.scroll.x + width) / t.cell;
+    let total = app.project.shots[app.cursor.shot].len() as f32 + 24.0;
+    if let Some(s) = glide::bar(ui, Id::unique("timeline-scroll"), g.rect, seen, total) {
+        t.goal = None;
+        t.cell = (width / (s.to - s.from)).clamp(CELL.0, CELL.1);
+        t.scroll.x = if s.left { s.to * t.cell - width } else { s.from * t.cell }.max(0.0);
     }
 }
 
@@ -556,6 +582,13 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
     let marks = shot.marks;
     let played = Rect::from_x_y_ranges(g.x(range.start as f32)..=g.x(range.end as f32), rect.y_range());
     p.rect_filled(played, 0.0, Color32::from_rgb(38, 40, 44));
+    let used = app.used_in_film();
+    for u in &used {
+        let band =
+            |r: &std::ops::Range<u32>| Rect::from_x_y_ranges(g.x(r.start as f32)..=g.x(r.end as f32), rect.y_range());
+        p.rect_filled(band(&u.seen), 0.0, theme::USED.gamma_multiply(0.12));
+        p.rect_filled(band(&u.range), 0.0, theme::USED.gamma_multiply(0.2));
+    }
 
     let step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].into_iter().find(|s| *s as f32 * g.cell >= 34.0);
     let step = step.unwrap_or(2000);
@@ -585,6 +618,17 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
             if ui.input(|i| i.pointer.press_origin()).is_some_and(|o| (o.x - x - dir * 4.0).abs() < 7.0) {
                 flag = Some(which);
             }
+        }
+    }
+
+    // What the film uses, between two brackets.
+    for (i, u) in used.iter().enumerate().rev() {
+        let c = if i == 0 { theme::USED } else { theme::USED.gamma_multiply(0.6) };
+        let (a, b) = (g.x(u.range.start as f32), g.x(u.range.end as f32));
+        p.rect_filled(Rect::from_x_y_ranges(a..=b, rect.bottom() - 3.0..=rect.bottom()), 0.0, c);
+        for (x, dir) in [(a, 1.0), (b, -1.0)] {
+            p.rect_filled(Rect::from_two_pos(pos2(x, rect.top()), pos2(x + dir * 2.5, rect.bottom())), 0.0, c);
+            p.rect_filled(Rect::from_two_pos(pos2(x, rect.top()), pos2(x + dir * 7.0, rect.top() + 2.5)), 0.0, c);
         }
     }
 
@@ -623,7 +667,42 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
         for c in [Cmd::MarkIn, Cmd::MarkOut, Cmd::ClearMarks, Cmd::SplitShot] {
             commands::item(app, ui, c);
         }
+        if let Some(u) = used.iter().find(|u| u.range.contains(&frame)).or(used.first()) {
+            let tip = "Playing the shot then plays only what the film uses";
+            if ui.button("In and out as in the film").on_hover_text(tip).clicked() {
+                let marks = Some((u.range.start, u.range.end - 1));
+                app.edit_shot("In and out as in the film", |s, _| s.marks = marks);
+            }
+        }
     });
+}
+
+/// Darkens the frames that the film does not use, and marks where it begins
+/// and ends.
+pub fn paint_used(app: &App, p: &egui::Painter, rect: Rect, x: impl Fn(f32) -> f32) {
+    let used = app.used_in_film();
+    let mut seen: Vec<_> = used.iter().map(|u| u.seen.clone()).collect();
+    seen.sort_by_key(|r| r.start);
+    let dark = |from: f32, to: f32| {
+        let (from, to) = (from.max(rect.left()), to.min(rect.right()));
+        if from < to {
+            p.rect_filled(Rect::from_x_y_ranges(from..=to, rect.y_range()), 0.0, Color32::from_black_alpha(125));
+        }
+    };
+    let mut at = f32::NEG_INFINITY;
+    for r in &seen {
+        dark(at, x(r.start as f32));
+        at = at.max(x(r.end as f32));
+    }
+    if !seen.is_empty() {
+        dark(at, f32::INFINITY);
+    }
+    for (i, u) in used.iter().enumerate() {
+        let c = theme::USED.gamma_multiply(if i == 0 { 0.9 } else { 0.45 });
+        for f in [u.range.start, u.range.end] {
+            p.vline(x(f as f32), rect.y_range(), Stroke::new(1.5, c));
+        }
+    }
 }
 
 pub fn scrub_to(app: &mut App, frame: u32) {
@@ -741,6 +820,7 @@ fn paint_tracks(app: &mut App, ui: &Ui, g: &Grid) {
     p.rect_filled(Rect::from_x_y_ranges(g.rect.left()..=g.x(range.start as f32), y), 0.0, shade);
     p.rect_filled(Rect::from_x_y_ranges(g.x(range.end as f32)..=g.rect.right(), y), 0.0, shade);
     p.vline(g.x(range.end as f32), y, Stroke::new(1.0, theme::HOVER));
+    paint_used(app, &p, g.rect, |f| g.x(f));
     let x = g.x(app.cursor.frame as f32);
     p.rect_filled(Rect::from_x_y_ranges(x..=x + g.cell.max(1.5), y), 0.0, theme::ACCENT.gamma_multiply(0.13));
     p.vline(x, y, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)));

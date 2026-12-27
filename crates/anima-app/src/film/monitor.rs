@@ -5,7 +5,7 @@
 
 use super::{from_timecode, timecode, Do, Tool};
 use crate::app::App;
-use crate::camera::ease_list;
+use crate::graph::ease_choices;
 use crate::theme::{self, Icon};
 use anima_core::camera::{untouched, Camera, Pose};
 use anima_core::comp::Memo;
@@ -1055,7 +1055,7 @@ fn punch_options(app: &mut App, ui: &mut Ui, r: Rect) {
     if push {
         let ease = s.view.key_at(0).map_or(Default::default(), |k| k.ease);
         ui.menu_button(ease.label(), |ui| {
-            if let Some(e) = ease_list(ui, ease) {
+            if let Some(e) = ease_choices(ui, ease.into(), false) {
                 app.edit_strip("Easing", 0, s.id, |s| s.view.set_ease(0, e));
                 ui.close();
             }

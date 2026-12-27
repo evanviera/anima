@@ -3,6 +3,7 @@
 
 use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
+use crate::graph::ease_choices;
 use crate::theme::{self, Icon};
 use anima_core::camera::{self, Pose};
 use anima_core::geom::{Affine, IRect};
@@ -226,18 +227,6 @@ impl App {
     }
 }
 
-/// Choices for how the camera, or a value, gets to its next key.
-pub fn ease_list(ui: &mut Ui, now: impl Into<Option<Ease>>) -> Option<Ease> {
-    let (now, mut out) = (now.into(), None);
-    for e in Ease::ALL {
-        if ui.selectable_label(now == Some(e), e.label()).clicked() {
-            out = Some(e);
-            ui.close();
-        }
-    }
-    out
-}
-
 pub fn options(app: &mut App, ui: &mut Ui) {
     let old = app.pose();
     let mut pose = old;
@@ -273,7 +262,7 @@ pub fn options(app: &mut App, ui: &mut Ui) {
         egui::ComboBox::from_id_salt("ease")
             .width(130.0)
             .selected_text(now.label())
-            .show_ui(ui, |ui| new = ease_list(ui, now))
+            .show_ui(ui, |ui| new = ease_choices(ui, Some(now), false))
             .response
             .on_hover_text("How the camera goes from this key to the next");
         if let Some(e) = new {

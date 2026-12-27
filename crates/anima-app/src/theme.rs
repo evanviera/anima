@@ -14,6 +14,8 @@ pub const DIM: Color32 = Color32::from_rgb(137, 141, 149);
 pub const ACCENT: Color32 = Color32::from_rgb(245, 166, 60);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(98, 73, 39);
 pub const DANGER: Color32 = Color32::from_rgb(232, 98, 84);
+/// What the film uses of a shot.
+pub const USED: Color32 = Color32::from_rgb(120, 170, 255);
 
 /// Layer label colours; index 0 is "none".
 pub const TAGS: [Color32; 9] = [

@@ -274,7 +274,7 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
             let place = film.first_of(p.shots[i].id).map(|s| &**s);
             (Mix::shot(p, i, place), p.shots[i].range().start as f64 / p.fps as f64)
         }
-        Range::Project => (Mix::project(p), 0.0),
+        Range::Project => (Mix::project(p, true, None), 0.0),
         Range::Film => (Mix::film(p, &p.film()), p.film().range().start as f64 / p.fps as f64),
     };
     let sound = (!mix.is_empty()).then(|| Temporary(path.with_extension("sound.tmp.wav")));
