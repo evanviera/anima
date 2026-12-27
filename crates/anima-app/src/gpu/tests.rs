@@ -27,10 +27,14 @@ impl Rig {
         self.read(enc, &canvas)
     }
 
+    fn drop_picture(&mut self, c: &CanvasCallback) {
+        self.gpu.prepare(&self.device, &self.queue, c);
+    }
+
     /// What is on screen, `size` pixels large.
     fn screen(&mut self, c: &CanvasCallback, size: (u32, u32)) -> Vec<[u8; 4]> {
+        self.gpu.prepare(&self.device, &self.queue, c);
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.gpu.prepare(&self.device, &self.queue, &mut enc, c);
         let to = texture(&self.device, "screen", size);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -363,6 +367,24 @@ fn new_paint_shows_on_an_older_finished_picture() {
     }
     // The next finished picture has it.
     assert_eq!(rig.screen(&show(&p, None), size)[at(140, 100)], [128, 128, 128, 255]);
+}
+
+/// While nobody can see the window, egui drops the picture that it was making.
+#[test]
+fn a_dropped_picture_is_not_missing_later() {
+    let size = (300, 200);
+    let mut p = project(BlendMode::Normal, Some([255; 3]));
+    let v = view(&p, &anima_core::geom::Affine::IDENTITY, 1.0, size);
+    let show = |p: &Project| CanvasCallback { job: job(p), film: None, view: v, finished: None };
+    let mut seen = rig!(64 << 20);
+    let mut hidden = rig!(64 << 20);
+    for step in 0..2 {
+        hidden.drop_picture(&show(&p));
+        let (a, b) = (hidden.screen(&show(&p), size), seen.screen(&show(&p), size));
+        assert!(a == b, "step {step}");
+        let red = Image::from_pixels(IRect::new(130, 90, 150, 110), &[[200, 0, 0, 255]; 400]);
+        p.shot_mut(0).layers.push(Arc::new(Layer::with_instances("new", 0, vec![Instance::new(Arc::new(red), 1)])));
+    }
 }
 
 #[test]

@@ -25,6 +25,7 @@ use crate::swap::{self, Swap};
 use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
+use crate::update::Updates;
 use crate::{canvas, dialogs, panels, presets, timeline};
 use anima_core::camera;
 use anima_core::history::Cursor;
@@ -220,6 +221,7 @@ pub struct App {
     /// Edit mode.
     pub film: film::Film,
     pub ai: Ai,
+    pub updates: Updates,
 
     pub files: Files,
     pub dialog: Option<Dialog>,
@@ -287,6 +289,7 @@ impl App {
             speaker: Speaker::default(),
             film: film::Film::default(),
             ai: Ai::default(),
+            updates: Updates::default(),
             files,
             dialog: None,
             hide_panels: false,
@@ -801,6 +804,7 @@ impl App {
             // See `run_editing`.
             Cmd::Film(_) => {}
             Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts(Default::default())),
+            Cmd::Update => self.show_updates(),
             Cmd::ConnectAi => self.dialog = Some(Dialog::ConnectAi(Setup::new())),
 
             Cmd::Undo => {
@@ -1193,6 +1197,12 @@ impl eframe::App for App {
         // Neither has to wait until somebody looks at the window again.
         self.finish_jobs(ctx);
         self.serve_ai(ctx);
+        #[cfg(target_os = "macos")]
+        if crate::quit::asked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1225,6 +1235,7 @@ impl eframe::App for App {
         self.show_toasts(&ctx, area);
         self.take_dropped_files(&ctx);
         self.autosave(&ctx);
+        self.keep_up_to_date(&ctx);
         self.open_picker(frame);
 
         if ctx.input(|i| i.pointer.any_released()) {
@@ -1240,13 +1251,17 @@ impl eframe::App for App {
         }
         self.update_title(&ctx);
         self.report_sound_errors();
+        #[cfg(target_os = "macos")]
+        crate::quit::unsaved(self.dirty() && !self.closing);
     }
 
     fn on_exit(&mut self) {
         self.ai = Ai::default();
+        self.prefs.updates.trouble = self.updates.install().err();
         self.prefs.save();
         self.library.save();
-        self.files.forget_recovery();
+        self.leave_recovery();
+        self.updates.open_again(self.path.as_deref());
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {

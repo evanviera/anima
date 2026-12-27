@@ -1,6 +1,7 @@
 #!/bin/bash
 # Signs Anima.app with a Developer ID, has it notarized by Apple, and puts it
-# into a disk image: scripts/sign-macos.sh Anima.zip FOLDER
+# into a disk image, and into a zip file for updates:
+# scripts/sign-macos.sh Anima.zip FOLDER
 #
 # Takes the names of the GitHub secrets from the environment. With
 # WITHOUT_NOTARIZING=1 it stops short of asking Apple, to try out the rest.
@@ -87,6 +88,9 @@ if $notarize; then
   xcrun stapler staple "$app"
   spctl --assess --type execute --verbose=2 "$app"
 fi
+
+echo "== The update"
+ditto -c -k --keepParent "$app" "$out/Anima-$version-macOS-update.zip"
 
 echo "== The disk image"
 dmg=$out/Anima-$version-macOS.dmg

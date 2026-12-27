@@ -159,9 +159,14 @@ impl Files {
 
     /// Runs `work` on another thread; what it returns runs on this one.
     pub fn background(&self, work: impl FnOnce() -> Done + Send + 'static) {
+        self.aside(move || workers().install(work));
+    }
+
+    /// The same for something that mostly waits.
+    pub fn aside(&self, work: impl FnOnce() -> Done + Send + 'static) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(workers().install(work));
+            let _ = tx.send(work());
             ctx.request_repaint();
         });
     }
@@ -293,7 +298,8 @@ impl App {
                 ],
                 then: Box::new(|app, mut paths| app.open_project(paths.remove(0), Vec::new())),
             }),
-            After::Quit => {
+            After::Quit | After::Restart => {
+                self.updates.restart = matches!(after, After::Restart);
                 let ctx = self.files.ctx.clone();
                 self.finish_quit(&ctx);
             }
@@ -707,6 +713,22 @@ impl App {
         });
     }
 
+    /// While closing. Unsaved work at this point is work that nobody was asked
+    /// about, because the system wanted to be quick. It is offered the next time.
+    pub fn leave_recovery(&mut self) {
+        if !self.dirty() {
+            return self.files.forget_recovery();
+        }
+        let kept = match self.files.recovery.take() {
+            Some(r) => Ok(r),
+            None => Recovery::create().map_err(Into::into),
+        };
+        match kept.and_then(|r| r.keep(&self.project)) {
+            Ok(()) => _ = self.files.recovered.take().map(|old| Recovery::delete(&old)),
+            Err(e) => log::error!("unsaved work is lost: {e}"),
+        }
+    }
+
     pub fn open_recovered(&mut self, path: PathBuf) {
         self.files.task("Recovering".into(), None, move || {
             let r = file::load(&path);
@@ -746,6 +768,13 @@ impl Recovery {
         Ok(Recovery { path, journal, lock: Some(lock) })
     }
 
+    /// Leaves the file behind, with this in it, for the next start.
+    fn keep(self, project: &Project) -> Result<(), file::FileError> {
+        let me = std::mem::ManuallyDrop::new(self);
+        let mut journal = me.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        journal.save(project)
+    }
+
     /// Files left behind by instances that did not exit normally.
     pub fn find() -> Vec<PathBuf> {
         let Ok(dir) = std::fs::read_dir(Self::dir()) else { return Vec::new() };
@@ -769,5 +798,25 @@ impl Drop for Recovery {
     fn drop(&mut self) {
         self.lock = None;
         Self::delete(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_recovery_file_outlives_its_owner() {
+        let path = std::env::temp_dir().join(format!("anima-keep-{}.anima", std::process::id()));
+        let recovery = || Recovery {
+            path: path.clone(),
+            journal: Arc::new(Mutex::new(file::Journal::new(path.clone()))),
+            lock: None,
+        };
+        let project = Project::new("Kept", 64, 64, 24.0);
+        recovery().keep(&project).unwrap();
+        assert_eq!(file::load(&path).unwrap().name, "Kept");
+        drop(recovery());
+        assert!(!path.exists());
     }
 }

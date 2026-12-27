@@ -29,6 +29,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
 getrandom = "0.4"
+# For updates: whether they are signed by Anima, and complete.
+ed25519-dalek = { version = "3", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 raw-window-handle = "0.6"
 pollster = "0.4"
 winit = { version = "0.30.13", default-features = false }

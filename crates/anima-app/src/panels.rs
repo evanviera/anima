@@ -88,7 +88,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
 /// The switch between drawing and editing.
 fn modes(app: &mut App, ui: &mut Ui) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
         for (name, on, tip) in
             [("Edit", true, "Cut the film together from the shots"), ("Draw", false, "Draw and animate the shots")]
         {
@@ -108,6 +108,12 @@ fn modes(app: &mut App, ui: &mut Ui) {
             let key = Cmd::EditMode.shortcut(ui.ctx());
             if b.on_hover_text(format!("{tip} ({key})")).clicked() {
                 app.set_editing(on);
+            }
+        }
+        if let Some(news) = app.updates.news() {
+            ui.add_space(gap + 6.0);
+            if ui.button(egui::RichText::new(news).color(theme::ACCENT)).clicked() {
+                app.show_updates();
             }
         }
     });
@@ -130,17 +136,37 @@ fn recent_menu(app: &mut App, ui: &mut Ui) {
 
 pub fn tool_strip(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(5, 6));
-    egui::Panel::left("tools").resizable(false).exact_size(42.0).frame(frame).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        for (tool, icon) in Tool::ALL {
-            commands::icon(app, ui, Cmd::Use(tool), icon, 32.0);
-            if matches!(tool, Tool::Picker | Tool::Lasso) {
+    let (columns, size) = tool_sizes(ui.available_height() - 12.0);
+    let width = 10.0 + columns as f32 * (size + 3.0) - 3.0;
+    egui::Panel::left("tools").resizable(false).exact_size(width).frame(frame).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+        for tools in Tool::ALL.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.set_height(size);
+                for (tool, icon) in tools {
+                    commands::icon(app, ui, Cmd::Use(*tool), *icon, size);
+                }
+            });
+            if columns == 1 && matches!(tools[0].0, Tool::Picker | Tool::Lasso) {
                 ui.add_space(5.0);
             }
         }
         ui.add_space(8.0);
-        swatches(app, ui, 32.0);
+        swatches(app, ui, size);
     });
+}
+
+/// In how many columns the tools have room in this height, and how large.
+fn tool_sizes(height: f32) -> (usize, f32) {
+    let size = |columns| {
+        let rows = Tool::ALL.len().div_ceil(columns) + 1;
+        ((height - 18.0) / rows as f32 - 3.0).floor().clamp(18.0, 32.0)
+    };
+    if size(1) >= 24.0 {
+        (1, size(1))
+    } else {
+        (2, size(2))
+    }
 }
 
 /// Foreground over background, click to swap.
@@ -193,7 +219,8 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 4));
     egui::Panel::top("options").exact_size(32.0).frame(frame).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().slider_width = 90.0;
+            // Shorter where the window is narrow.
+            ui.spacing_mut().slider_width = ((ui.available_width() - 715.0) / 4.0).clamp(30.0, 90.0);
             match app.tool {
                 Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line => brush_options(app, ui),
                 Tool::Shape => shape_options(app, ui),
@@ -767,6 +794,17 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tools_fit_into_any_window() {
+        use super::*;
+        assert_eq!(tool_sizes(600.0), (1, 32.0));
+        for height in 218..900 {
+            let (columns, size) = tool_sizes(height as f32);
+            let rows = Tool::ALL.len().div_ceil(columns) as f32 + 1.0;
+            assert!(rows * (size + 3.0) + 18.0 <= height as f32, "{height}: {columns} columns of {size}");
+        }
+    }
+
     use super::*;
 
     #[test]
