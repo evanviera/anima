@@ -1,16 +1,17 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
-**Real Bezier curves in the graph, for layers and for the camera.** Before, the camera only had ready-made easings.
+**Perspective guides** (`Shift+P`). Click where a corner is, and pull its arms along the edges you have drawn. Or press *Match the drawing* and trace a few edges, and the guide fits itself. Your lines then go along it, while circles and scribbles stay as you draw them. One, two or three points, isometric or squares, one guide for each shot. Rectangles and ellipses can lie on the floor or stand on a side.
 
-- **Constant, Linear and Bezier** are buttons above the curves. Bounce, overshoot and the others are under *Presets*.
-- **Handles are always there** on the curve in hand. Drag their ends to bend it: the longer a handle, the stronger it pulls. `Alt` moves only one side, `Shift` keeps it flat.
-- **Handles can be automatic, aligned, free, vector or flat**, and the key in hand can be set in numbers: frame, value, and length and height of both handles.
-- **Position, zoom and turn of the camera** now have keys of their own.
+**Draw and hold.** Keep the pen still at the end of a rough line, arc, circle, triangle or box, and it becomes a clean one. Slide to make it longer, bigger or to turn it. Afterwards you can switch to another shape, move its points or take your own stroke back.
 
-**How dark it is outside of the camera's frame** is a slider in the corner of the canvas and in the options of the camera tool. All the way up it is black, and nothing out there can be seen.
+**Record a move with the pen** (`Shift+W`). Drag the camera or any layers while the shot plays, and the move is there with the timing of your hand, as a few keys that you can bend. Smooth it afterwards, or record at half speed or slower.
 
-**Playing in Draw keeps to the edit.** Every shot plays from its in to its out, with *Play all* and on its own, and *Play all* leaves out shots that the edit does not use. Turn off *As edited* beside *Play all* to play everything there is.
+**Push lines into place** (`Shift+U`), on all selected layers together. Lines stay sharp.
 
-**A small button after the last drawing** of a layer shows and changes what comes next: nothing, hold, repeat or ping-pong.
+**The same look for several shots.** Select shots with `Ctrl` or `Shift` (`Cmd` on a Mac), and choose a look once in the compositor. *Use in all selected shots* gives them the look of the current one. Selected shots can also be moved, duplicated and deleted together.
 
-Projects in which the curves of the camera were changed cannot be opened in older versions.
+**Palettes** below the colour picker, in all your projects. Make them from a drawing or a picture, and exchange them with Procreate, Photoshop, Illustrator, GIMP and Krita.
+
+**Brushes for storyboards:** eleven, from *Board Pencil* and *Thumbnail Marker* to *Tone Marker*, *Shadow Block* and *Atmosphere*.
+
+Projects with a perspective guide cannot be opened in older versions.
