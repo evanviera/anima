@@ -336,7 +336,7 @@ fn mouse(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     ui.checkbox(&mut app.prefs.pen_pressure, "Use pen pressure");
     ui.checkbox(
-        &mut app.prefs.wheel_resizes,
+        &mut app.prefs.keys.hand.wheel_resizes,
         "The mouse wheel changes the size of the brush (then Ctrl + wheel zooms)",
     );
     let grid = |ui: &mut Ui, name: &str, rows: &[(String, &str)]| {
@@ -351,7 +351,7 @@ fn mouse(app: &mut App, ui: &mut Ui) {
         });
     };
     let hold = |cmd: Cmd| format!("Hold {}, drag", cmd.shortcut(&ctx));
-    let wheel = if app.prefs.wheel_resizes { "Ctrl + wheel" } else { "Wheel" };
+    let wheel = if app.prefs.keys.hand.wheel_resizes { "Ctrl + wheel" } else { "Wheel" };
     grid(
         ui,
         "On the canvas",

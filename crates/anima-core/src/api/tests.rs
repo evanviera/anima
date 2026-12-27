@@ -378,6 +378,13 @@ fn layers_are_animated_with_keys() {
     assert!(fails(&p, "move_layers", one(json!({ "place": { "x": 5 } }))).contains("keys for x"));
     assert!(fails(&p, "move_layers", one(json!({ "keys": [{ "frame": 1, "opacity": 140 }] }))).contains("140"));
     assert!(fails(&p, "move_layers", one(json!({ "keys": [{ "x": 5 }] }))).contains("frame"));
+    assert!(fails(&p, "move_layers", one(json!({ "clear": true, "after": "Cycle" }))).contains("keys"));
+    let looped = run(&mut p, "move_layers", one(json!({ "after": "cycle and add up" })));
+    assert_eq!(looped["changed"][0]["motion"]["after"], "Cycle and add up");
+    assert_eq!((p.shots[0].layers[0].motion.pose(20).x, p.shots[0].layers[0].motion.pose(20).turn), (40.0, 180.0));
+    p.shot_mut(0).layer_mut(0).motion.curve_mut(crate::motion::Channel::Turn).after = Default::default();
+    let said = &see(&p, "get_shot", json!({ "shot": "A" }))["layers"][0]["motion"]["after"];
+    assert_eq!((&said["x"], &said["rotation"]), (&json!("Cycle and add up"), &json!("Hold")));
     run(&mut p, "move_layers", one(json!({ "clear": true, "place": { "x": 5, "opacity": 50 } })));
     let m = &p.shots[0].layers[0].motion;
     assert_eq!((m.is_keyed(), m.pose(3).x, m.opacity(3)), (false, 5.0, 0.5));

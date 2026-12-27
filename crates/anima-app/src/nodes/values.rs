@@ -1,7 +1,7 @@
 //! The values on a node: one row for each, with a diamond for its keys.
 
 use crate::app::App;
-use crate::camera::ease_list;
+use crate::graph::ease_choices;
 use crate::keyrows::diamond;
 use crate::nodes::dropper;
 use crate::theme::{self, Icon};
@@ -338,7 +338,7 @@ fn key(ui: &mut Ui, at: Rect, value: &Value, frame: i32) -> Option<Value> {
     r.context_menu(|ui| {
         if let Some(now) = value.ease_at(frame) {
             ui.weak("To the next key");
-            if let Some(e) = ease_list(ui, now) {
+            if let Some(e) = ease_choices(ui, now.into(), false) {
                 new.set_ease(frame, e);
                 changed = true;
             }

@@ -2,8 +2,8 @@
 //! selected layers, and those of the look.
 
 use crate::app::{App, Tool};
-use crate::camera::ease_list;
 use crate::commands::{self, Cmd};
+use crate::graph::{beyond_choices, ease_choices};
 use crate::theme::{self, Icon};
 use crate::timeline::{scrub_to, Drag, Grid};
 use anima_core::camera::Camera;
@@ -134,6 +134,22 @@ pub fn show(app: &mut App, ui: &mut Ui, g: &Grid, rows: &[Row], area: Rect) {
                 p.hline(x, y, Stroke::new(1.5, theme::ACCENT_DIM));
             }
         }
+        if let (Row::Motion, Some(first), Some(last)) = (row, keys.first(), keys.last()) {
+            // It is on its way there as well.
+            let line = |a: f32, b: f32| {
+                let ends = [pos2(a.max(area.left()), y), pos2(b.min(area.right()), y)];
+                if ends[0].x < ends[1].x {
+                    p.extend(egui::Shape::dashed_line(&ends, Stroke::new(1.5, theme::ACCENT_DIM), 4.0, 4.0));
+                }
+            };
+            let (before, after) = app.motion_goes_on();
+            if before {
+                line(area.left(), middle(first.0) - r);
+            }
+            if after {
+                line(middle(last.0) + r, area.right());
+            }
+        }
         for (f, _) in &keys {
             let color = if *f == now { theme::ACCENT } else { theme::TEXT };
             diamond(&p, pos2(middle(*f), y), r, color, Stroke::new(1.0, theme::LINE));
@@ -215,7 +231,7 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
     let key = app.keys_of(row).into_iter().find(|k| k.0 == frame);
     if let Some((_, ease)) = key {
         ui.weak("To the next key");
-        if let Some(e) = ease_list(ui, ease) {
+        if let Some(e) = ease_choices(ui, ease.into(), false) {
             match row {
                 Row::Camera => app.edit_shot("Camera easing", |s, _| s.camera.set_ease(frame, e)),
                 Row::Motion => app.set_motion_ease(frame, e),
@@ -245,8 +261,18 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
                 commands::item(app, ui, c);
             }
             ui.separator();
+            if app.graph_motion().is_keyed() {
+                for (after, name) in [(false, "Before the first key"), (true, "After the last key")] {
+                    ui.menu_button(name, |ui| {
+                        if let Some(b) = beyond_choices(ui, app.motion_beyond(after), false) {
+                            app.set_motion_beyond(after, b);
+                        }
+                    });
+                }
+                ui.separator();
+            }
             commands::item(app, ui, Cmd::BakeMotion);
-            ui.weak("Drag a key to move it, with Alt to copy it");
+            ui.weak("Drag a key to move it. Press Alt on the way to copy it.");
         }
         (Row::Look, Some(_)) => {
             if ui.button("Remove keys").clicked() {

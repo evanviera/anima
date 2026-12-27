@@ -3,8 +3,7 @@
 use super::values::{self, Change, ROW};
 use super::Menu;
 use crate::app::App;
-use crate::commands::Cmd;
-use crate::keys::Keymap;
+use crate::glide::{closer, Step, View};
 use crate::theme::{self, Icon};
 use anima_core::comp::{Backdrop, Family, Kind, Link, Look, Node};
 use egui::emath::TSTransform;
@@ -389,31 +388,23 @@ fn wire(ui: &Ui, points: [Pos2; 4], color: Color32) {
     ui.painter().add(line(2.0, color));
 }
 
-/// Wheel and touch pad as on the canvas; the middle button and the key for
-/// panning drag the surface.
+/// Wheel and touch pad as on the canvas.
 fn navigate(app: &mut App, ui: &Ui, area: Rect) {
-    let Some(at) = ui.input(|i| i.pointer.latest_pos()) else { return };
-    let map = Keymap::get(ui.ctx());
-    let (down, pressed, by, key) = ui.input(|i| {
-        let key = map.held(i, Cmd::Pan);
-        let button = i.pointer.middle_down() || (key && i.pointer.primary_down());
-        (button, i.pointer.any_pressed(), i.pointer.delta(), key)
-    });
-    app.nodes.panning = down && (app.nodes.panning || (pressed && app.nodes.hovered));
-    if app.nodes.panning {
-        app.nodes.pan -= by / app.nodes.zoom;
-    }
-    if app.nodes.panning || (key && app.nodes.hovered) {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
-    }
-    if !app.nodes.hovered || !area.contains(at) {
-        return;
-    }
-    let zoom_by = |app: &mut App, f: f32| {
+    let zoom_at = |app: &mut App, at: Pos2, f: f32| {
         let before = app.in_graph(at);
         app.nodes.zoom = (app.nodes.zoom * f).clamp(0.15, 2.0);
         app.nodes.pan += before - app.in_graph(at);
     };
+    match app.glide.step(View::Nodes, area) {
+        Some(Step::Pan(by)) => app.nodes.pan -= by / app.nodes.zoom,
+        Some(Step::Zoom(from, by)) => zoom_at(app, from, closer(by.x + by.y)),
+        None => {}
+    }
+    let Some(at) = ui.input(|i| i.pointer.latest_pos()) else { return };
+    if !app.nodes.hovered || !area.contains(at) {
+        return;
+    }
+    let zoom_by = |app: &mut App, f: f32| zoom_at(app, at, f);
     for e in ui.input(|i| i.events.clone()) {
         match e {
             egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
@@ -521,7 +512,7 @@ fn pick(app: &mut App, ui: &Ui, r: &egui::Response, id: u64, free: bool) {
     if r.clicked() && mods.command && mods.shift {
         app.view_node(Some(id));
     }
-    if r.drag_started_by(PointerButton::Primary) && !app.nodes.panning {
+    if r.drag_started_by(PointerButton::Primary) {
         let origin = ui.input(|i| i.pointer.press_origin());
         if let Some(o) = origin {
             let at = app.in_graph(o);
@@ -639,7 +630,7 @@ fn node(app: &mut App, ui: &mut Ui, look: &Look, n: &Node, place: &Place, free: 
         if let (End::To(_, i), true) = (end, n.folded) {
             s.clone().on_hover_text(spec.inputs[i]);
         }
-        if s.drag_started_by(PointerButton::Primary) && !app.nodes.panning {
+        if s.drag_started_by(PointerButton::Primary) {
             app.nodes.drag_id += 1;
             let linked = match end {
                 End::To(id, i) => look.input(id, i).copied(),
@@ -713,7 +704,7 @@ fn background(
     if free {
         return;
     }
-    if r.drag_started_by(PointerButton::Primary) && !app.nodes.panning {
+    if r.drag_started_by(PointerButton::Primary) {
         let start = r.ctx.input(|i| i.pointer.press_origin()).map_or(at, |o| app.in_graph(o));
         let keep = if mods.shift { app.nodes.selected.clone() } else { Vec::new() };
         app.nodes.gesture = Some(Gesture::Box { start, keep });
@@ -746,13 +737,17 @@ fn gesture(
     at: Pos2,
     into: Option<Link>,
 ) {
-    let (down, pressed) = ui.input(|i| (i.pointer.any_down(), i.pointer.any_pressed()));
+    let down = ui.input(|i| i.pointer.any_down());
     let p = ui.painter().clone();
     match g {
         Gesture::Move { nodes, free, moved, .. } => {
             app.drag_nodes(at);
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            if (free && pressed) || (!free && !down) {
+            // Without a button held, a click ends it wherever it is.
+            let ended = if free { app.glide.hold() } else { (!down).then_some(true) };
+            if ended == Some(false) {
+                app.stop_moving_nodes(ui.ctx());
+            } else if ended.is_some() {
                 app.nodes.gesture = None;
                 if let (true, Some(l), [(id, _)]) = (moved, into, nodes.as_slice()) {
                     let id = *id;

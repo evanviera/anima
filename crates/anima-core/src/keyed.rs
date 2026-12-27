@@ -12,10 +12,24 @@ pub enum Ease {
     In,
     Out,
     Hold,
+    WindUp,
+    Overshoot,
+    Bounce,
+    Spring,
 }
 
 impl Ease {
-    pub const ALL: [Ease; 5] = [Ease::Smooth, Ease::In, Ease::Out, Ease::Linear, Ease::Hold];
+    pub const ALL: [Ease; 9] = [
+        Ease::Smooth,
+        Ease::In,
+        Ease::Out,
+        Ease::Linear,
+        Ease::Hold,
+        Ease::WindUp,
+        Ease::Overshoot,
+        Ease::Bounce,
+        Ease::Spring,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -24,10 +38,24 @@ impl Ease {
             Ease::In => "Slow start",
             Ease::Out => "Slow end",
             Ease::Hold => "Hold, then jump",
+            Ease::WindUp => "Wind up first",
+            Ease::Overshoot => "Overshoot",
+            Ease::Bounce => "Bounce",
+            Ease::Spring => "Spring",
         }
     }
 
-    /// Eased position for a position in time, both 0..=1.
+    /// Whether two handles can describe it.
+    pub fn bends(self) -> bool {
+        matches!(self, Ease::Smooth | Ease::In | Ease::Out)
+    }
+    /// Those that came later. Older versions of the program do not know them.
+    pub(crate) fn is_new(self) -> bool {
+        matches!(self, Ease::WindUp | Ease::Overshoot | Ease::Bounce | Ease::Spring)
+    }
+
+    /// Eased position for a position in time from 0 to 1. Some go past the
+    /// ends on their way.
     pub fn apply(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
@@ -37,6 +65,20 @@ impl Ease {
             Ease::Out => t * (2.0 - t),
             Ease::Hold if t < 1.0 => 0.0,
             Ease::Hold => 1.0,
+            Ease::WindUp => t * t * (2.70158 * t - 1.70158),
+            Ease::Overshoot => 1.0 - Ease::WindUp.apply(1.0 - t),
+            Ease::Bounce => {
+                // One fall and three smaller bounces.
+                let fall = |from: f32, up: f32| 7.5625 * (t - from / 2.75).powi(2) + up;
+                match t * 2.75 {
+                    x if x < 1.0 => fall(0.0, 0.0),
+                    x if x < 2.0 => fall(1.5, 0.75),
+                    x if x < 2.5 => fall(2.25, 0.9375),
+                    _ => fall(2.625, 0.984375),
+                }
+            }
+            Ease::Spring if t == 0.0 || t == 1.0 => t,
+            Ease::Spring => 1.0 - (-10.0 * t).exp2() * (t * std::f32::consts::TAU / 0.3).cos(),
         }
     }
 }
@@ -215,7 +257,9 @@ mod tests {
         assert_eq!((v.prev_key(15), v.next_key(15), v.next_key(20)), (Some(10), Some(20), None));
         for e in Ease::ALL {
             assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
-            assert!((0..100).all(|i| e.apply(i as f32 / 100.0) <= e.apply((i + 1) as f32 / 100.0)));
+            let goes_on = (0..100).all(|i| e.apply(i as f32 / 100.0) <= e.apply((i + 1) as f32 / 100.0));
+            assert_eq!(goes_on, !e.is_new(), "{e:?}");
+            assert!((0..100).all(|i| (-0.4..1.4).contains(&e.apply(i as f32 / 100.0))));
         }
     }
 

@@ -524,7 +524,7 @@ impl App {
         match r {
             Ok(k) => {
                 self.set_keys(k.keys);
-                self.prefs.wheel_resizes |= k.wheel_resizes;
+                self.prefs.keys.hand.wheel_resizes |= k.wheel_resizes;
                 self.prefs.save();
                 let mut lines = vec![format!("{} keys from the file work in Anima now.", k.known)];
                 if k.wheel_resizes {

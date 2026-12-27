@@ -12,6 +12,8 @@ mod drawings;
 mod files;
 mod film;
 mod flip;
+mod frame;
+mod glide;
 mod gpu;
 mod graph;
 mod groups;

@@ -1,14 +1,19 @@
 //! The graph: how a layer moves, as curves over time. It lies below the
 //! timeline and scrolls and zooms along with it.
 
+mod act;
+
+pub use act::{beyond_choices, ease_choices, Act};
+
 use crate::app::App;
-use crate::camera::ease_list;
 use crate::commands::{self, Cmd};
+use crate::glide::{closer, Step, View};
 use crate::keyrows::diamond;
 use crate::theme::{self, Icon};
 use crate::timeline::{scrub_to, zoom_cells, Grid, HEADER};
+use act::{ask, beyond_menu, handle_choices, hint, moved, Ask, Ends, Free};
 use anima_core::keyed::Ease;
-use anima_core::motion::{Channel, Curve, Key, Motion, Side};
+use anima_core::motion::{Beyond, Channel, Curve, Key, Motion, Side};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui};
 
 const TOP: f32 = 28.0;
@@ -35,6 +40,8 @@ fn unit(c: Channel) -> Unit {
 }
 
 impl Unit {
+    const ALL: [Unit; 3] = [Unit::Pixels, Unit::Percent, Unit::Degrees];
+
     /// What people read for a value of 1.
     fn shown(self) -> f32 {
         if self == Unit::Percent {
@@ -89,6 +96,11 @@ struct Scale {
 }
 
 impl Scale {
+    /// With some room around the values.
+    fn around((low, high): (f32, f32), unit: Unit) -> Scale {
+        let (middle, size) = ((low + high) / 2.0, (high - low).max(unit.least()) * 1.3);
+        Scale { low: middle - size / 2.0, high: middle + size / 2.0, fixed: false }
+    }
     fn y(&self, v: f32, plot: Rect) -> f32 {
         plot.bottom() - (v - self.low) / (self.high - self.low) * plot.height()
     }
@@ -113,9 +125,8 @@ impl Scale {
 
 /// What shows all curves of one kind, with some room around them.
 fn fitted<'a>(curves: impl Iterator<Item = &'a Curve>, unit: Unit) -> Option<Scale> {
-    let (low, high) = curves.map(|c| c.range()).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
-    let (middle, size) = ((low + high) / 2.0, (high - low).max(unit.least()) * 1.3);
-    Some(Scale { low: middle - size / 2.0, high: middle + size / 2.0, fixed: false })
+    let range = curves.map(|c| c.range()).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+    Some(Scale::around(range, unit))
 }
 
 /// A round number for the lines behind the curves, at least `min`.
@@ -131,7 +142,6 @@ type Spot = (Channel, i32);
 #[derive(Clone)]
 enum Drag {
     Scrub,
-    Pan,
     /// The scale, by the numbers beside it.
     Zoom,
     Keys {
@@ -174,6 +184,17 @@ pub struct Graph {
     copied: Vec<(Channel, Key)>,
     /// Frame where the menu was opened.
     menu_at: i32,
+    /// Keys on their way with the pointer, without a button held down.
+    free: Option<Free>,
+    /// The next drag selects with a box, whatever lies below.
+    boxing: bool,
+    /// The list that a key has opened, and where.
+    ask: Option<Ask>,
+    ask_at: Pos2,
+    /// Which ends of the curves the choice of what comes there is about.
+    ends: Ends,
+    /// Where all of it is on screen.
+    area: Rect,
 }
 
 impl Default for Graph {
@@ -190,6 +211,12 @@ impl Default for Graph {
             pressed: false,
             copied: Vec::new(),
             menu_at: 0,
+            free: None,
+            boxing: false,
+            ask: None,
+            ask_at: Pos2::ZERO,
+            ends: Ends::default(),
+            area: Rect::ZERO,
         }
     }
 }
@@ -230,15 +257,16 @@ impl Plot<'_> {
         Some(self.at(c, k.frame as f32 + h.0, k.value + h.1))
     }
 
-    /// The whole curve, from the left edge to the right one.
+    /// The curve from the first key to the last one. Without keys, from the
+    /// left edge to the right one.
     fn line(&self, c: Channel, curve: &Curve) -> Vec<Pos2> {
         let (left, right) = (self.rect.left() - 2.0, self.rect.right() + 2.0);
         let keys = curve.keys();
-        let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        let Some(last) = keys.last() else {
             let y = self.at(c, 0.0, curve.value).y;
             return vec![pos2(left, y), pos2(right, y)];
         };
-        let mut out = vec![pos2(left.min(self.key(c, first).x), self.key(c, first).y)];
+        let mut out = Vec::new();
         for w in keys.windows(2) {
             let (a, b) = (self.key(c, &w[0]), self.key(c, &w[1]));
             out.push(a);
@@ -256,9 +284,41 @@ impl Plot<'_> {
                 }
             }
         }
-        let end = self.key(c, last);
-        out.extend([end, pos2(right.max(end.x), end.y)]);
+        out.push(self.key(c, last));
         out
+    }
+
+    /// How it goes on before the first key and after the last one, as far as
+    /// that can be seen.
+    fn beyond(&self, c: Channel, curve: &Curve) -> [Vec<Pos2>; 2] {
+        let (left, right) = (self.rect.left() - 2.0, self.rect.right() + 2.0);
+        let keys = curve.keys();
+        let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return Default::default() };
+        let line = |how: Beyond, from: Pos2, to: Pos2| {
+            // From here to there, both within what can be seen.
+            if from.x >= to.x {
+                return Vec::new();
+            }
+            let n = if how.loops() { ((to.x - from.x) / 2.0).ceil().clamp(1.0, 3000.0) as i32 } else { 1 };
+            let x = |i: i32| from.x + (to.x - from.x) * i as f32 / n as f32;
+            let frame = |x: f32| (x - self.g.x(0.0)) / self.g.cell() - 0.5;
+            (0..=n).map(|i| self.at(c, frame(x(i)), curve.at(frame(x(i))))).collect()
+        };
+        let (a, b) = (self.key(c, first), self.key(c, last));
+        [
+            line(curve.before, pos2(left, a.y), pos2(a.x.min(right), a.y)),
+            line(curve.after, pos2(b.x.max(left), b.y), pos2(right, b.y)),
+        ]
+    }
+
+    /// Where keys come round again.
+    fn echoes(&self, c: Channel, curve: &Curve) -> Vec<Pos2> {
+        let keys = curve.keys();
+        let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return Vec::new() };
+        let seen = self.g.frame(self.rect.left()) as i32..=self.g.frame(self.rect.right()) as i32;
+        let again = |f: &i32| (*f < first.frame && curve.before.loops()) || (*f > last.frame && curve.after.loops());
+        let on_key = |f: &i32| curve.key_at(curve.home(*f)).is_some();
+        seen.filter(again).filter(on_key).map(|f| self.at(c, f as f32, curve.at(f as f32))).collect()
     }
 }
 
@@ -297,10 +357,13 @@ fn hit(graph: &Graph, m: &Motion, plot: &Plot, p: Pos2) -> Option<Hit> {
     }
     let mut best: Option<(f32, Channel)> = None;
     for c in graph.order().filter(|c| m.curve(*c).is_keyed()) {
-        for w in plot.line(c, m.curve(c)).windows(2) {
-            let d = to_line(p, w[0], w[1]);
-            if d < 5.0 && best.is_none_or(|b| d + 0.5 < b.0) {
-                best = Some((d, c));
+        let [before, after] = plot.beyond(c, m.curve(c));
+        for line in [plot.line(c, m.curve(c)), before, after] {
+            for w in line.windows(2) {
+                let d = to_line(p, w[0], w[1]);
+                if d < 5.0 && best.is_none_or(|b| d + 0.5 < b.0) {
+                    best = Some((d, c));
+                }
             }
         }
     }
@@ -314,24 +377,20 @@ fn to_line(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
-/// Moves keys of several channels, each by as much as its own scale says.
-/// Returns the motion and where the keys are then.
-fn moved(before: &Motion, list: &[Spot], by: i32, more: impl Fn(Channel) -> f32) -> (Motion, Vec<Spot>) {
-    let mut m = before.clone();
-    for c in Channel::ALL {
-        let frames: Vec<i32> = list.iter().filter(|s| s.0 == c).map(|s| s.1).collect();
-        if !frames.is_empty() {
-            m.curve_mut(c).move_keys(&frames, by, more(c));
-        }
+/// Puts a key on a curve, which keeps its shape.
+fn key_on(curve: &mut Curve, frame: i32) {
+    if curve.is_keyed() {
+        curve.split(frame);
+    } else {
+        curve.add_key(frame, curve.value);
     }
-    (m, list.iter().map(|s| (s.0, s.1 + by)).collect())
 }
 
 impl App {
     fn graph_layer(&self) -> usize {
         self.lead_mover()
     }
-    fn graph_motion(&self) -> &Motion {
+    pub fn graph_motion(&self) -> &Motion {
         &self.shot().layers[self.graph_layer()].motion
     }
 
@@ -355,9 +414,7 @@ impl App {
     }
 
     fn select_all_graph_keys(&mut self) {
-        let m = self.graph_motion().clone();
-        let all: Vec<Spot> =
-            self.graph.order().flat_map(|c| m.curve(c).keys().iter().map(move |k| (c, k.frame))).collect();
+        let all = self.graph_spots();
         self.graph.selected = if self.graph.selected.len() == all.len() { Vec::new() } else { all };
     }
 
@@ -386,63 +443,34 @@ impl App {
 
     /// A key on a curve where there is none. The curve keeps its shape.
     fn add_graph_key(&mut self, c: Channel, frame: i32) {
-        self.edit_graph("Add key", 0, |m| {
-            let curve = m.curve_mut(c);
-            if !curve.is_keyed() {
-                curve.add_key(frame, curve.value);
-            } else {
-                curve.split(frame);
+        let home = self.graph_motion().curve(c).home(frame);
+        self.edit_graph("Add key", 0, |m| key_on(m.curve_mut(c), frame));
+        (self.graph.active, self.graph.selected) = (c, vec![(c, home)]);
+    }
+
+    /// Brings all curves into view, or only the selected keys.
+    pub fn frame_graph(&mut self, only_selected: bool) {
+        let m = self.graph_motion().clone();
+        let picked = self.graph.selected.clone();
+        if only_selected && !picked.is_empty() {
+            for u in Unit::ALL {
+                let keys = picked.iter().filter(|s| unit(s.0) == u).filter_map(|(c, f)| m.curve(*c).key_at(*f));
+                let values = keys.map(|k| (k.value, k.value)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+                if let Some(r) = values {
+                    self.graph.scales[u as usize] = Scale { fixed: true, ..Scale::around(r, u) };
+                }
             }
-        });
-        (self.graph.active, self.graph.selected) = (c, vec![(c, frame)]);
-    }
-
-    fn fit_graph(&mut self) {
-        self.graph.scales.iter_mut().for_each(|s| s.fixed = false);
-        let keys = self.graph_motion().key_frames(&Channel::ALL);
-        let (Some(a), Some(b)) = (keys.first(), keys.last()) else { return };
-        // Time only changes if there are keys out of sight.
-        let t = &mut self.timeline;
-        let width = self.files.ctx.content_rect().width() - HEADER;
-        let seen = t.scroll.x..=t.scroll.x + width;
-        let x = |f: i32| f as f32 * t.cell;
-        if !seen.contains(&x((*a).max(0))) || !seen.contains(&x(*b + 1)) {
-            t.cell = (width / (b - a + 5) as f32).clamp(3.0, t.cell);
-            t.scroll.x = ((*a - 2) as f32 * t.cell).max(0.0);
+        } else {
+            self.graph.scales.iter_mut().for_each(|s| s.fixed = false);
         }
-    }
-
-    /// Keys that work on the curves while the pointer is over them. The others
-    /// go on to the rest of the program.
-    pub fn graph_keys(&mut self, ctx: &egui::Context) {
-        if !self.graph.open || !self.graph.hovered || self.film.on || ctx.egui_wants_keyboard_input() {
-            return;
+        let times: Vec<i32> = match only_selected && !picked.is_empty() {
+            true => picked.iter().map(|s| s.1).collect(),
+            false => self.graph.order().flat_map(|c| m.key_frames(&[c])).collect(),
+        };
+        match (times.iter().min(), times.iter().max()) {
+            (Some(a), Some(b)) => self.timeline.show_frames(*a as f32..*b as f32 + 1.0),
+            _ => self.frame_timeline(false),
         }
-        let events = ctx.input(|i| i.events.clone());
-        let rest = events.into_iter().filter(|e| !self.graph_key(e)).collect();
-        ctx.input_mut(|i| i.events = rest);
-    }
-
-    fn graph_key(&mut self, e: &egui::Event) -> bool {
-        let any = !self.graph.selected.is_empty();
-        match e {
-            egui::Event::Copy => return self.copy_graph_keys(),
-            egui::Event::Cut => {
-                let some = self.copy_graph_keys();
-                self.delete_graph_keys();
-                return some;
-            }
-            egui::Event::Paste(_) if !self.graph.copied.is_empty() => self.paste_graph_keys(),
-            egui::Event::Key { key, pressed: true, repeat: false, modifiers: m, .. } => match key {
-                egui::Key::Delete | egui::Key::Backspace if m.is_none() && any => self.delete_graph_keys(),
-                egui::Key::A if m.command && !m.shift && !m.alt => self.select_all_graph_keys(),
-                egui::Key::Home if m.is_none() => self.fit_graph(),
-                egui::Key::Escape if any => self.graph.selected.clear(),
-                _ => return false,
-            },
-            _ => return false,
-        }
-        true
     }
 }
 
@@ -454,10 +482,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
         app.graph.hovered = ui.rect_contains_pointer(area) && !egui::Popup::is_any_open(ui.ctx());
+        app.graph.area = area;
         tidy(app);
         let split = area.left() + HEADER;
         channels(app, ui, area.with_max_x(split));
         curves(app, ui, area.with_min_x(split));
+        ask(app, ui);
         ui.painter().vline(split, area.y_range(), Stroke::new(1.0, theme::LINE));
         ui.painter().hline(area.x_range(), area.top(), Stroke::new(1.0, theme::LINE));
     });
@@ -470,6 +500,8 @@ fn tidy(app: &mut App) {
         app.graph.of = id;
         app.graph.selected.clear();
         app.graph.drag = None;
+        app.graph.free = None;
+        app.graph.ask = None;
         app.graph.scales.iter_mut().for_each(|s| s.fixed = false);
     }
     let m = app.graph_motion().clone();
@@ -487,7 +519,7 @@ fn channels(app: &mut App, ui: &mut Ui, area: Rect) {
     let mut top = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(5.0, 2.0))).layout(layout));
     top.spacing_mut().item_spacing.x = 2.0;
     if theme::icon_button(&mut top, Icon::Fit, 21.0, false, "Show all of the curves (Home)").clicked() {
-        app.fit_graph();
+        app.frame_graph(false);
     }
     top.add_space(4.0);
     commands::icon(app, &mut top, Cmd::NextMotionKey, Icon::Next, 21.0);
@@ -587,7 +619,7 @@ fn fit(app: &mut App, ui: &Ui) {
         return;
     }
     let m = app.graph_motion().clone();
-    for u in [Unit::Pixels, Unit::Percent, Unit::Degrees] {
+    for u in Unit::ALL {
         let list = Channel::ALL.into_iter().filter(|c| unit(*c) == u);
         let seen = list.filter(|c| app.graph.shows(*c) && (m.curve(*c).is_keyed() || *c == app.graph.active));
         let Some(want) = fitted(seen.map(|c| m.curve(c)), u) else { continue };
@@ -615,20 +647,37 @@ fn curves(app: &mut App, ui: &mut Ui, area: Rect) {
     if rect.height() < 20.0 {
         return;
     }
-    navigate(app, ui, rect);
+    navigate(app, ui, area, rect);
     let g = Grid::bare(rect, &app.timeline);
     input(app, ui, &g, area, ruler, rect);
     let plot = Plot { rect, g: &g, scales: app.graph.scales };
     paint(app, ui, &plot, ruler);
+    hint(app, ui, rect);
 }
 
-fn navigate(app: &mut App, ui: &Ui, rect: Rect) {
+fn navigate(app: &mut App, ui: &Ui, area: Rect, rect: Rect) {
+    let scale = &mut app.graph.scales[unit(app.graph.active) as usize];
+    let t = &mut app.timeline;
+    match app.glide.step(View::Graph, area) {
+        Some(Step::Pan(by)) => {
+            t.scroll.x = (t.scroll.x - by.x).max(0.0);
+            if by.y != 0.0 {
+                scale.pan(by.y * scale.per_point(rect));
+            }
+        }
+        Some(Step::Zoom(from, by)) => {
+            // Sideways it is about time, up and down about the values.
+            zoom_cells(t, rect, from.x, closer(by.x));
+            if by.y != 0.0 {
+                scale.zoom(scale.value(from.y, rect), closer(-by.y));
+            }
+        }
+        None => {}
+    }
     if !app.graph.hovered || !ui.rect_contains_pointer(rect) {
         return;
     }
     let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
-    let scale = &mut app.graph.scales[unit(app.graph.active) as usize];
-    let t = &mut app.timeline;
     for e in ui.input(|i| i.events.clone()) {
         match e {
             egui::Event::Zoom(z) => zoom_cells(t, rect, at.x, z),
@@ -645,7 +694,11 @@ fn navigate(app: &mut App, ui: &Ui, rect: Rect) {
                         scale.pan(delta.y * scale.per_point(rect));
                     }
                 } else {
-                    scale.zoom(scale.value(at.y, rect), (-(delta.x + delta.y) * k * 0.004).exp());
+                    let f = ((delta.x + delta.y) * k * 0.004).exp();
+                    scale.zoom(scale.value(at.y, rect), 1.0 / f);
+                    if !modifiers.alt {
+                        zoom_cells(t, rect, at.x, f);
+                    }
                 }
             }
             _ => {}
@@ -657,20 +710,32 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, ruler: Rect, rect: Re
     let r = ui.interact(area, Id::unique("graph-curves"), Sense::click_and_drag());
     let m = app.graph_motion().clone();
     let plot = Plot { rect, g, scales: app.graph.scales };
+    if app.graph.free.is_some() {
+        if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+            app.move_freely(&plot, p);
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Move);
+        if let Some(keep) = app.glide.hold() {
+            app.let_go(keep);
+        }
+        return;
+    }
     let (mods, origin) = ui.input(|i| (i.modifiers, i.pointer.press_origin()));
     let numbers = rect.with_max_x(rect.left() + 34.0);
     if let Some(p) = r.hover_pos().filter(|p| app.graph.drag.is_none() && rect.contains(*p)) {
         ui.ctx().set_cursor_icon(match hit(&app.graph, &m, &plot, p) {
+            _ if app.graph.boxing => CursorIcon::Crosshair,
             Some(Hit::Key(_) | Hit::Handle(..)) => CursorIcon::Grab,
             Some(Hit::Line(_)) => CursorIcon::PointingHand,
             None if numbers.contains(p) => CursorIcon::ResizeVertical,
             None => CursorIcon::Default,
         });
     }
-    let begin = |app: &mut App, o: Pos2, middle: bool, right: bool| {
+    let begin = |app: &mut App, o: Pos2, right: bool| {
         app.stop();
+        let boxing = std::mem::take(&mut app.graph.boxing) && !right;
         app.graph.drag = match () {
-            _ if middle => Some(Drag::Pan),
+            _ if boxing => Some(box_from(app, o, mods.shift)),
             _ if ruler.contains(o) && !right => Some(Drag::Scrub),
             _ => press(app, &m, &plot, o, mods, right, numbers.contains(o)),
         };
@@ -680,16 +745,15 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, ruler: Rect, rect: Re
         }
     };
     if ui.input(|i| i.pointer.any_pressed()) && r.is_pointer_button_down_on() {
-        let down = |b| ui.input(|i| i.pointer.button_down(b));
         if let Some(o) = origin {
-            begin(app, o, down(PointerButton::Middle), down(PointerButton::Secondary));
+            begin(app, o, ui.input(|i| i.pointer.button_down(PointerButton::Secondary)));
         }
         app.graph.pressed = true;
     } else if let (false, true, Some(p)) =
         (app.graph.pressed, r.clicked() || r.secondary_clicked(), r.interact_pointer_pos())
     {
         // A click can begin and end within a single frame.
-        begin(app, p, false, r.secondary_clicked());
+        begin(app, p, r.secondary_clicked());
     }
     if !r.is_pointer_button_down_on() {
         app.graph.pressed = false;
@@ -706,7 +770,7 @@ fn input(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, ruler: Rect, rect: Re
             let frame = g.frame(p.x).max(0) as i32;
             match hit(&app.graph, &m, &plot, p) {
                 Some(Hit::Line(c)) => app.add_graph_key(c, frame),
-                None if numbers.contains(p) => app.fit_graph(),
+                None if numbers.contains(p) => app.frame_graph(false),
                 _ => {}
             }
         }
@@ -772,27 +836,22 @@ fn press(
         }
         _ if right => None,
         None if numbers => Some(Drag::Zoom),
-        _ => {
-            let keep = if mods.shift { app.graph.selected.clone() } else { Vec::new() };
-            app.graph.selected = keep.clone();
-            Some(Drag::Box { from: o, keep, active: app.graph.active })
-        }
+        _ => Some(box_from(app, o, mods.shift)),
     }
+}
+
+/// A box that selects what is in it, `more` than there is already or only that.
+fn box_from(app: &mut App, from: Pos2, more: bool) -> Drag {
+    if !more {
+        app.graph.selected.clear();
+    }
+    Drag::Box { from, keep: app.graph.selected.clone(), active: app.graph.active }
 }
 
 fn drag(app: &mut App, ui: &Ui, plot: &Plot, p: Pos2, mods: egui::Modifiers) {
     let rect = plot.rect;
     match app.graph.drag.clone() {
         Some(Drag::Scrub) => scrub_to(app, plot.g.frame(p.x).clamp(0, 99_999) as u32),
-        Some(Drag::Pan) => {
-            let by = ui.input(|i| i.pointer.delta());
-            app.timeline.scroll.x = (app.timeline.scroll.x - by.x).max(0.0);
-            let s = &mut app.graph.scales[unit(app.graph.active) as usize];
-            if by.y != 0.0 {
-                s.pan(by.y * s.per_point(rect));
-            }
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        }
         Some(Drag::Zoom) => {
             let by = ui.input(|i| i.pointer.delta().y);
             let s = &mut app.graph.scales[unit(app.graph.active) as usize];
@@ -810,19 +869,7 @@ fn drag(app: &mut App, ui: &Ui, plot: &Plot, p: Pos2, mods: egui::Modifiers) {
             }
             let first = list.iter().map(|s| s.1).filter(|f| *f >= 0).min().unwrap_or(0);
             let by = ((d.x / plot.g.cell()).round() as i32).max(-first);
-            let more = |c: Channel| {
-                if d.y.abs() < 1.0 {
-                    return 0.0;
-                }
-                let more = -d.y * plot.scales[unit(c) as usize].per_point(rect);
-                // The one in hand gets a round value and the others go along.
-                let old = before.curve(held.0).key_at(held.1).map_or(0.0, |k| k.value);
-                match c == held.0 {
-                    true => held.0.sane(unit(c).round(old + more)) - old,
-                    false => unit(c).round(more),
-                }
-            };
-            let (new, now) = moved(&before, &list, by, more);
+            let (new, now) = moved(&before, &list, by, |c| plot.lift(&before, held, c, d.y), false);
             if new != *app.graph_motion() {
                 app.edit_graph("Move keys", DRAG, |m| {
                     let pivot = m.pivot;
@@ -867,9 +914,20 @@ fn drag(app: &mut App, ui: &Ui, plot: &Plot, p: Pos2, mods: egui::Modifiers) {
 }
 
 fn menu(app: &mut App, ui: &mut Ui) {
-    let m = app.graph_motion().clone();
-    let picked = app.graph.selected.clone();
-    if picked.is_empty() {
+    // The key does the same without the menu.
+    let name = |ui: &Ui, text: &str, act: Act| match Cmd::Curve(act).shortcut(ui.ctx()) {
+        k if k.is_empty() => text.to_owned(),
+        k => format!("{text}  ({k})"),
+    };
+    let button = |app: &mut App, ui: &mut Ui, text: &str, act: Act| {
+        let key = Cmd::Curve(act).shortcut(ui.ctx());
+        if ui.add(egui::Button::new(text).shortcut_text(key)).clicked() {
+            app.graph_act(&ui.ctx().clone(), act);
+            ui.close();
+        }
+    };
+    let keyed = app.graph_motion().is_keyed();
+    if app.graph.selected.is_empty() {
         let (c, at) = (app.graph.active, app.graph.menu_at);
         if ui.button(format!("Add a key for {} here", c.label())).clicked() {
             app.add_graph_key(c, at);
@@ -877,47 +935,53 @@ fn menu(app: &mut App, ui: &mut Ui) {
         }
         commands::item(app, ui, Cmd::MotionKey);
     } else {
-        ui.weak(if picked.len() == 1 { "From this key to the next" } else { "From these keys to the next" });
-        let mut eases = picked.iter().filter_map(|(c, f)| m.curve(*c).key_at(*f)).map(|k| k.ease);
-        let first = eases.next();
-        let same = first.filter(|e| eases.all(|o| o == *e));
-        if let Some(e) = ease_list(ui, same) {
-            app.edit_graph_keys("Easing", |c, f| c.set_ease(f, e));
-        }
-        ui.separator();
-        if ui.button("Flow through").on_hover_text("The curve finds its way through the key by itself").clicked() {
-            app.edit_graph_keys("Flow through keys", |c, f| c.free_handles(f));
-            ui.close();
-        }
-        if ui.button("Come to rest").on_hover_text("The curve is level at the key").clicked() {
-            app.edit_graph_keys("Rest at keys", |c, f| c.flatten_handles(f));
-            ui.close();
-        }
-        ui.separator();
+        ui.menu_button(name(ui, "To the next key", Act::Interpolation), |ui| {
+            if let Some(e) = ease_choices(ui, app.graph_ease(), false) {
+                app.set_graph_ease(e);
+            }
+        });
+        ui.menu_button(name(ui, "Handles", Act::Handles), |ui| {
+            if let Some(h) = handle_choices(ui, app.graph_handles(), false) {
+                app.set_graph_handles(h);
+            }
+        });
+    }
+    if keyed {
+        ui.menu_button(name(ui, "Before and after the keys", Act::Beyond), |ui| beyond_menu(app, ui, false));
+    }
+    ui.separator();
+    if !app.graph.selected.is_empty() {
+        button(app, ui, "Move", Act::Move);
+        button(app, ui, "Scale", Act::Scale);
+        button(app, ui, "Duplicate", Act::Duplicate);
         if ui.button("Copy").clicked() {
             app.copy_graph_keys();
             ui.close();
         }
-        if ui.button("Delete").clicked() {
-            app.delete_graph_keys();
-            ui.close();
-        }
+        button(app, ui, "Delete", Act::Delete);
     }
     if ui.add_enabled(!app.graph.copied.is_empty(), egui::Button::new("Paste at the playhead")).clicked() {
         app.paste_graph_keys();
         ui.close();
     }
     ui.separator();
-    if ui.button("Select all").clicked() {
-        app.graph.selected.clear();
-        app.select_all_graph_keys();
-        ui.close();
+    if keyed {
+        button(app, ui, "Select all", Act::All);
+        button(app, ui, "Select up to the playhead", Act::Earlier);
+        button(app, ui, "Select from the playhead on", Act::Later);
     }
-    if ui.button("Show all of the curves").clicked() {
-        app.fit_graph();
-        ui.close();
+    button(app, ui, "Hide this curve", Act::Hide);
+    button(app, ui, "Hide the others", Act::HideOthers);
+    button(app, ui, "Show all curves again", Act::ShowAll);
+    for (cmd, selected) in [(Cmd::FrameAll, false), (Cmd::FrameSelected, true)] {
+        let text = if selected { "Zoom to the selected keys" } else { "Zoom to all of the curves" };
+        let b = egui::Button::new(text).shortcut_text(cmd.shortcut(ui.ctx()));
+        if ui.add_enabled(!selected || !app.graph.selected.is_empty(), b).clicked() {
+            app.frame_graph(selected);
+            ui.close();
+        }
     }
-    ui.weak("Double-click a curve to add a key.\nAlt bends one side of a key only.");
+    ui.weak("Double-click a curve to add a key.");
 }
 
 fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
@@ -965,7 +1029,17 @@ fn paint(app: &App, ui: &Ui, plot: &Plot, ruler: Rect) {
         let ink = if c == graph.active { ink } else { ink.gamma_multiply(0.6) };
         let line = plot.line(c, curve);
         if curve.is_keyed() {
-            p.add(Shape::line(line, Stroke::new(if c == graph.active { 2.0 } else { 1.4 }, ink)));
+            let width = if c == graph.active { 2.0 } else { 1.4 };
+            p.add(Shape::line(line, Stroke::new(width, ink)));
+            // What nobody has set by hand is paler, and so are keys that come
+            // round again.
+            let pale = ink.gamma_multiply(0.5);
+            for line in plot.beyond(c, curve) {
+                p.add(Shape::line(line, Stroke::new(width * 0.8, pale)));
+            }
+            for at in plot.echoes(c, curve) {
+                p.circle_filled(at, 2.5, pale);
+            }
         } else {
             p.extend(Shape::dashed_line(&line, Stroke::new(1.0, ink.gamma_multiply(0.6)), 4.0, 5.0));
         }
@@ -1029,7 +1103,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(246.0, 100.0), vec2(600.0, 200.0));
         let g = Grid::bare(rect, &crate::timeline::Timeline::default());
         let mut graph = Graph::default();
-        for u in [Unit::Pixels, Unit::Percent, Unit::Degrees] {
+        for u in Unit::ALL {
             let list = Channel::ALL.into_iter().filter(|c| unit(*c) == u);
             graph.scales[u as usize] = fitted(list.map(|c| m.curve(c)), u).unwrap();
         }
@@ -1069,10 +1143,28 @@ mod tests {
     #[test]
     fn keys_of_several_channels_move_together() {
         let list = [(Channel::X, 10), (Channel::Turn, 10)];
-        let (m, now) = moved(&motion(), &list, 5, |c| if c == Channel::X { 7.0 } else { 0.0 });
+        let (m, now) = moved(&motion(), &list, 5, |c| if c == Channel::X { 7.0 } else { 0.0 }, false);
         assert_eq!(now, [(Channel::X, 15), (Channel::Turn, 15)]);
         assert_eq!((m.pose(15).x, m.pose(15).turn, m.pose(20).x), (107.0, 90.0, 50.0));
         assert!(!m.has_key(10));
+        let (m, _) = moved(&motion(), &list, 15, |_| 1.0, true);
+        assert_eq!((m.pose(10).x, m.pose(25).x), (100.0, 101.0), "a copy leaves them where they are");
+    }
+
+    #[test]
+    fn it_can_be_seen_how_a_curve_goes_on() {
+        let mut m = motion();
+        let first = |m: &Motion, i: usize| plot(m, |_, p| p.beyond(Channel::X, m.curve(Channel::X))[i].clone());
+        assert_eq!(first(&m, 1).len(), 2);
+        m.curve_mut(Channel::X).after = Beyond::Cycle;
+        plot(&m, |_, p| {
+            let curve = m.curve(Channel::X);
+            let at = p.at(Channel::X, 25.0, curve.at(25.0));
+            let near = |q: &Pos2| q.distance(at) < 6.0;
+            assert!(p.beyond(Channel::X, curve)[1].iter().any(near), "it is drawn where it is");
+            assert_eq!(p.echoes(Channel::X, curve)[0], p.at(Channel::X, 20.0 + 10.0, 100.0));
+        });
+        assert!(first(&m, 0).iter().all(|p| p.y == first(&m, 0)[0].y));
     }
 
     #[test]

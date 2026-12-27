@@ -9,12 +9,13 @@ use crate::dialogs::{After, Dialog};
 use crate::files::{Files, Recovery};
 use crate::film;
 use crate::flip::Flipping;
+use crate::glide::Glide;
 use crate::graph::{self, Graph};
 use crate::groups;
 use crate::keys::{Chain, KeyPrefs, Keymap};
 use crate::library::Library;
 use crate::motion_tool::Moving;
-use crate::nodes::{self, Nodes};
+use crate::nodes::{self, dropper, Nodes};
 use crate::pegs::Pegs;
 use crate::player::Player;
 use crate::prefs::Prefs;
@@ -216,6 +217,7 @@ pub struct App {
     pub pegs: Pegs,
     pub moving: Moving,
     pub graph: Graph,
+    pub glide: Glide,
     pub colors: Colors,
     pub speaker: Speaker,
     /// Edit mode.
@@ -285,6 +287,7 @@ impl App {
             pegs: Pegs::default(),
             moving: Moving::default(),
             graph: Graph::default(),
+            glide: Glide::default(),
             colors: Colors::default(),
             speaker: Speaker::default(),
             film: film::Film::default(),
@@ -759,6 +762,8 @@ impl App {
                 | Cmd::OnionSkin
                 | Cmd::HidePanels
                 | Cmd::FullScreen
+                | Cmd::FrameAll
+                | Cmd::FrameSelected
                 | Cmd::FitView
                 | Cmd::ActualSize
                 | Cmd::ZoomIn
@@ -803,6 +808,8 @@ impl App {
             Cmd::EditMode => self.set_editing(!self.film.on),
             // See `run_editing`.
             Cmd::Film(_) => {}
+            Cmd::Curve(act) => self.graph_act(ctx, act),
+            Cmd::Node(act) => self.node_act(ctx, act),
             Cmd::Shortcuts => self.dialog = Some(Dialog::Shortcuts(Default::default())),
             Cmd::Update => self.show_updates(),
             Cmd::ConnectAi => self.dialog = Some(Dialog::ConnectAi(Setup::new())),
@@ -1070,6 +1077,7 @@ impl App {
             Cmd::PrevShot => self.go_to_shot(self.cursor.shot - 1),
             Cmd::NextShot => self.go_to_shot(self.cursor.shot + 1),
 
+            Cmd::FrameAll | Cmd::FrameSelected => self.frame_view(ctx, cmd == Cmd::FrameSelected),
             Cmd::FitView => self.canvas.fit = true,
             Cmd::ActualSize => self.canvas.zoom_to(1.0),
             Cmd::ZoomIn => self.canvas.zoom_step(1),
@@ -1171,6 +1179,11 @@ impl App {
         canvas::show(self, ui)
     }
 
+    /// Nothing has to be answered before one can move around.
+    fn free_to_glide(&self, ctx: &egui::Context) -> bool {
+        self.dialog.is_none() && !egui::Popup::is_any_open(ctx) && !dropper::waiting(ctx)
+    }
+
     pub fn finish_quit(&mut self, ctx: &egui::Context) {
         self.closing = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1191,6 +1204,11 @@ impl eframe::App for App {
                 _ => true,
             });
         }
+        if !typing {
+            raw.events.iter_mut().for_each(crate::keys::pad_point);
+        }
+        let free = self.free_to_glide(ctx);
+        self.glide.filter(ctx, raw, &self.prefs.keys.hand, free);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -1231,6 +1249,7 @@ impl eframe::App for App {
             false => self.show_drawing(ui, &ctx),
         };
         dialogs::show(self, &ctx);
+        self.glide.cursor(&ctx, &self.prefs.keys.hand, self.free_to_glide(&ctx));
         self.show_tasks(&ctx, area);
         self.show_toasts(&ctx, area);
         self.take_dropped_files(&ctx);

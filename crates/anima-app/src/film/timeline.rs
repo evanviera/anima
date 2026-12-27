@@ -4,6 +4,7 @@ use super::drag::{self, Live};
 use super::{from_timecode, timecode, Do, Tool};
 use crate::app::App;
 use crate::commands::{self, Cmd};
+use crate::glide::{self, closer, Step};
 use crate::theme::{self, Icon};
 use anima_core::camera::untouched;
 use anima_core::film::{Cut, Edge, Place, Source, Strip, Track, Trim};
@@ -40,6 +41,8 @@ pub struct View {
     pub cell: f32,
     /// Show all of the film next time.
     pub fit: bool,
+    /// Show only these frames next time.
+    pub fit_to: Option<(f32, f32)>,
     /// Bring the playhead into view.
     pub reveal: bool,
     pub live: Option<Live>,
@@ -59,6 +62,7 @@ impl Default for View {
             scroll: Vec2::ZERO,
             cell: 4.0,
             fit: true,
+            fit_to: None,
             reveal: false,
             live: None,
             under: None,
@@ -147,6 +151,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .frame(frame)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            app.glide.around(glide::View::Film, ui.max_rect());
             toolbar(app, ui);
             tracks(app, ui);
         });
@@ -331,6 +336,11 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, cut: &Cut, high: f32
     let playing = app.film.play.as_ref().is_some_and(|p| !p.source);
     let frame = app.film.frame;
     let t = &mut app.film.view;
+    match app.glide.step(glide::View::Film, area) {
+        Some(Step::Pan(by)) => t.scroll -= by,
+        Some(Step::Zoom(from, by)) => t.zoom_at(from.x, closer(by.x + by.y)),
+        None => {}
+    }
     if hovered {
         let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or(body.center());
         for e in ui.input(|i| i.events.clone()) {
@@ -354,6 +364,10 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, cut: &Cut, high: f32
     if std::mem::take(&mut t.fit) {
         t.zoom_to(0.0, (cut.len().max(24) as f32) * 1.06);
     }
+    if let Some((a, b)) = t.fit_to.take() {
+        let room = (b - a) * 0.03;
+        t.zoom_to((a - room).max(0.0), b + room);
+    }
     if std::mem::take(&mut t.reveal) && !ui.input(|i| i.pointer.any_down()) {
         let (x, w) = (frame as f32 * t.cell, body.width());
         if x < t.scroll.x {
@@ -368,20 +382,15 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, cut: &Cut, high: f32
 }
 
 fn scrollbar(app: &mut App, ui: &mut Ui, g: &Grid, cut: &Cut) {
-    let view = g.rect.width();
-    let total = (cut.len() as f32 * g.cell * 1.06).max(g.scroll + view);
-    if total <= view {
-        return;
-    }
-    let track = Rect::from_min_max(pos2(g.rect.left(), g.rect.bottom() - 9.0), g.rect.max);
-    let k = track.width() / total;
-    let w = (view * k).max(24.0);
-    let r = ui.interact(track, Id::unique("film-scroll"), Sense::click_and_drag());
-    let color = if r.hovered() || r.dragged() { theme::DIM } else { theme::HOVER };
-    let thumb = Rect::from_min_size(pos2(track.left() + g.scroll * k, track.top() + 2.0), vec2(w, 5.0));
-    ui.painter().rect_filled(thumb, 3.0, color);
-    if r.dragged() {
-        app.film.view.scroll.x = (g.scroll + r.drag_delta().x / k).max(0.0);
+    let (width, t) = (g.rect.width(), &mut app.film.view);
+    let seen = t.scroll.x / t.cell..(t.scroll.x + width) / t.cell;
+    let total = cut.len() as f32 * 1.06;
+    if let Some(s) = glide::bar(ui, Id::unique("film-scroll"), g.rect, seen, total) {
+        t.zoom_to(s.from, s.to);
+        if s.left {
+            t.scroll.x = (s.to * t.cell - width).max(0.0);
+        }
+        t.fit = false;
     }
 }
 

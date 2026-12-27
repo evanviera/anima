@@ -21,11 +21,81 @@ impl Layout {
     pub const ALL: [(Layout, &'static str); 2] = [(Layout::Anima, "Anima"), (Layout::TVPaint, "TVPaint style")];
 }
 
+/// What a drag does while one of the [`HELD_KEYS`] is held.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Go {
+    /// Whatever it does there anyway.
+    #[default]
+    Own,
+    Pan,
+    Zoom,
+    Rotate,
+    /// The size of the brush.
+    Size,
+}
+
+/// The point on the number pad. It would look like the other one if nobody told
+/// them apart: see [`pad_point`].
+pub const PAD_POINT: Key = Key::F35;
+
+/// Gives the point on the number pad a key of its own.
+pub fn pad_point(e: &mut egui::Event) {
+    if let egui::Event::Key { key: key @ (Key::Period | Key::Comma), physical_key: None, .. } = e {
+        *key = PAD_POINT;
+    }
+}
+
+const ALT: Modifiers = Modifiers::ALT;
+/// Combinations that can turn a drag into something else.
+pub const HELD_KEYS: [Modifiers; 4] = [
+    ALT,
+    ALT.plus(Modifiers::SHIFT),
+    ALT.plus(Modifiers::COMMAND),
+    ALT.plus(Modifiers::COMMAND).plus(Modifiers::SHIFT),
+];
+
+/// How one gets around with the pen or the mouse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hand {
+    /// In the timelines, the graph and the compositor, in the order of
+    /// [`HELD_KEYS`].
+    pub lines: [Go; 4],
+    pub canvas: [Go; 4],
+    /// The wheel changes the brush; with Ctrl it zooms.
+    pub wheel_resizes: bool,
+}
+
+impl Default for Hand {
+    fn default() -> Hand {
+        Hand {
+            lines: [Go::Pan, Go::Zoom, Go::Zoom, Go::Own],
+            canvas: [Go::Own, Go::Pan, Go::Zoom, Go::Rotate],
+            wheel_resizes: false,
+        }
+    }
+}
+
+impl Hand {
+    fn which(m: Modifiers) -> Option<usize> {
+        // On a Mac both keys may stand for Ctrl.
+        let ctrl = m.command || m.ctrl || m.mac_cmd;
+        m.alt.then_some(m.shift as usize + 2 * ctrl as usize)
+    }
+    pub fn in_lines(&self, m: Modifiers) -> Go {
+        Hand::which(m).map_or(Go::Own, |i| self.lines[i])
+    }
+    pub fn on_canvas(&self, m: Modifiers) -> Go {
+        Hand::which(m).map_or(Go::Own, |i| self.canvas[i])
+    }
+}
+
 /// The part that is stored in the preferences.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyPrefs {
     pub layout: Layout,
+    pub hand: Hand,
     /// Keys of single commands that differ from the layout.
     pub changed: BTreeMap<String, Vec<String>>,
     pub chains: Vec<Chain>,
@@ -265,6 +335,7 @@ pub fn shown(s: &KeyboardShortcut, ctx: &egui::Context) -> String {
         key @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) => key.name(),
         Key::PageUp => "Page up",
         Key::PageDown => "Page down",
+        PAD_POINT => "Numpad .",
         key => key.symbol_or_name(),
     };
     format!("{modifiers}{glue}{key}")
@@ -280,11 +351,20 @@ pub struct Keymap {
     editing: AtomicBool,
 }
 
-/// Whether two commands cannot have the same key. What is done to the film
-/// comes first in Edit mode, so it can use keys that mean something else
-/// everywhere else.
+/// Commands with the same number cannot share a key. What is done to the film
+/// comes first in Edit mode, and what is about the curves over the graph, so
+/// these can use keys that mean something else everywhere else.
+fn ring(c: Cmd) -> usize {
+    match c.place() {
+        Place::Draw | Place::Both => 0,
+        Place::Edit => 1,
+        Place::Graph => 2,
+        Place::Nodes => 3,
+    }
+}
+
 fn clash(a: Cmd, b: Cmd) -> bool {
-    a != b && (a.place() == Place::Edit) == (b.place() == Place::Edit)
+    a != b && ring(a) == ring(b)
 }
 
 impl Keymap {
@@ -348,13 +428,15 @@ impl Keymap {
     }
 
     pub fn find(&self, key: Key, m: Modifiers) -> Option<Cmd> {
-        let pressed = tidy(key, m);
-        let of = |place: Place| {
-            let mut all = self.keys.iter().filter(|(c, list)| c.place() == place && list.contains(&pressed));
-            all.next().map(|e| *e.0)
-        };
         let own = if self.editing.load(Ordering::Relaxed) { Place::Edit } else { Place::Draw };
-        of(own).or_else(|| of(Place::Both))
+        self.find_in(own, key, m).or_else(|| self.find_in(Place::Both, key, m))
+    }
+
+    /// The command of only this place.
+    pub fn find_in(&self, place: Place, key: Key, m: Modifiers) -> Option<Cmd> {
+        let pressed = tidy(key, m);
+        let mut all = self.keys.iter().filter(|(c, list)| c.place() == place && list.contains(&pressed));
+        all.next().map(|e| *e.0)
     }
 
     /// To be called once a frame, before anything asks what is held.
@@ -568,11 +650,11 @@ mod tests {
 
     fn check(p: &KeyPrefs) -> Keymap {
         let map = Keymap::new(p);
-        let mut seen: HashMap<(String, bool), Cmd> = HashMap::new();
+        let mut seen: HashMap<(String, usize), Cmd> = HashMap::new();
         for (cmd, keys) in &map.keys {
             for k in keys {
                 assert_eq!(from_text(&to_text(k)), Some(*k), "{}", to_text(k));
-                if let Some(other) = seen.insert((to_text(k), cmd.place() == Place::Edit), *cmd) {
+                if let Some(other) = seen.insert((to_text(k), ring(*cmd)), *cmd) {
                     panic!("{} is used by {other:?} and {cmd:?}", to_text(k));
                 }
             }

@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::commands::{self, Cmd};
+use crate::glide::{self, closer, Step, View};
 use crate::layers::Picked;
 use crate::light_table;
 use crate::sounds::{self, Place};
@@ -71,6 +72,8 @@ pub struct Timeline {
     /// Pixels.
     pub scroll: Vec2,
     pub cell: f32,
+    /// Frames it is on the way to show, from side to side.
+    pub goal: Option<(f32, f32)>,
     /// Selected drawings of the current layer, if more than the current one.
     pub range: Option<RangeInclusive<usize>>,
     /// Layers that are selected as well.
@@ -97,6 +100,7 @@ impl Default for Timeline {
         Timeline {
             scroll: Vec2::ZERO,
             cell: 20.0,
+            goal: None,
             range: None,
             picked: Picked::default(),
             type_exposure: false,
@@ -154,6 +158,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui,
         |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
+            app.glide.around(View::Timeline, ui.max_rect());
             transport(app, ui);
             if app.prefs.show_shots {
                 shots(app, ui);
@@ -217,9 +222,9 @@ fn transport(app: &mut App, ui: &mut Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !tiny {
                     let zoom =
-                        egui::Slider::new(&mut app.timeline.cell, 3.0..=90.0).logarithmic(true).show_value(false);
+                        egui::Slider::new(&mut app.timeline.cell, CELL.0..=CELL.1).logarithmic(true).show_value(false);
                     ui.spacing_mut().slider_width = 80.0;
-                    ui.add(zoom).on_hover_text("Timeline zoom (Ctrl + wheel)");
+                    ui.add(zoom).on_hover_text("Timeline zoom");
                     ui.add_space(6.0);
                 }
                 ui.toggle_value(&mut app.prefs.show_shots, "Shots").on_hover_text("Show the shots of this project");
@@ -480,6 +485,15 @@ fn tracks(app: &mut App, ui: &mut Ui) {
 fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
     let hovered = ui.rect_contains_pointer(area) && !egui::Popup::is_any_open(ui.ctx());
     let t = &mut app.timeline;
+    t.go_to_goal(ui, body);
+    match app.glide.step(View::Timeline, area) {
+        Some(Step::Pan(by)) => {
+            t.goal = None;
+            t.scroll -= by;
+        }
+        Some(Step::Zoom(from, by)) => zoom_cells(t, body, from.x, closer(by.x + by.y)),
+        None => {}
+    }
     if hovered {
         let pointer = ui.input(|i| i.pointer.hover_pos()).unwrap_or(body.center());
         for e in ui.input(|i| i.events.clone()) {
@@ -489,6 +503,7 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
                 }
                 continue;
             };
+            t.goal = None;
             let k = if unit == egui::MouseWheelUnit::Point { 1.0 } else { 40.0 };
             if modifiers.command {
                 zoom_cells(t, body, pointer.x, (delta.y * k * 0.004).exp());
@@ -521,29 +536,24 @@ fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, rows: usize) {
     t.scroll.x = t.scroll.x.max(0.0);
 }
 
+/// How wide a frame can be.
+pub const CELL: (f32, f32) = (0.2, 120.0);
+
 pub fn zoom_cells(t: &mut Timeline, body: Rect, at: f32, factor: f32) {
     let f = (at - body.left() + t.scroll.x) / t.cell;
-    t.cell = (t.cell * factor).clamp(3.0, 90.0);
+    t.goal = None;
+    t.cell = (t.cell * factor).clamp(CELL.0, CELL.1);
     t.scroll.x = f * t.cell - (at - body.left());
 }
 
 fn scrollbar(app: &mut App, ui: &mut Ui, g: &Grid) {
-    let total = (app.shot().len() as f32 + 24.0) * g.cell;
-    let view = g.rect.width();
-    if total <= view && g.scroll.x <= 0.0 {
-        return;
-    }
-    let total = total.max(g.scroll.x + view);
-    let track = Rect::from_min_max(pos2(g.rect.left(), g.rect.bottom() - 9.0), g.rect.max);
-    let k = track.width() / total;
-    let w = (view * k).max(24.0);
-    let x = track.left() + g.scroll.x * k;
-    let r = ui.interact(track, Id::unique("timeline-scroll"), Sense::click_and_drag());
-    let color = if r.hovered() || r.dragged() { theme::DIM } else { theme::HOVER };
-    let thumb = Rect::from_min_size(pos2(x, track.top() + 2.0), vec2(w, 5.0));
-    ui.painter().rect_filled(thumb, 3.0, color);
-    if r.dragged() {
-        app.timeline.scroll.x = (g.scroll.x + r.drag_delta().x / k).max(0.0);
+    let (width, t) = (g.rect.width(), &mut app.timeline);
+    let seen = t.scroll.x / t.cell..(t.scroll.x + width) / t.cell;
+    let total = app.project.shots[app.cursor.shot].len() as f32 + 24.0;
+    if let Some(s) = glide::bar(ui, Id::unique("timeline-scroll"), g.rect, seen, total) {
+        t.goal = None;
+        t.cell = (width / (s.to - s.from)).clamp(CELL.0, CELL.1);
+        t.scroll.x = if s.left { s.to * t.cell - width } else { s.from * t.cell }.max(0.0);
     }
 }
 

@@ -15,13 +15,14 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6, 2));
     egui::Panel::top("menu").frame(frame).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            let other = if app.film.on { Place::Draw } else { Place::Edit };
+            let now = if app.film.on { Place::Edit } else { Place::Draw };
+            let fits = |c: Cmd| [now, Place::Both].contains(&c.place());
             for (section, list) in TABLE.iter().filter(|s| ![HELD, PAINT].contains(&s.0)) {
-                if list.iter().all(|c| c.0.place() == other) {
+                if !list.iter().any(|c| fits(c.0)) {
                     continue;
                 }
                 ui.menu_button(*section, |ui| {
-                    for (cmd, ..) in list.iter().filter(|c| c.0.place() != other) {
+                    for (cmd, ..) in list.iter().filter(|c| fits(c.0)) {
                         // These two are in a menu of their own.
                         if matches!(cmd, Cmd::LayerPresets | Cmd::SavePreset) {
                             continue;

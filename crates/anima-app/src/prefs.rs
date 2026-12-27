@@ -212,7 +212,8 @@ pub struct Prefs {
     pub fg: [f32; 3],
     pub bg: [f32; 3],
     pub keys: KeyPrefs,
-    /// The wheel changes the brush; with Ctrl it zooms.
+    /// Where this was before it became a part of the keys.
+    #[serde(skip_serializing)]
     pub wheel_resizes: bool,
     pub onion: Onion,
     pub flip: Flip,
@@ -284,7 +285,9 @@ impl Prefs {
 
     pub fn load() -> Prefs {
         let text = std::fs::read(Self::path()).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
+        let mut p: Prefs = serde_json::from_slice(&text).unwrap_or_default();
+        p.keys.hand.wheel_resizes |= std::mem::take(&mut p.wheel_resizes);
+        p
     }
 
     pub fn save(&self) {
