@@ -14,6 +14,7 @@ use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, File, Kind, Look, Node, Source, Value};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
+use crate::guide::{self, Guide};
 use crate::image::{Image, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::motion::{self, Beyond, Channel, Curve, Grip, Motion};
@@ -32,9 +33,9 @@ const HEADER: u64 = 24;
 /// 1: the first one. 2: sound, and layers that colour in lines. 3: cameras,
 /// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
 /// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
-/// by curves. Files that do not use these are still written in the oldest version
-/// that can hold them.
-const VERSION: u32 = 7;
+/// by curves. 8: guides for drawing. Files that do not use these are still written
+/// in the oldest version that can hold them.
+const VERSION: u32 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -685,6 +686,21 @@ struct ShotDto {
     /// By place in the list of looks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     look: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guide: Option<GuideDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GuideDto {
+    kind: guide::Kind,
+    eye: (f32, f32),
+    #[serde(default)]
+    tilt: f32,
+    one: f32,
+    two: [f32; 2],
+    third: (f32, f32),
+    corner: (f32, f32),
+    spacing: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -835,6 +851,10 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
             camera: s.camera.whole().filter(|v| **v != View::default()).map(view_out),
             camera_curves: s.camera.whole().is_none().then(|| camera_out(&s.camera)),
             look: s.look.and_then(|id| project.looks.iter().position(|l| l.id == id)).map(|i| i as u32),
+            guide: s.guide.map(|g| {
+                let Guide { kind, eye, tilt, one, two, third, corner, spacing } = g.sane();
+                GuideDto { kind, eye, tilt, one, two, third, corner, spacing }
+            }),
             layers: s
                 .layers
                 .iter()
@@ -929,6 +949,7 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
         version: match (newest, colored || !clips.is_empty()) {
+            _ if project.shots.iter().any(|s| s.guide.is_some()) => 8,
             _ if project.shots.iter().any(|s| s.camera.whole().is_none()) => 7,
             _ if needs_new_curves(project) => 6,
             _ if moving => 5,
@@ -1057,6 +1078,10 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
             None => s.camera.map(|v| view_in(v).into()).unwrap_or_default(),
         };
         shot.look = s.look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
+        shot.guide = s.guide.map(|g| {
+            let GuideDto { kind, eye, tilt, one, two, third, corner, spacing } = g;
+            Guide { kind, eye, tilt, one, two, third, corner, spacing }.sane()
+        });
         let mut layers = Vec::new();
         let mut colored = Vec::new();
         let mut follows = Vec::new();

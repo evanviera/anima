@@ -145,7 +145,11 @@ pub struct StrokeParams {
 
 /// What the pen did during a stroke, to do it again elsewhere.
 #[derive(Clone, Debug, Default)]
-pub struct Path(Vec<Input>);
+pub struct Path {
+    inputs: Vec<Input>,
+    /// It has been cleaned up already, so the stabiliser leaves it alone.
+    exact: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Input {
@@ -160,7 +164,12 @@ impl Path {
         let at = |(i, (x, y)): (usize, (f32, f32))| {
             Input::Move(InputSample { x, y, pressure: 1.0, time: i as f64 * 0.01, ..Default::default() })
         };
-        Path(points.into_iter().enumerate().map(at).collect())
+        Path { inputs: points.into_iter().enumerate().map(at).collect(), exact: false }
+    }
+
+    /// Goes through all of these, whatever the smoothing of the brush.
+    pub fn exact(samples: impl IntoIterator<Item = InputSample>) -> Path {
+        Path { inputs: samples.into_iter().map(Input::Move).collect(), exact: true }
     }
 }
 
@@ -312,7 +321,10 @@ impl Stroke {
     /// Draws a recorded stroke onto another drawing. None if nothing changes.
     pub fn replay(path: &Path, brush: &Brush, params: StrokeParams, base: &Arc<Image>) -> Option<Image> {
         let mut stroke = Stroke::new(brush, params, base.clone());
-        for i in &path.0 {
+        if path.exact {
+            stroke.tau = 0.0;
+        }
+        for i in &path.inputs {
             match i {
                 Input::Move(s) => stroke.push(*s),
                 Input::Rest(time) => stroke.tick(*time),
@@ -330,7 +342,7 @@ impl Stroke {
 
     /// Adds a pen sample in canvas pixels.
     pub fn push(&mut self, s: InputSample) {
-        self.path.0.push(Input::Move(s));
+        self.path.inputs.push(Input::Move(s));
         self.add(s);
     }
 
@@ -358,7 +370,7 @@ impl Stroke {
         if self.finished || time - raw.time < 0.004 {
             return;
         }
-        self.path.0.push(Input::Rest(time));
+        self.path.inputs.push(Input::Rest(time));
         let resting = self.smooth.is_some_and(|s| s.dist(&raw) < 0.25);
         if self.tau > 0.0 && !resting {
             self.add(InputSample { time, ..raw });
