@@ -3,7 +3,7 @@
 
 use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
-use crate::graph::{beyond_choices, ease_choices};
+use crate::graph::{beyond_choices, curve_choices, ease_choices};
 use crate::theme::{self, Icon};
 use crate::timeline::{scrub_to, Drag, Grid};
 use anima_core::camera::Camera;
@@ -63,7 +63,10 @@ impl App {
     /// Frames with keys and how it goes on from there.
     fn keys_of(&self, row: Row) -> Vec<(i32, Ease)> {
         match row {
-            Row::Camera => self.shot().camera.keys().iter().map(|k| (k.frame, k.ease)).collect(),
+            Row::Camera => {
+                let c = &self.shot().camera;
+                c.key_frames().into_iter().map(|f| (f, c.ease_at(f).unwrap_or_default())).collect()
+            }
             Row::Motion => {
                 let keys = self.motion_keys().into_iter();
                 keys.map(|f| (f, self.motion_ease(f).unwrap_or_default())).collect()
@@ -134,7 +137,7 @@ pub fn show(app: &mut App, ui: &mut Ui, g: &Grid, rows: &[Row], area: Rect) {
                 p.hline(x, y, Stroke::new(1.5, theme::ACCENT_DIM));
             }
         }
-        if let (Row::Motion, Some(first), Some(last)) = (row, keys.first(), keys.last()) {
+        if let (Row::Camera | Row::Motion, Some(first), Some(last)) = (row, keys.first(), keys.last()) {
             // It is on its way there as well.
             let line = |a: f32, b: f32| {
                 let ends = [pos2(a.max(area.left()), y), pos2(b.min(area.right()), y)];
@@ -142,7 +145,10 @@ pub fn show(app: &mut App, ui: &mut Ui, g: &Grid, rows: &[Row], area: Rect) {
                     p.extend(egui::Shape::dashed_line(&ends, Stroke::new(1.5, theme::ACCENT_DIM), 4.0, 4.0));
                 }
             };
-            let (before, after) = app.motion_goes_on();
+            let (before, after) = match row {
+                Row::Camera => app.shot().camera.goes_on(),
+                _ => app.motion_goes_on(),
+            };
             if before {
                 line(area.left(), middle(first.0) - r);
             }
@@ -231,7 +237,8 @@ fn menu(app: &mut App, ui: &mut Ui, row: Row) {
     let key = app.keys_of(row).into_iter().find(|k| k.0 == frame);
     if let Some((_, ease)) = key {
         ui.weak("To the next key");
-        if let Some(e) = ease_choices(ui, ease.into(), false) {
+        let choices = if row == Row::Look { ease_choices } else { curve_choices };
+        if let Some(e) = choices(ui, ease.into(), false) {
             match row {
                 Row::Camera => app.edit_shot("Camera easing", |s, _| s.camera.set_ease(frame, e)),
                 Row::Motion => app.set_motion_ease(frame, e),

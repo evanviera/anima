@@ -81,7 +81,7 @@ These are the keys of Anima's own layout. For another one press `F1` and choose 
 
 - **Auto new** adds a drawing when you paint on an empty frame.
 - **Auto split** splits a hold when you paint in the middle of it, so the frames before stay as they were. With it off you change the drawing for as long as it is held.
-- What a layer does **before its first and after its last drawing** (nothing, hold, repeat, ping-pong) is in the layer's right-click menu.
+- What a layer does **after its last drawing** (nothing, hold, repeat, ping-pong) is chosen with the small button right behind that drawing. What it does before the first one is in the layer's right-click menu.
 - **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
 - **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
 - A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
@@ -185,9 +185,11 @@ Every shot has a camera. Until you move it, it shows the whole paper, and nothin
 
 With the camera tool, drag inside the frame to pan, a corner to zoom and just outside a corner to turn. The first key is set with `Shift+D` or in the camera row of the timeline; from then on every change sets one. Drag the keys in that row to move them; easing and the rest are in their right-click menu.
 
-While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: position, zoom and turn. A key of the camera holds all of them, so dragged in time they go together, and dragged up or down only the value you grab changes. How it gets from key to key is chosen with `T`; there are no handles to bend.
+While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: position, zoom and turn, each with a curve and keys of its own. They are bent like those of [layers](#layer-motion).
 
-Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is dimmed, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
+**How dark it is outside of the frame** is set with the *Outside* slider in the corner of the canvas, or beside the options of the camera tool. All the way up it is black, and nothing out there can be seen. Double-click for the usual.
+
+Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
 ## Layer motion
 
@@ -197,7 +199,7 @@ Whole layers and folders can move by themselves, without a new drawing for every
 
 1. **Choose the layer motion tool** (`Shift+M`). Drag the layer to move it, a handle to scale it and next to the box to turn it. `Shift` keeps to the proportions, one direction or steps of 15°, and `Alt` scales from the opposite side. Without keys this counts for the whole shot.
 2. **Set the first key** with `Shift+A` or the diamond at the top. From then on every change sets a key at the frame you are on. The path of the layer is on the canvas, with its keys, which can be dragged there too.
-3. **Refine it in the graph** (`Shift+F6`) under the timeline. Every value has a curve: position, scale, rotation and opacity. Drag keys and handles, double-click a curve to add a key, drag a box around several. `Shift` keeps to one direction, and `Alt`, pressed on the way, bends only one side of a key. The keys are those of Blender, listed below.
+3. **Refine it in the graph** (`Shift+F6`) under the timeline. Every value has a curve: position, scale, rotation and opacity. Drag keys, double-click a curve to add one, drag a box around several. The bar above the curves makes them *Constant*, *Linear* or *Bezier*. With *Bezier*, drag the ends of the handles to bend the curve: the longer a handle, the stronger it pulls. `Shift` keeps to one direction, and `Alt`, pressed on the way, bends only one side of a key. The bar also has the key in hand in numbers, with the length and height of its handles. The keys are those of Blender, listed below.
 4. **Turn it into drawings** when you want to go on by hand. *Motion › Turn motion into drawings…* makes real drawings where the layer moves, on ones, twos or as you like. The moving layer can stay below, hidden. You never have to do this: moving layers play and export as they are.
 
 - Drag the **pivot** with `Ctrl` to turn and scale around another point. It snaps to the corners, the edges and the middle.
@@ -211,8 +213,8 @@ Whole layers and folders can move by themselves, without a new drawing for every
 
 | | |
 |---|---|
-| How it goes on to the next key: even, slow start or end, hold, bounce, spring… | `T` |
-| Kind of handles | `V` |
+| How it goes on to the next key: constant, linear, Bezier, or ready-made like bounce and spring | `T` |
+| Kind of handles: automatic, aligned, free, vector, flat | `V` |
 | What comes before the first and after the last key | `Shift+E` |
 | Move, scale, duplicate keys | `G` `S` `Shift+D` |
 | Add a key at the playhead, delete | `I`, `X` |
@@ -248,6 +250,7 @@ Switch between *Draw* and *Edit* at the top right or with `Shift+Tab`. The first
 
 - **Double-click a clip** to draw on that shot at that frame. `Shift+Tab` brings you back to the same place. While you draw, you see and hear the sound that the film has there.
 - **A clip that was never trimmed stands for the whole shot.** When the shot gets longer or shorter, so does the clip, and what comes after moves along. Once you trim it, your cut stays, and the timeline of the shot shows in blue which frames the film uses. The others are dimmed, but nothing is deleted. *Whole shot* on the right goes back.
+- **Playing in *Draw* keeps to the edit:** a shot plays from its in to its out, and *Play all* leaves out shots that the film does not use. Turn off *As edited* beside *Play all* to play everything there is.
 - **A clip can be longer than its shot:** it holds the last drawing.
 - **Several edits:** the menu at the right of the timeline duplicates, renames and switches between versions of the film.
 

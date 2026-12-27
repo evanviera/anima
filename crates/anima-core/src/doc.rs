@@ -1027,7 +1027,7 @@ impl Project {
     /// area and colouring in lines end here.
     pub fn stage(&self, shot: &Shot) -> IRect {
         let canvas = self.canvas();
-        if camera::untouched(&shot.camera) {
+        if shot.camera.is_untouched() {
             return canvas;
         }
         let depths = self.depths(shot);

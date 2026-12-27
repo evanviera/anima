@@ -8,7 +8,7 @@
 
 use super::{Cut, Moment, Source, Strip, Track};
 use crate::blend::BlendMode;
-use crate::camera::Camera;
+use crate::camera::View;
 use crate::color::unpremultiply;
 use crate::doc::Project;
 use crate::export::{self, Codec, Movies, Progress, Range, Recording};
@@ -137,7 +137,7 @@ impl Sender<'_> {
     fn picture(&mut self, s: &Strip, need: (u32, u32)) -> Option<Item> {
         let size = (self.p.width, self.p.height);
         let item = |media, from| Item { media, from, scale: 100.0, level: s.opacity.value.clamp(0.0, 1.0) };
-        let still = s.view == Camera::default() && !s.opacity.is_keyed() && s.fade == [0; 2];
+        let still = s.view == View::default() && !s.opacity.is_keyed() && s.fade == [0; 2];
         let title = s.title(self.p).to_owned();
         match &s.source {
             Source::Sound(_) => return None,

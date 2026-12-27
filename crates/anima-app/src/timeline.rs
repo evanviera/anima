@@ -179,7 +179,8 @@ fn transport(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             // What there is no room for in a narrow window.
             let used = app.used_in_film();
-            let room = ui.available_width() - if used.is_empty() { 0.0 } else { 90.0 };
+            let edited = app.project.cut().is_some();
+            let room = ui.available_width() - if used.is_empty() { 0.0 } else { 90.0 } - if edited { 72.0 } else { 0.0 };
             let (wide, tiny) = (room > 1270.0, room < 1070.0);
             ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
             commands::icon(app, ui, Cmd::FirstFrame, Icon::First, 24.0);
@@ -249,6 +250,16 @@ fn transport(app: &mut App, ui: &mut Ui) {
                 ui.toggle_value(&mut app.prefs.show_shots, "Shots").on_hover_text("Show the shots of this project");
                 ui.toggle_value(&mut app.prefs.play_project, "Play all")
                     .on_hover_text("Play the whole project instead of this shot");
+                if edited {
+                    let tip = "Plays only what the edit uses of a shot, from its in to its out. Turn it off to play all \
+                               there is of every shot";
+                    if ui.toggle_value(&mut app.prefs.play_edit, "As edited").on_hover_text(tip).changed()
+                        && app.player.is_some()
+                    {
+                        app.stop();
+                        app.toggle_play();
+                    }
+                }
                 nodes::button(app, ui);
                 let mut on = app.graph.open;
                 if ui.toggle_value(&mut on, "Graph").on_hover_text(Cmd::MotionGraph.tip(ui.ctx())).clicked() {
@@ -484,6 +495,7 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     ui.painter().rect_filled(body, 0.0, theme::SUNKEN);
     paint_tracks(app, ui, &grid);
     track_input(app, ui, &grid);
+    tails(app, ui, &grid);
     sounds::input(app, ui, &grid);
     let keys = Rect::from_min_max(ruler.left_bottom(), body.right_top());
     keyrows::show(app, ui, &grid, &keyed, keys);
@@ -959,14 +971,82 @@ fn behaviours(p: &egui::Painter, g: &Grid, l: &Layer, end: u32, y: egui::Rangef,
             run = Some((f, i));
         }
     }
-    for (b, x, align) in [
-        (l.pre, g.x(l.start as f32) - 6.0, Align2::RIGHT_CENTER),
-        (l.post, g.x(l.end() as f32) + 6.0, Align2::LEFT_CENTER),
-    ] {
+    let after = tail_rect(g, l, y.center()).right() + 4.0;
+    for (b, x, align) in
+        [(l.pre, g.x(l.start as f32) - 6.0, Align2::RIGHT_CENTER), (l.post, after, Align2::LEFT_CENTER)]
+    {
         if b != Behavior::None {
             p.text(pos2(x, y.center()), align, b.label(), FontId::proportional(10.0), theme::DIM);
         }
     }
+}
+
+/// The button after the last drawing. The end of that can still be dragged.
+fn tail_rect(g: &Grid, l: &Layer, y: f32) -> Rect {
+    Rect::from_center_size(pos2(g.x(l.end() as f32) + 15.0, y), Vec2::splat(18.0))
+}
+
+/// What comes after the last drawing, in small: nothing, the same one on and
+/// on, all again, or back and forth.
+fn paint_tail(p: &egui::Painter, r: Rect, b: Behavior, color: Color32) {
+    let (c, line) = (r.center(), Stroke::new(1.5, color));
+    let arrow = |tip: egui::Pos2, way: f32| {
+        let back = |y: f32| tip + vec2(-3.0 * way, y);
+        p.add(egui::Shape::line(vec![back(-3.0), tip, back(3.0)], line));
+    };
+    let (left, right) = (c - vec2(5.0, 0.0), c + vec2(5.0, 0.0));
+    match b {
+        Behavior::None => {
+            p.vline(c.x - 3.0, c.y - 4.5..=c.y + 4.5, line);
+            for x in [0.5, 4.5] {
+                p.circle_filled(c + vec2(x, 0.0), 0.9, color);
+            }
+        }
+        Behavior::Hold => {
+            p.vline(left.x, c.y - 4.5..=c.y + 4.5, line);
+            p.line_segment([left, right], line);
+            arrow(right, 1.0);
+        }
+        Behavior::Repeat => Icon::Loop.paint(p, r.shrink(2.0), color),
+        Behavior::PingPong => {
+            p.line_segment([left, right], line);
+            arrow(left, -1.0);
+            arrow(right, 1.0);
+        }
+    }
+}
+
+/// A button after the last drawing of every layer, with what comes there.
+fn tails(app: &mut App, ui: &mut Ui, g: &Grid) {
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(g.rect.intersect(clip));
+    for (row, &idx) in g.rows.iter().enumerate() {
+        let l = &app.shot().layers[idx];
+        let r = tail_rect(g, l, g.y(row) + ROW / 2.0);
+        if !free_timing(l) || !g.rect.intersects(r) || app.timeline.drag.is_some() {
+            continue;
+        }
+        let (now, name) = (l.post, l.name.clone());
+        // It takes drags as well, or they would go to the track under it.
+        let b = ui.interact(r, Id::unique(("tail", l.id)), Sense::click_and_drag());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&b));
+        let p = ui.painter();
+        let color = match now {
+            _ if b.hovered() || open => Color32::WHITE,
+            Behavior::None => theme::DIM,
+            _ => theme::ACCENT,
+        };
+        let fill = if b.hovered() || open { theme::HOVER } else { theme::RAISED.gamma_multiply(0.9) };
+        p.rect(r, 3.0, fill, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
+        paint_tail(p, r, now, color);
+        egui::Popup::menu(&b).show(|ui| {
+            ui.weak(format!("After the last drawing of {name}"));
+            behaviour_choices(app, ui, idx, false);
+            write_out(app, ui, idx);
+        });
+        b.on_hover_text(format!("After the last drawing: {}. Click to choose", now.label()));
+    }
+    ui.set_clip_rect(clip);
 }
 
 fn track_input(app: &mut App, ui: &mut Ui, g: &Grid) {
@@ -1371,24 +1451,39 @@ fn behaviour_menus(app: &mut App, ui: &mut Ui, idx: usize) {
     if l.timing != Timing::Free {
         return;
     }
-    for (label, now, before) in [("Before the first drawing", l.pre, true), ("After the last drawing", l.post, false)] {
-        ui.menu_button(label, |ui| {
-            for b in Behavior::ALL {
-                if ui.selectable_label(now == b, b.label()).clicked() {
-                    let list = app.along_with(idx);
-                    app.edit_shot(label, |s, _| {
-                        for i in s.leaves(&list) {
-                            let l = s.layer_mut(i);
-                            if l.timing == Timing::Free {
-                                *(if before { &mut l.pre } else { &mut l.post }) = b;
-                            }
-                        }
-                    });
-                    ui.close();
-                }
-            }
-        });
+    for (label, before) in [("Before the first drawing", true), ("After the last drawing", false)] {
+        ui.menu_button(label, |ui| behaviour_choices(app, ui, idx, before));
     }
+    write_out(app, ui, idx);
+}
+
+/// What there can be before the first drawing or after the last one.
+fn behaviour_choices(app: &mut App, ui: &mut Ui, idx: usize, before: bool) {
+    let l = &app.shot().layers[idx];
+    let (now, label) = if before { (l.pre, "Before the first drawing") } else { (l.post, "After the last drawing") };
+    for b in Behavior::ALL {
+        let about = match b {
+            Behavior::None => "Nothing is there",
+            Behavior::Hold => "The drawing stays on",
+            Behavior::Repeat => "All drawings again and again, in a loop",
+            Behavior::PingPong => "All drawings back and forth",
+        };
+        if ui.selectable_label(now == b, b.label()).on_hover_text(about).clicked() {
+            let list = app.along_with(idx);
+            app.edit_shot(label, |s, _| {
+                for i in s.leaves(&list) {
+                    let l = s.layer_mut(i);
+                    if l.timing == Timing::Free {
+                        *(if before { &mut l.pre } else { &mut l.post }) = b;
+                    }
+                }
+            });
+            ui.close();
+        }
+    }
+}
+
+fn write_out(app: &mut App, ui: &mut Ui, idx: usize) {
     if app.shot().layers[idx].pre != Behavior::None || app.shot().layers[idx].post != Behavior::None {
         let tip = "Turns the repeated drawings into real ones, up to the end of the shot";
         if ui.button("Write out repeats").on_hover_text(tip).clicked() {

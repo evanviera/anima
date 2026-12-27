@@ -3,11 +3,11 @@
 
 use crate::app::{App, Tool};
 use crate::commands::{self, Cmd};
-use crate::graph::ease_choices;
+use crate::graph::curve_choices;
+use crate::panels::bar_slider;
 use crate::theme::{self, Icon};
-use anima_core::camera::{self, Pose};
+use anima_core::camera::Pose;
 use anima_core::geom::{Affine, IRect};
-use anima_core::keyed::Ease;
 use egui::{pos2, vec2, Color32, CursorIcon, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, Vec2};
 
 /// What a drag changes, by where it begins.
@@ -101,7 +101,7 @@ impl App {
 
     /// The camera matters in this shot, or is about to.
     pub fn camera_in_use(&self) -> bool {
-        self.tool == Tool::Camera || !camera::untouched(&self.shot().camera)
+        self.tool == Tool::Camera || !self.shot().camera.is_untouched()
     }
 
     /// Corners of the frame on screen, clockwise from the top left.
@@ -142,10 +142,8 @@ impl App {
 
     pub fn toggle_camera_key(&mut self) {
         let frame = self.cursor.frame as i32;
-        if self.shot().camera.key_at(frame).is_some() {
-            self.edit_shot("Remove camera key", |s, _| {
-                s.camera.remove_key(frame);
-            });
+        if self.shot().camera.has_key(frame) {
+            self.edit_shot("Remove camera key", |s, _| s.camera.remove_key(frame));
         } else {
             let pose = self.pose();
             self.edit_shot("Camera key", |s, _| s.camera.add_key(frame, pose));
@@ -181,8 +179,10 @@ impl App {
             let p = m.apply(x, y);
             pos2(p.0, p.1)
         };
-        if let (Some(a), Some(b), false) = (c.keys().first(), c.keys().last(), self.canvas.look_through) {
-            let (from, to) = (a.frame.max(0), b.frame.min(self.shot().len() as i32));
+        let (keys, end) = (c.key_frames(), self.shot().len() as i32);
+        if let (Some(a), Some(b), false) = (keys.first(), keys.last(), self.canvas.look_through) {
+            let on = c.goes_on();
+            let (from, to) = (if on.0 { 0 } else { *a.max(&0) }, if on.1 { end } else { *b.min(&end) });
             let step = ((to - from) / 400).max(1) as usize;
             let way: Vec<Pos2> = (from..=to).step_by(step).map(|f| on_screen(&c.at(f))).collect();
             if way.windows(2).any(|w| w[0].distance(w[1]) > 0.5) {
@@ -190,8 +190,8 @@ impl App {
                 painter.add(Shape::line(way.clone(), Stroke::new(1.0, theme::ACCENT)));
                 painter.extend(way.iter().map(|p| Shape::circle_filled(*p, 1.6, theme::ACCENT)));
             }
-            for k in c.keys() {
-                painter.circle(on_screen(&k.value), 4.0, theme::PANEL, Stroke::new(1.5, theme::ACCENT));
+            for f in keys {
+                painter.circle(on_screen(&c.at(f)), 4.0, theme::PANEL, Stroke::new(1.5, theme::ACCENT));
             }
         }
         painter.add(line(1.5, theme::ACCENT));
@@ -255,19 +255,20 @@ pub fn options(app: &mut App, ui: &mut Ui) {
     commands::icon(app, ui, Cmd::NextCameraKey, Icon::Next, 22.0);
     let frame = app.cursor.frame as i32;
     let c = &app.shot().camera;
-    let key = c.key_at(frame).map(|k| k.frame).or(c.prev_key(frame));
+    let key = if c.has_key(frame) { Some(frame) } else { c.prev_key(frame) };
     if let Some(k) = key {
-        let now = c.key_at(k).map_or(Ease::default(), |k| k.ease);
+        let now = c.ease_at(k);
         let mut new = None;
         egui::ComboBox::from_id_salt("ease")
             .width(130.0)
-            .selected_text(now.label())
-            .show_ui(ui, |ui| new = ease_choices(ui, Some(now), false))
+            .selected_text(now.map_or("Different", |e| e.curve_label()))
+            .show_ui(ui, |ui| new = curve_choices(ui, now, false))
             .response
-            .on_hover_text("How the camera goes from this key to the next");
+            .on_hover_text("How the camera goes from this key to the next. The graph has handles to shape it");
         if let Some(e) = new {
             app.edit_shot("Camera easing", |s, _| s.camera.set_ease(k, e));
         }
+        commands::icon(app, ui, Cmd::MotionGraph, Icon::Graph, 22.0);
     } else {
         ui.weak("No keys: the camera stands still");
     }
@@ -278,6 +279,12 @@ pub fn options(app: &mut App, ui: &mut Ui) {
             app.run(c, ui.ctx());
         }
     }
+    let shade = &mut app.prefs.passepartout;
+    ui.scope(|ui| {
+        bar_slider(ui, "Outside", shade, 0.0..=1.0, false, "%");
+    })
+    .response
+    .on_hover_text(crate::canvas::PASSEPARTOUT);
     ui.weak("Drag inside to move, a corner to zoom, just outside a corner to turn.");
 }
 

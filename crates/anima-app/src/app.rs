@@ -28,7 +28,6 @@ use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
 use crate::update::Updates;
 use crate::{canvas, dialogs, panels, presets, timeline};
-use anima_core::camera;
 use anima_core::history::Cursor;
 use anima_core::{
     Behavior, Brush, History, IRect, Image, Instance, Layer, Mark, Mask, Project, Shot, StrokeMode, Timing,
@@ -656,7 +655,7 @@ impl App {
             Cmd::ReplaceColors => self.swap.is_some(),
             Cmd::RoughEraser => self.tool == Tool::Eraser && self.prefs.rough.erase,
             Cmd::Lines => self.lines.on(),
-            Cmd::CameraKey => self.shot().camera.key_at(self.cursor.frame as i32).is_some(),
+            Cmd::CameraKey => self.shot().camera.has_key(self.cursor.frame as i32),
             Cmd::MotionKey => self.on_motion_key(),
             Cmd::StillLayers => self.canvas.at_home,
             Cmd::MotionGraph => self.graph.open,
@@ -692,7 +691,7 @@ impl App {
             Cmd::MovePegs => self.pegs.on || self.pegs.any_moved(),
             Cmd::PrevCameraKey => self.shot().camera.prev_key(self.cursor.frame as i32).is_some_and(|f| f >= 0),
             Cmd::NextCameraKey => self.shot().camera.next_key(self.cursor.frame as i32).is_some(),
-            Cmd::ResetCamera => !camera::untouched(&self.shot().camera),
+            Cmd::ResetCamera => !self.shot().camera.is_untouched(),
             Cmd::PrevMotionKey
             | Cmd::NextMotionKey
             | Cmd::ClearMotionKeys
@@ -856,7 +855,7 @@ impl App {
             | Cmd::LockTiming => self.timing_command(cmd),
             Cmd::Clear | Cmd::DeleteDrawing if self.tool == Tool::Camera => {
                 // The keys in hand are those of the camera.
-                if self.shot().camera.key_at(frame as i32).is_some() {
+                if self.shot().camera.has_key(frame as i32) {
                     self.toggle_camera_key();
                 } else {
                     self.toast("The camera has no key here. Choose another tool to clear drawings.");

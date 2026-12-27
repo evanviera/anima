@@ -15,6 +15,8 @@ pub struct Player {
     pub from: Cursor,
     started: f64,
     part: Part,
+    /// Leaves out what the edit does not use.
+    edit: bool,
     /// Go back to where playback was started from.
     home: Option<Cursor>,
     /// When the last pictures appeared, to measure the real frame rate.
@@ -30,43 +32,77 @@ pub enum Part {
     Section(usize, Range<u32>),
 }
 
-impl Part {
-    fn sections(&self, p: &Project) -> Vec<(usize, Range<u32>)> {
-        match self {
-            Part::Project => (0..p.shots.len()).map(|s| (s, p.shots[s].range())).collect(),
-            Part::Shot(s) => vec![(*s, p.shots[*s].range())],
+/// Stretches of shots that are played one after the other. Never empty.
+struct Sections(Vec<(usize, Range<u32>)>);
+
+impl Sections {
+    /// What there is to play of a project. With `edit` only what the film uses
+    /// of its shots. Playing begins in the shot `on`, which is there in any case.
+    fn new(p: &Project, part: &Part, edit: bool, on: usize) -> Sections {
+        let used = |s: usize| {
+            let whole = vec![p.shots[s].range()];
+            let Some(cut) = p.cut().filter(|_| edit) else { return whole };
+            let parts = cut.parts_of(&p.shots[s]);
+            if parts.is_empty() && s == on {
+                whole
+            } else {
+                parts
+            }
+        };
+        let of = |s: usize| used(s).into_iter().map(move |r| (s, r));
+        Sections(match part {
+            Part::Project => (0..p.shots.len()).flat_map(of).collect(),
+            Part::Shot(s) => of(*s).collect(),
             Part::Section(s, r) => vec![(*s, r.clone())],
-        }
+        })
     }
 
     /// (shot, frame) of the `n`th picture.
-    fn locate(&self, p: &Project, n: u32) -> (usize, u32) {
+    fn locate(&self, n: u32) -> (usize, u32) {
         let mut left = n;
-        let sections = self.sections(p);
-        for (s, r) in &sections {
+        for (s, r) in &self.0 {
             let len = r.end - r.start;
             if left < len {
                 return (*s, r.start + left);
             }
             left -= len;
         }
-        (sections[0].0, 0)
+        (self.0[0].0, self.0[0].1.start)
     }
 
-    fn total(&self, p: &Project) -> u32 {
-        self.sections(p).iter().map(|(_, r)| r.end - r.start).sum::<u32>().max(1)
+    fn total(&self) -> u32 {
+        self.0.iter().map(|(_, r)| r.end - r.start).sum::<u32>().max(1)
+    }
+
+    /// Which picture a frame is, or the next one of the shot that is played.
+    fn offset(&self, shot: usize, frame: u32) -> u32 {
+        let (mut before, mut first) = (0, None);
+        for (s, r) in &self.0 {
+            if *s == shot {
+                if frame < r.end {
+                    return before + frame.saturating_sub(r.start);
+                }
+                first = first.or(Some(before));
+            }
+            before += r.end - r.start;
+        }
+        first.unwrap_or(0)
     }
 }
 
 impl Player {
     pub fn start(p: &Project, at: Cursor, now: f64, prefs: &Prefs) -> Player {
-        let r = p.shots[at.shot].range();
-        // From the end (or outside the marks), start over.
-        let frame = if at.frame + 1 >= r.end || at.frame < r.start { r.start } else { at.frame };
+        let part = if prefs.play_project { Part::Project } else { Part::Shot(at.shot) };
+        // From the end of the shot (or what is played of it), start over.
+        let here = Sections::new(p, &Part::Shot(at.shot), prefs.play_edit, at.shot);
+        let end = here.0.last().map_or(0, |(_, r)| r.end);
+        let n = if at.frame + 1 >= end { 0 } else { here.offset(at.shot, at.frame) };
+        let frame = here.locate(n).1;
         Player {
             from: Cursor { frame, ..at },
             started: now,
-            part: if prefs.play_project { Part::Project } else { Part::Shot(at.shot) },
+            part,
+            edit: prefs.play_edit,
             home: None,
             shown: Default::default(),
         }
@@ -75,7 +111,8 @@ impl Player {
     /// Plays some frames around the cursor over and over.
     pub fn around(at: Cursor, frames: Range<u32>, now: f64) -> Player {
         let from = Cursor { frame: frames.start, ..at };
-        Player { from, started: now, part: Part::Section(at.shot, frames), home: Some(at), shown: Default::default() }
+        let (part, home) = (Part::Section(at.shot, frames), Some(at));
+        Player { from, started: now, part, edit: false, home, shown: Default::default() }
     }
 
     /// Starts a little later, so that sound and picture begin together.
@@ -89,8 +126,9 @@ impl Player {
 
     /// The next `n` frames, with their shots.
     pub fn ahead<'a>(&'a self, p: &'a Project, now: f64, n: usize) -> impl Iterator<Item = (usize, u32)> + 'a {
-        let (at, total) = (self.offset(p) + self.frames_since(now, p.fps), self.part.total(p));
-        (1..=n as u32).take(total as usize).map(move |i| self.part.locate(p, (at + i) % total))
+        let list = self.sections(p);
+        let (at, total) = (self.offset(&list) + self.frames_since(now, p.fps), list.total());
+        (1..=n as u32).take(total as usize).map(move |i| list.locate((at + i) % total))
     }
 
     /// Seconds until the next frame.
@@ -112,12 +150,17 @@ impl Player {
         let fps = p.fps.max(1.0) as f64;
         let time = |f: u32| f as f64 / fps;
         let place = place.filter(|_| film);
-        let (mix, first) = match &self.part {
-            Part::Project => (Mix::project(p, film, place), 0),
-            Part::Shot(s) => (Mix::shot(p, *s, place), p.shots[*s].range().start),
-            Part::Section(s, r) => (Mix::shot(p, *s, place), r.start),
+        let list = self.sections(p);
+        let (mix, first) = match (&self.part, &list.0[..]) {
+            // Frames of the shot are at the same time in the mix.
+            (Part::Shot(_) | Part::Section(..), [(s, r)]) => (Mix::shot(p, *s, place), r.start),
+            (_, pieces) => (Mix::pieces(p, pieces, film, place), 0),
         };
-        (mix, time(first + self.offset(p)), time(first)..time(first + self.part.total(p)))
+        (mix, time(first + self.offset(&list)), time(first)..time(first + list.total()))
+    }
+
+    fn sections(&self, p: &Project) -> Sections {
+        Sections::new(p, &self.part, self.edit, self.from.shot)
     }
 
     /// Measured pictures per second.
@@ -126,14 +169,8 @@ impl Player {
         (self.shown.len() > 6).then(|| (self.shown.len() - 1) as f64 / (last - first).max(1e-3))
     }
 
-    fn offset(&self, p: &Project) -> u32 {
-        let before: u32 = match self.part {
-            Part::Project => p.shots[..self.from.shot].iter().map(|s| s.range().len() as u32).sum(),
-            _ => 0,
-        };
-        let sections = self.part.sections(p);
-        let start = sections.iter().find(|s| s.0 == self.from.shot).map_or(0, |s| s.1.start);
-        before + self.from.frame.saturating_sub(start)
+    fn offset(&self, list: &Sections) -> u32 {
+        list.offset(self.from.shot, self.from.frame)
     }
 }
 
@@ -142,16 +179,17 @@ impl App {
         let Some(player) = &mut self.player else { return };
         let now = ctx.input(|i| i.time);
         let p = &self.project;
-        let n = player.part.total(p);
-        let at = player.offset(p) + player.frames_since(now, p.fps);
+        let list = player.sections(p);
+        let n = list.total();
+        let at = player.offset(&list) + player.frames_since(now, p.fps);
         if at >= n && !self.prefs.loop_playback && player.home.is_none() {
-            let (shot, frame) = player.part.locate(p, n - 1);
+            let (shot, frame) = list.locate(n - 1);
             self.stop();
             self.cursor.shot = shot;
             self.cursor.frame = frame;
             return;
         }
-        let (shot, frame) = player.part.locate(p, at % n);
+        let (shot, frame) = list.locate(at % n);
         if (shot, frame) != (self.cursor.shot, self.cursor.frame) {
             player.shown.push_back(now);
             if player.shown.len() > 48 {
@@ -216,16 +254,71 @@ mod tests {
         let at = Cursor { shot: 1, layer: 0, frame: 9 };
         let prefs = Prefs { play_project: true, ..Default::default() };
         let all = Player::start(&p, at, 0.0, &prefs);
-        assert_eq!((all.part.total(&p), all.offset(&p)), (60, 51));
-        assert_eq!(all.part.locate(&p, 51), (1, 9));
+        let list = all.sections(&p);
+        assert_eq!((list.total(), all.offset(&list)), (60, 51));
+        assert_eq!(list.locate(51), (1, 9));
         let (_, from, part) = all.sound(&p, true, None);
         assert_eq!((from, part), (51.0 / 24.0, 0.0..60.0 / 24.0));
         let shot = Player::start(&p, at, 0.0, &Prefs::default());
         let (_, from, part) = shot.sound(&p, true, None);
         assert_eq!((from, part), (9.0 / 24.0, 6.0 / 24.0..18.0 / 24.0));
         let near = Player::around(at, 8..12, 0.0);
-        assert_eq!((near.part.total(&p), near.part.locate(&p, 3)), (4, (1, 11)));
+        assert_eq!((near.sections(&p).total(), near.sections(&p).locate(3)), (4, (1, 11)));
         let (_, from, part) = near.sound(&p, true, None);
         assert_eq!((from, part), (8.0 / 24.0, 8.0 / 24.0..12.0 / 24.0));
+    }
+
+    /// Everything that is played, from where playing begins.
+    fn played(p: &Project, at: (usize, u32), prefs: &Prefs) -> Vec<(usize, u32)> {
+        let player = Player::start(p, Cursor { shot: at.0, layer: 0, frame: at.1 }, 0.0, prefs);
+        let (_, from, part) = player.sound(p, true, None);
+        let list = player.sections(p);
+        assert_eq!(((part.end - part.start) * 24.0).round() as u32, list.total(), "the sound is as long");
+        assert!(part.contains(&from));
+        let first = (player.from.shot, player.from.frame);
+        assert_eq!(list.locate(player.offset(&list)), first);
+        std::iter::once(first).chain(player.ahead(p, 0.0, list.total() as usize - 1)).collect()
+    }
+
+    #[test]
+    fn playing_keeps_to_the_ins_and_outs_of_the_edit() {
+        let mut p = Project::new("p", 10, 10, 24.0);
+        let layer = |n| Arc::new(Layer::with_instances("a", 0, vec![Instance::blank(n)]));
+        p.shot_mut(0).layers = vec![layer(20)];
+        for name in ["b", "c"] {
+            p.shots.push(Arc::new(Shot { layers: vec![layer(10)], ..Shot::new(name) }));
+        }
+        let (all, one) = (Prefs { play_project: true, ..Default::default() }, Prefs::default());
+        assert!(one.play_edit, "on until somebody turns it off");
+        let frames = |s: usize, r: Range<u32>| r.map(move |f| (s, f)).collect::<Vec<_>>();
+        // Nothing is edited yet.
+        assert_eq!(played(&p, (0, 0), &all).len(), 40);
+
+        // The first shot from 5 to 12, the second twice, the third not at all.
+        let ids: Vec<u64> = p.shots.iter().map(|s| s.id).collect();
+        let clip = |shot: usize, from: f64, start, len| {
+            let source = anima_core::film::Source::Shot(ids[shot]);
+            (anima_core::film::Place::video(0), Strip { from, ..Strip::new(source, start, len) })
+        };
+        let cut = p.film_mut();
+        cut.video[0].strips.clear();
+        cut.place(vec![clip(0, 5.0, 0, 8), clip(1, 7.0, 8, 3), clip(1, 1.0, 11, 2)], false);
+        let film = [frames(0, 5..13), frames(1, 1..3), frames(1, 7..10)].concat();
+        assert_eq!(played(&p, (0, 0), &all), film, "from its in, also with the playhead before it");
+        assert_eq!(played(&p, (0, 8), &all)[..5], frames(0, 8..13));
+        assert_eq!(played(&p, (0, 8), &all)[5..], [&film[8..], &film[..3]].concat());
+        assert_eq!(played(&p, (0, 15), &one), frames(0, 5..13), "after its out it starts over");
+        assert_eq!(played(&p, (1, 4), &one), [frames(1, 7..10), frames(1, 1..3)].concat());
+        // A shot that the film leaves out can still be played.
+        assert_eq!(played(&p, (2, 0), &one), frames(2, 0..10));
+        assert_eq!(played(&p, (2, 0), &all).len(), film.len() + 10);
+
+        // All of it, as if there was no edit.
+        let (all, one) = (Prefs { play_edit: false, ..all }, Prefs { play_edit: false, ..one });
+        assert_eq!(played(&p, (0, 0), &all).len(), 40);
+        assert_eq!(played(&p, (0, 0), &one), frames(0, 0..20));
+        // Around the playhead it is always about the drawings.
+        let near = Player::around(Cursor { shot: 0, layer: 0, frame: 2 }, 0..4, 0.0);
+        assert_eq!(near.sections(&p).0, [(0, 0..4)]);
     }
 }

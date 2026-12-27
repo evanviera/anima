@@ -7,7 +7,7 @@ use super::{from_timecode, timecode, Do, Tool};
 use crate::app::App;
 use crate::graph::ease_choices;
 use crate::theme::{self, Icon};
-use anima_core::camera::{untouched, Camera, Pose};
+use anima_core::camera::{untouched, Pose, View};
 use anima_core::comp::Memo;
 use anima_core::film::movie::Progress;
 use anima_core::film::Moment;
@@ -848,7 +848,7 @@ struct Grab {
 }
 
 /// Where the clip zooms from the first frame to the last.
-fn is_push(c: &Camera, len: u32) -> bool {
+fn is_push(c: &View, len: u32) -> bool {
     c.keys().iter().map(|k| k.frame).eq([0, len.max(2) as i32 - 1])
 }
 
@@ -889,7 +889,7 @@ fn punch(app: &mut App, ui: &mut Ui, area: Rect, s: &Arc<Strip>) {
     let r = fitted(area.shrink(area.height() * 0.05), aspect);
     let mut bare = Cut::new("");
     let whole = Strip {
-        view: Camera::default(),
+        view: View::default(),
         opacity: anima_core::keyed::Keyed::new(1.0),
         fade: [0; 2],
         dissolve: 0,
@@ -1031,7 +1031,7 @@ fn punch_options(app: &mut App, ui: &mut Ui, r: Rect) {
         let now = s.view.at(n);
         app.film.monitor.at_end = true;
         app.edit_strip("Slow push", 0, s.id, |s| {
-            s.view = Camera::new(if on { Pose::default() } else { now });
+            s.view = View::new(if on { Pose::default() } else { now });
             if on {
                 s.view.add_key(0, Pose::default());
                 s.view.add_key(len, now);
@@ -1069,7 +1069,7 @@ fn punch_options(app: &mut App, ui: &mut Ui, r: Rect) {
         }
     }
     if !untouched(&s.view) && ui.button("Reset").clicked() {
-        app.edit_strip("Take the punch-in away", 0, s.id, |s| s.view = Camera::default());
+        app.edit_strip("Take the punch-in away", 0, s.id, |s| s.view = View::default());
     }
     if ui.button("Done").clicked() {
         app.film.tool = Tool::Select;

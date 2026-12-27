@@ -152,7 +152,7 @@ pub fn shot(p: &Project, a: GetShot) -> Result<Value, String> {
         let sound = |s: &crate::sound::Sound| json!({ "name": s.clip.name, "start": s.start + 1, "muted": s.muted });
         out["sounds"] = s.sounds.iter().map(sound).collect();
     }
-    if !crate::camera::untouched(&s.camera) {
+    if !s.camera.is_untouched() {
         out["camera"] = json!("The camera of this shot moves or shows only part of the canvas.");
     }
     if let Some(l) = p.look_of(s) {

@@ -724,7 +724,7 @@ fn the_camera_is_used_with_and_without_a_look() {
     p.looks = vec![Arc::new(look)];
     assert_eq!((px(&p, 10, 10), px(&p, 10, 60), px(&p, 10, 140)), (RED, WHITE, BLUE));
     // Zoomed out, the paper goes on.
-    p.shot_mut(0).camera = crate::keyed::Keyed::new(Pose { zoom: 0.5, ..Pose::default() });
+    p.shot_mut(0).camera = crate::camera::Camera::new(Pose { zoom: 0.5, ..Pose::default() });
     let out = final_px(&p, &p.shots[0], 0, true);
     assert_eq!(out[2 * W as usize + 80], WHITE);
 }

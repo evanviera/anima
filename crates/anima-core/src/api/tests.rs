@@ -356,7 +356,7 @@ fn layers_are_animated_with_keys() {
     assert_eq!((m.pose(0).scale_x, m.pose(10).scale_y, m.pose(10).turn), (0.5, 0.5, 90.0));
     let said = &done["changed"][0]["motion"];
     let last =
-        json!({ "frame": 11, "x": 20.0, "scale_x": 50.0, "scale_y": 50.0, "rotation": 90.0, "easing": "Even speed" });
+        json!({ "frame": 11, "x": 20.0, "scale_x": 50.0, "scale_y": 50.0, "rotation": 90.0, "easing": "Linear" });
     assert_eq!(said["keys"][1], last);
     assert_eq!(&see(&p, "get_shot", json!({ "shot": "A" }))["layers"][0]["motion"], said);
 

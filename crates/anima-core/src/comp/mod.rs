@@ -608,7 +608,7 @@ impl Look {
 
 /// Whether a shot is simply its layers on the canvas.
 pub fn is_plain(project: &Project, shot: &Shot) -> bool {
-    crate::camera::untouched(&shot.camera) && project.look_of(shot).is_none()
+    shot.camera.is_untouched() && project.look_of(shot).is_none()
 }
 
 #[cfg(test)]
