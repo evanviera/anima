@@ -66,6 +66,8 @@ pub struct Pulling {
     pub target: Target,
     /// The drawing with the gradient on it.
     pub image: Arc<Image>,
+    /// For which ends that is.
+    drawn: Option<(Point, Point)>,
     from: Point,
     to: Point,
     erase: bool,
@@ -174,16 +176,14 @@ impl App {
 
     /// Puts a gradient on the drawing, as one step to undo.
     pub fn commit_gradient(&mut self, mut p: Pulling) {
-        let action = p.action();
-        let (label, work) = self.work(&action, 0);
-        if let Some(image) = work(p.target.spot(), &p.target.image) {
-            self.commit_drawing(label, &p.target, image);
-        } else {
-            // One step all the same, so that it can be lifted again.
-            self.commit_drawing(label, &p.target, (*p.target.image).clone());
+        // Nearly always it has been painted just like this for the screen.
+        if let Some(old) = self.redraw_pulled(&mut p) {
+            self.canvas.retire_image(&old, &p.image);
         }
-        self.last_action = Some(Arc::new(action));
-        (p.image, p.was) = (p.target.image.clone(), None);
+        // Even if nothing changes it is one step, so that it can be lifted again.
+        self.commit_drawing("Gradient", &p.target, (*p.image).clone());
+        self.last_action = Some(Arc::new(p.action()));
+        (p.image, p.drawn, p.was) = (p.target.image.clone(), None, None);
         self.gradient.last = Some(Placed {
             pulling: p,
             project: self.project.clone(),
@@ -200,8 +200,11 @@ impl App {
                 self.prefs.add_color(self.prefs.fg.map(to_u8));
             }
             self.commit_gradient(p);
-        } else if p.was.is_some() {
-            self.put_gradient_back(p);
+        } else {
+            self.canvas.retire_image(&p.image, &p.target.image);
+            if p.was.is_some() {
+                self.put_gradient_back(p);
+            }
         }
     }
 
@@ -232,11 +235,21 @@ impl App {
         let target = self.paint_target(erase)?;
         let inside = self.prefs.gradient.inside.then(|| Inside::new(at.0.floor() as i32, at.1.floor() as i32));
         let image = target.image.clone();
-        Some(Pulling { target, image, from: at, to: at, erase, inside, end: End::To, was: None })
+        Some(Pulling { target, image, drawn: None, from: at, to: at, erase, inside, end: End::To, was: None })
     }
 
-    /// Paints it again after the pen has moved.
-    pub fn redraw_gradient(&self, p: &Pulling) -> Arc<Image> {
+    /// Paints it again after the pen has moved. Returns what it was before.
+    pub fn redraw_pulled(&self, p: &mut Pulling) -> Option<Arc<Image>> {
+        let ends = Some((p.from, p.to));
+        if p.drawn == ends {
+            return None;
+        }
+        p.drawn = ends;
+        let new = self.redraw_gradient(p);
+        Some(std::mem::replace(&mut p.image, new))
+    }
+
+    fn redraw_gradient(&self, p: &Pulling) -> Arc<Image> {
         self.work(&p.action(), 0).1(p.target.spot(), &p.target.image).map_or_else(|| p.target.image.clone(), Arc::new)
     }
 

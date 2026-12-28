@@ -3,6 +3,7 @@
 
 mod direct;
 mod presets;
+mod shelf;
 mod stamp;
 mod stroke;
 mod tip;

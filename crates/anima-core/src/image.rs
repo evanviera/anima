@@ -9,6 +9,7 @@
 //! Every tile has a process-unique id that changes whenever its pixels do. The
 //! GPU cache keys on it, which makes "what needs uploading" a hash lookup.
 
+pub(crate) mod patch;
 mod tile;
 
 use crate::geom::IRect;
@@ -192,6 +193,46 @@ impl Image {
         }
     }
 
+    /// Puts new tiles in place of those that overlap `region`, wherever `f`
+    /// has one. Returns the ids of the ones that are gone.
+    pub fn replace_tiles(
+        &mut self,
+        region: IRect,
+        f: impl Fn(TileKey, Option<&Arc<Tile>>) -> Option<Arc<Tile>> + Sync,
+    ) -> Vec<u64> {
+        let keys: Vec<_> = tiles_in(region).collect();
+        let new = |key| Some((key, f(key, self.tiles.get(&key))?));
+        let new: Vec<_> = keys.into_par_iter().filter_map(new).collect();
+        let mut gone = Vec::new();
+        for (key, t) in new {
+            match self.tiles.get(&key) {
+                Some(old) if old.id() == t.id() => continue,
+                Some(old) => gone.push(old.id()),
+                None if t.is_blank() => continue,
+                None => {}
+            }
+            self.set_tile(key, Some(t));
+        }
+        gone
+    }
+
+    /// Whether there may be paint in an area. It looks at the small versions of
+    /// the tiles only, so it is quick, and sometimes sees some that is just
+    /// next to it.
+    pub fn may_have_paint(&self, r: IRect) -> bool {
+        !r.is_empty()
+            && tiles_in(r).any(|key| {
+                let Some(t) = self.tiles.get(&key) else { return false };
+                let tr = tile_rect(key);
+                let c = r.intersect(&tr).translate(-tr.x0, -tr.y0);
+                match t.look() {
+                    Look::Blank => false,
+                    Look::Solid(_) | Look::Opaque => true,
+                    Look::Mixed => t.digest().has_paint(c),
+                }
+            })
+    }
+
     /// Moves the content by whole pixels, losslessly.
     pub fn translated(&self, dx: i32, dy: i32) -> Image {
         if dx.rem_euclid(TILE) == 0 && dy.rem_euclid(TILE) == 0 {
@@ -199,8 +240,17 @@ impl Image {
             let tiles = self.tiles.iter().map(|(k, t)| ((k.0 + kx, k.1 + ky), t.clone()));
             return Image { rev: tile::next_id(), tiles: tiles.collect() };
         }
-        let b = self.tile_bounds();
-        Image::from_pixels(b.translate(dx, dy), &self.read_rect(b))
+        let mut out = Image::new();
+        out.replace_tiles(self.tile_bounds().translate(dx, dy), |key, _| {
+            let from = tile_rect(key).translate(-dx, -dy);
+            if !self.may_have_paint(from) {
+                return None;
+            }
+            let mut px = vec![[0; 4]; TILE_LEN];
+            patch::Patch::new(self).copy(from, &mut px);
+            Some(Arc::new(Tile::new(px)))
+        });
+        out
     }
 
     /// Bytes that this image's pixels need when they are in use, ignoring
@@ -252,6 +302,27 @@ mod tests {
         assert!(img.is_blank());
         assert!(!copy.is_blank());
         assert_ne!(copy.rev(), img.rev());
+    }
+
+    #[test]
+    fn only_tiles_that_are_new_replace_others() {
+        let mut img = dot(5, 5);
+        let id = img.tile((0, 0)).unwrap().id();
+        let area = IRect::new(0, 0, TILE * 2, TILE);
+        assert!(img.replace_tiles(area, |_, _| None).is_empty());
+        assert!(img.replace_tiles(area, |_, t| t.cloned()).is_empty());
+        assert_eq!(img.replace_tiles(area, |_, _| Some(Arc::new(Tile::solid([9; 4])))), [id]);
+        assert_eq!((img.get(5, 5), img.tiles().len()), ([9; 4], 2));
+    }
+
+    #[test]
+    fn paint_is_found_where_it_is() {
+        let img = dot(TILE + 20, 5);
+        assert!(img.may_have_paint(IRect::new(0, 0, 400, 400)));
+        assert!(img.may_have_paint(IRect::new(TILE + 20, 5, TILE + 21, 6)));
+        assert!(!img.may_have_paint(IRect::new(TILE + 24, 0, TILE + 90, 90)));
+        assert!(!img.may_have_paint(IRect::new(0, 0, TILE, TILE)));
+        assert!(!img.may_have_paint(IRect::new(7, 7, 7, 7)));
     }
 
     #[test]

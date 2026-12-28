@@ -20,6 +20,7 @@ use crate::keys::{Chain, KeyPrefs, Keymap};
 use crate::library::Library;
 use crate::motion_tool::Moving;
 use crate::nodes::{self, dropper, Nodes};
+use crate::outline::{outline, Edge};
 use crate::palettes::Palettes;
 use crate::pegs::Pegs;
 use crate::player::Player;
@@ -151,7 +152,7 @@ pub enum Form {
 pub struct Selection {
     pub mask: Arc<Mask>,
     /// Edges between selected and unselected pixels, in canvas pixels.
-    pub outline: Vec<[(i32, i32); 2]>,
+    pub outline: Vec<Edge>,
 }
 
 #[derive(Clone)]
@@ -693,8 +694,7 @@ impl App {
     }
 
     pub fn set_selection(&mut self, mask: Option<Mask>) {
-        self.selection =
-            mask.filter(|m| !m.is_empty()).map(|m| Selection { outline: canvas::outline(&m), mask: Arc::new(m) });
+        self.selection = mask.filter(|m| !m.is_empty()).map(|m| Selection { outline: outline(&m), mask: Arc::new(m) });
     }
 
     /// The brush the current tool draws with.
@@ -808,6 +808,7 @@ impl App {
             Cmd::Play => self.player.as_ref().is_some_and(|p| p.home().is_none()),
             Cmd::FlipView => self.canvas.view.flip,
             Cmd::LookThrough => self.canvas.look_through,
+            Cmd::Around(a) => self.prefs.around == a,
             Cmd::NodeEditor => self.nodes.open,
             Cmd::Groups => self.groups_open,
             Cmd::ReplaceColors => self.swap.is_some(),
@@ -949,6 +950,9 @@ impl App {
                 | Cmd::RotateRight
                 | Cmd::ResetRotation
                 | Cmd::LookThrough
+                | Cmd::Around(_)
+                | Cmd::NextAround
+                | Cmd::PrevAround
                 | Cmd::NodeEditor
                 | Cmd::StillLayers
                 | Cmd::MotionGraph
@@ -1310,6 +1314,9 @@ impl App {
                 }
                 self.canvas.switch_view();
             }
+            Cmd::Around(a) => self.set_around(a),
+            Cmd::NextAround => self.set_around(self.prefs.around.step(1)),
+            Cmd::PrevAround => self.set_around(self.prefs.around.step(-1)),
             Cmd::HidePanels => self.hide_panels = !self.hide_panels,
             Cmd::FullScreen => {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));

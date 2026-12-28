@@ -6,8 +6,10 @@ use crate::repeat::Action;
 use anima_core::brush::{Dynamic, Shape};
 use anima_core::geom::Affine;
 use anima_core::history::Cursor;
+use anima_core::image::tiles_in;
 use anima_core::push::{seen_from, Push, Shove};
 use anima_core::{Brush, IRect, Image, InputSample, Mask, Project};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 type Point = (f32, f32);
@@ -41,6 +43,9 @@ pub struct Pushing {
     sheets: Vec<Sheet>,
     /// On the current layer.
     last: Point,
+    /// Where the pen has gone since, and how hard. It is only pushed when there
+    /// is something to be shown.
+    next: Option<(Point, f32)>,
     list: Vec<Shove>,
 }
 
@@ -59,28 +64,39 @@ impl Pushing {
     /// The pen has moved on.
     pub fn push_to(&mut self, b: &Brush, s: &InputSample) {
         let pressure = if s.pen { 0.25 + 0.75 * s.pressure.clamp(0.0, 1.0) } else { 1.0 };
-        let shove = Shove { from: self.last, to: (s.x, s.y), radius: b.shape.size / 2.0, strength: b.flow * pressure };
-        if shove.from == shove.to {
+        let (to, radius) = ((s.x, s.y), b.shape.size / 2.0);
+        if to == self.next.map_or(self.last, |n| n.0) {
             return;
         }
+        self.next = Some((to, b.flow * pressure));
+        // A large finger only needs to go one step for many small ones of the
+        // pen. That is a lot less to do, and looks the same.
+        if (to.0 - self.last.0).hypot(to.1 - self.last.1) > radius * 0.1 {
+            self.go(radius);
+        }
+    }
+
+    fn go(&mut self, radius: f32) {
+        let Some((to, strength)) = self.next.take().filter(|n| n.0 != self.last) else { return };
+        let shove = Shove { from: self.last, to, radius, strength };
         for sheet in &mut self.sheets {
             sheet.push.shove(&seen_from(&[shove], &sheet.way)[0]);
         }
         self.list.push(shove);
-        self.last = shove.to;
+        self.last = to;
     }
 
     /// Brings the pictures up to date. Returns tiles that are not needed any
     /// more.
-    pub fn render(&mut self) -> Vec<u64> {
+    pub fn render(&mut self, b: &Brush) -> Vec<u64> {
+        self.go(b.shape.size / 2.0);
         let mut gone = Vec::new();
         for s in &mut self.sheets {
             let Some(area) = s.push.take_changed().map(|r| r.intersect(&s.room)) else { continue };
-            let before: Vec<u64> = s.image.tiles().map(|(_, t)| t.id()).collect();
-            s.push.render(&s.first, Arc::make_mut(&mut s.image), area, s.selected.as_deref());
-            let ids = |i: &Image| i.tiles().map(|(_, t)| t.id()).collect::<std::collections::HashSet<u64>>();
-            let (now, kept) = (ids(&s.image), ids(&s.target.image));
-            gone.extend(before.into_iter().filter(|t| !now.contains(t) && !kept.contains(t)));
+            let old = s.push.render(&s.first, Arc::make_mut(&mut s.image), area, s.selected.as_deref());
+            // What the drawing began with may be needed again.
+            let kept: HashSet<u64> = tiles_in(area).filter_map(|k| Some(s.target.image.tile(k)?.id())).collect();
+            gone.extend(old.into_iter().filter(|t| !kept.contains(t)));
         }
         gone
     }
@@ -128,11 +144,11 @@ impl App {
             self.toast(why.unwrap_or("There is nothing here to push".into()));
             return None;
         }
-        Some(Pushing { sheets, last: at, list: Vec::new() })
+        Some(Pushing { sheets, last: at, next: None, list: Vec::new() })
     }
 
     pub fn end_push(&mut self, mut p: Pushing) {
-        let gone = p.render();
+        let gone = p.render(&self.pusher);
         self.canvas.retire(gone);
         if p.list.is_empty() {
             return;

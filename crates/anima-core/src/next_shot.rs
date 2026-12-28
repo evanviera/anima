@@ -198,7 +198,7 @@ impl Project {
             if tens {
                 // Round numbers first, then those with most room on both sides.
                 let middle = (low + high) / 2;
-                let round = |n: u32| if n % 10 == 0 { 0 } else { 1 + u8::from(n % 5 != 0) };
+                let round = |n: u32| if n.is_multiple_of(10) { 0 } else { 1 + u8::from(!n.is_multiple_of(5)) };
                 between.sort_by_key(|n| (round(*n), if n % 10 == 0 { *n } else { n.abs_diff(middle) }));
             }
             if let Some(name) = between.into_iter().map(named).find(is_free) {

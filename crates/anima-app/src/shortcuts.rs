@@ -653,6 +653,7 @@ fn mouse(app: &mut App, ui: &mut Ui, e: &mut Editor) {
             (hold(Cmd::Rotate, "drag"), "Rotate the paper"),
             (hold(Cmd::Size, "drag"), "Size of the brush"),
             (hold(Cmd::Flip, "move the pen"), "Flip through the drawings"),
+            (Cmd::NextAround.shortcut(&ctx), "Next colour around the canvas, with Shift the one before"),
             ("Shift, Alt with shapes".into(), "Square or circle, and from the middle"),
         ],
     );

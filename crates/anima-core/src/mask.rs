@@ -1,8 +1,11 @@
 //! Dense 8-bit masks: selections and fill results.
 
 use crate::geom::{Affine, IRect};
-use crate::image::{tile_rect, Image, TILE};
+use crate::image::{tile_rect, Image, Tile, TILE_LEN, TILE_US};
 use rayon::prelude::*;
+use std::sync::Arc;
+
+type Point = (f32, f32);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mask {
@@ -35,7 +38,8 @@ impl Mask {
         Some(((r.x0 - x) as usize, &self.data[s..s + r.width() as usize]))
     }
     pub fn is_empty(&self) -> bool {
-        self.data.iter().all(|v| *v == 0)
+        // Many at a time, which computers are quick at.
+        self.data.chunks(1024).all(|v| v.iter().fold(0, |a, b| a | b) == 0)
     }
     pub fn bounds(&self) -> IRect {
         let w = self.rect.width().max(1) as usize;
@@ -50,6 +54,38 @@ impl Mask {
     }
     pub fn invert(&mut self) {
         self.data.iter_mut().for_each(|v| *v = 255 - *v);
+    }
+
+    /// Both of them together.
+    pub fn with(&self, o: &Mask) -> Mask {
+        self.over(self.rect.union(&o.rect)).changed_by(o, |a, b| a.max(b))
+    }
+
+    /// What is not in the other one.
+    pub fn without(&self, o: &Mask) -> Mask {
+        self.clone().changed_by(o, |a, b| a.min(255 - b))
+    }
+
+    /// The same for another area.
+    fn over(&self, rect: IRect) -> Mask {
+        let mut out = Mask::new(rect);
+        let w = rect.width().max(1) as usize;
+        for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
+            if let Some((x, own)) = self.row(rect.x0, rect.y0 + y as i32, w) {
+                row[x..x + own.len()].copy_from_slice(own);
+            }
+        }
+        out
+    }
+
+    fn changed_by(mut self, o: &Mask, f: impl Fn(u8, u8) -> u8) -> Mask {
+        let (r, w) = (self.rect, self.rect.width().max(1) as usize);
+        for (y, row) in self.data.chunks_exact_mut(w).enumerate() {
+            if let Some((x, new)) = o.row(r.x0, r.y0 + y as i32, w) {
+                row[x..x + new.len()].iter_mut().zip(new).for_each(|(a, b)| *a = f(*a, *b));
+            }
+        }
+        self
     }
 
     /// Rasterises a closed polygon (even-odd), anti-aliased, clipped to `clip`.
@@ -70,34 +106,52 @@ impl Mask {
         if clip.is_empty() {
             return m;
         }
+        /// Rows that are done together.
+        const ROWS: usize = 16;
         let w = clip.width() as usize;
-        let mut cover = vec![0f32; w];
-        let mut xs: Vec<f32> = Vec::new();
-        for y in clip.y0..clip.y1 {
-            cover.fill(0.0);
-            for s in 0..SUB {
-                let sy = y as f32 + (s as f32 + 0.5) / SUB as f32;
-                xs.clear();
-                for i in 0..pts.len() {
-                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-                    if (a.1 <= sy) != (b.1 <= sy) {
-                        xs.push(a.0 + (sy - a.1) / (b.1 - a.1) * (b.0 - a.0));
+        let edges: Vec<_> = pts.iter().copied().zip(pts.iter().copied().cycle().skip(1)).collect();
+        m.data.par_chunks_mut(w * ROWS).enumerate().for_each(|(i, rows)| {
+            let top = clip.y0 + (i * ROWS) as i32;
+            let (from, to) = (top as f32, top as f32 + ROWS as f32);
+            let near = |e: &&(Point, Point)| {
+                let ((_, a), (_, b)) = **e;
+                (a > from || b > from) && (a <= to || b <= to)
+            };
+            let edges: Vec<_> = edges.iter().filter(near).copied().collect();
+            let (mut cover, mut xs) = (vec![0f32; w], Vec::new());
+            for (y, row) in (top..).zip(rows.chunks_exact_mut(w)) {
+                cover.fill(0.0);
+                for s in 0..SUB {
+                    let sy = y as f32 + (s as f32 + 0.5) / SUB as f32;
+                    xs.clear();
+                    for (a, b) in &edges {
+                        if (a.1 <= sy) != (b.1 <= sy) {
+                            xs.push(a.0 + (sy - a.1) / (b.1 - a.1) * (b.0 - a.0));
+                        }
+                    }
+                    xs.sort_by(f32::total_cmp);
+                    for span in xs.as_chunks::<2>().0 {
+                        let x0 = (span[0] - clip.x0 as f32).clamp(0.0, w as f32);
+                        let x1 = (span[1] - clip.x0 as f32).clamp(0.0, w as f32);
+                        // Pixels that are only partly in are at the ends.
+                        let (a, b) = (x0.floor() as usize, (x1.ceil() as usize).min(w));
+                        let mut part = |x: usize| {
+                            cover[x] += (x1.min(x as f32 + 1.0) - x0.max(x as f32)).max(0.0);
+                        };
+                        if b > a {
+                            part(a);
+                        }
+                        if b > a + 1 {
+                            part(b - 1);
+                            cover[a + 1..b - 1].iter_mut().for_each(|c| *c += 1.0);
+                        }
                     }
                 }
-                xs.sort_by(f32::total_cmp);
-                for span in xs.as_chunks::<2>().0 {
-                    let x0 = (span[0] - clip.x0 as f32).clamp(0.0, w as f32);
-                    let x1 = (span[1] - clip.x0 as f32).clamp(0.0, w as f32);
-                    for x in x0.floor() as usize..(x1.ceil() as usize).min(w) {
-                        cover[x] += (x1.min(x as f32 + 1.0) - x0.max(x as f32)).max(0.0);
-                    }
+                for (d, c) in row.iter_mut().zip(&cover) {
+                    *d = (c / SUB as f32 * 255.0 + 0.5) as i32 as u8;
                 }
             }
-            let row = (y - clip.y0) as usize * w;
-            for (d, c) in m.data[row..row + w].iter_mut().zip(&cover) {
-                *d = (c / SUB as f32 * 255.0 + 0.5) as u8;
-            }
-        }
+        });
         m
     }
 
@@ -107,7 +161,7 @@ impl Mask {
         let Some(back) = m.invert().filter(|_| !from.is_empty()) else { return Mask::new(IRect::new(0, 0, 0, 0)) };
         let mut out = Mask::new(m.map_rect(&from.inflate(1)).intersect(&clip));
         let (r, w) = (out.rect, out.rect.width().max(1) as usize);
-        for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
+        out.data.par_chunks_exact_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
             for (x, d) in row.iter_mut().enumerate() {
                 let p = back.apply((r.x0 + x as i32) as f32 + 0.5, (r.y0 + y as i32) as f32 + 0.5);
                 let (x, y) = (p.0 - 0.5, p.1 - 0.5);
@@ -116,7 +170,7 @@ impl Mask {
                 let (a, b) = (at(0, 0) * (1.0 - ax) + at(1, 0) * ax, at(0, 1) * (1.0 - ax) + at(1, 1) * ax);
                 *d = (a * (1.0 - ay) + b * ay + 0.5) as u8;
             }
-        }
+        });
         out
     }
 
@@ -202,13 +256,30 @@ impl Mask {
         let area = img.tile_bounds();
         let scale = |img: &Image, inside: bool| {
             let mut out = img.clone();
-            out.update_tiles(area, |key, px| {
-                let r = tile_rect(key);
-                for (i, p) in px.iter_mut().enumerate() {
-                    let v = self.get(r.x0 + i as i32 % TILE, r.y0 + i as i32 / TILE) as u32;
-                    let v = if inside { v } else { 255 - v };
-                    *p = p.map(|c| ((c as u32 * v + 127) / 255) as u8);
+            out.replace_tiles(area, |key, old| {
+                let (old, r) = (old?, tile_rect(key));
+                let mut mask = [0u8; TILE_LEN];
+                for (y, to) in (r.y0..r.y1).zip(mask.chunks_exact_mut(TILE_US)) {
+                    if let Some((x, row)) = self.row(r.x0, y, TILE_US) {
+                        to[x..x + row.len()].copy_from_slice(row);
+                    }
                 }
+                if !inside {
+                    mask.iter_mut().for_each(|v| *v = 255 - *v);
+                }
+                // Most tiles are not on the edge.
+                let first = mask[0];
+                match first {
+                    0 | 255 if mask.iter().fold(0, |o, v| o | (v ^ first)) == 0 => {
+                        return (first == 0).then(|| Arc::new(Tile::solid([0; 4])));
+                    }
+                    _ => {}
+                }
+                let mut px = old.px().to_vec();
+                for (p, v) in px.iter_mut().zip(&mask) {
+                    *p = p.map(|c| ((c as u32 * *v as u32 + 127) / 255) as u8);
+                }
+                Some(Arc::new(Tile::new(px)))
             });
             out
         };
@@ -288,6 +359,23 @@ fn closest(row: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_are_put_together_and_taken_apart() {
+        let soft = |r: IRect, n: usize| Mask { rect: r, data: (0..r.area()).map(|i| (i * n % 256) as u8).collect() };
+        let (a, b) = (soft(IRect::new(-3, 2, 20, 30), 7), soft(IRect::new(10, -5, 40, 12), 13));
+        let far = soft(IRect::new(100, 100, 105, 103), 3);
+        for b in [b, far] {
+            let (with, without) = (a.with(&b), a.without(&b));
+            assert_eq!((with.rect, without.rect), (a.rect.union(&b.rect), a.rect));
+            for y in -10..110 {
+                for x in -10..110 {
+                    let (m, n) = (a.get(x, y), b.get(x, y));
+                    assert_eq!((with.get(x, y), without.get(x, y)), (m.max(n), m.min(255 - n)), "{x} {y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn polygon_fills_a_square() {

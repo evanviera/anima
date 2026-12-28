@@ -11,12 +11,12 @@ use anima_core::color::to_u8;
 use anima_core::fill::{flood_in, FillOptions};
 use anima_core::geom::Affine;
 use anima_core::gradient::Gradient;
-use anima_core::image::{tile_rect, TILE};
+use anima_core::image::TILE;
 use anima_core::push::{seen_from, Push, Shove};
 use anima_core::recolor::Recolor;
 use anima_core::regions::{self, Areas, Request};
 use anima_core::transform::{paste, Bend, Change};
-use anima_core::{motion, render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
+use anima_core::{motion, paint, render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -100,30 +100,6 @@ pub struct Spot(pub usize, pub u32);
 /// Turns the drawing at a spot into another one. None leaves it alone.
 pub type Work = Box<dyn Fn(Spot, &Arc<Image>) -> Option<Image> + Sync + Send>;
 
-/// Paints one colour through a mask.
-fn paint_mask(image: &Image, mask: &Mask, p: &StrokeParams) -> Image {
-    let mut out = image.clone();
-    let mode = if p.mode == StrokeMode::Smudge { StrokeMode::Color } else { p.mode };
-    out.update_tiles(mask.bounds().intersect(&p.clip), |key, px| {
-        let r = tile_rect(key);
-        let w = r.width();
-        for (i, d) in px.iter_mut().enumerate() {
-            let (x, y) = (r.x0 + i as i32 % w, r.y0 + i as i32 / w);
-            let mut a = mask.get(x, y) as f32 / 255.0;
-            if let Some(s) = &p.selection {
-                a *= s.get(x, y) as f32 / 255.0;
-            }
-            if p.hard {
-                a = if a >= 0.5 { 1.0 } else { 0.0 };
-            }
-            if a > 0.0 {
-                *d = mode.apply(*d, p.color, a);
-            }
-        }
-    });
-    out
-}
-
 /// More points on long edges, so that the brush does not round the corners.
 fn outline(points: &[(f32, f32)]) -> Path {
     let mut out = Vec::new();
@@ -200,7 +176,7 @@ impl Fill {
             let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
             return Areas::new(&lines, c.gaps, c.threshold, stage).give(image, x, y, color);
         }
-        Some(paint_mask(image, &self.find(frame, image, x, y)?, &self.params))
+        Some(paint::through(image, &self.find(frame, image, x, y)?, &self.params))
     }
 
     /// Paints a gradient over all there is, or on one area of it.
@@ -297,7 +273,7 @@ impl App {
                 let params = self.stroke_params(Tool::Shape, *erase, seed);
                 if *filled {
                     let mask = Mask::polygon(sheet, points);
-                    return ("Shape", Box::new(move |_, i| Some(paint_mask(i, &mask, &params))));
+                    return ("Shape", Box::new(move |_, i| Some(paint::through(i, &mask, &params))));
                 }
                 let (path, brush) = (outline(points), Brush { smoothing: 0.0, ..self.brush.clone() });
                 ("Shape", Box::new(move |_, i| Stroke::replay(&path, &brush, params.clone(), i)))
@@ -335,7 +311,7 @@ impl App {
                 params.mode = if lock { StrokeMode::Recolor } else { StrokeMode::Color };
                 params.color = if *back { self.prefs.bg } else { self.prefs.fg };
                 let all = Mask::full(self.selectable());
-                ("Fill", Box::new(move |_, i| Some(paint_mask(i, &all, &params))))
+                ("Fill", Box::new(move |_, i| Some(paint::through(i, &all, &params))))
             }
             Action::Clear => {
                 let masks = self.masks(None);

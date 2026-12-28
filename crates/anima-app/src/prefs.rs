@@ -271,6 +271,8 @@ pub struct Prefs {
     pub play_edit: bool,
     /// How dark it is outside of the frame of the camera, up to black.
     pub passepartout: f32,
+    /// The colour around the canvas.
+    pub around: crate::around::Surround,
     /// Hear the sound while dragging the playhead.
     pub scrub_sound: bool,
     pub show_shots: bool,
@@ -320,6 +322,7 @@ impl Default for Prefs {
             play_project: false,
             play_edit: true,
             passepartout: PASSEPARTOUT,
+            around: Default::default(),
             scrub_sound: true,
             show_shots: true,
             autosave: 3.0,
