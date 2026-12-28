@@ -2,6 +2,7 @@
 
 use crate::geom::{Affine, IRect};
 use crate::image::{tile_rect, Image, TILE};
+use rayon::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mask {
@@ -119,6 +120,83 @@ impl Mask {
         out
     }
 
+    /// What is painted, as far as it is opaque.
+    pub fn of(img: &Image) -> Mask {
+        let rect = img.content_bounds();
+        Mask { rect, data: img.read_rect(rect).iter().map(|p| p[3]).collect() }
+    }
+
+    /// Everything that is in one of the two, within the rectangle of this one.
+    pub fn add(&mut self, o: &Mask) {
+        let (r, w) = (self.rect, self.rect.width().max(1) as usize);
+        for (y, row) in self.data.chunks_exact_mut(w).enumerate() {
+            if let Some((x, src)) = o.row(r.x0, r.y0 + y as i32, w) {
+                row[x..].iter_mut().zip(src).for_each(|(d, s)| *d = (*d).max(*s));
+            }
+        }
+    }
+
+    /// Without the steps at the edge of what is all or nothing.
+    pub fn smoothed(&self) -> Mask {
+        let mut out = self.within(self.rect.inflate(1));
+        let w = out.rect.width() as usize;
+        average(&mut out.data, w, 1);
+        let mut turned = flipped(&out.data, w);
+        average(&mut turned, out.rect.height() as usize, 1);
+        out.data = flipped(&turned, out.rect.height() as usize);
+        out
+    }
+
+    /// The part of it in another rectangle.
+    pub fn within(&self, rect: IRect) -> Mask {
+        let mut out = Mask::new(rect);
+        let w = rect.width().max(1) as usize;
+        for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
+            if let Some((x, src)) = self.row(rect.x0, rect.y0 + y as i32, w) {
+                row[x..x + src.len()].copy_from_slice(src);
+            }
+        }
+        out
+    }
+
+    /// With edges that go over into nothing, about as wide as `by` to both
+    /// sides. At the end of `clip` it goes on as it is there.
+    pub fn feathered(&self, by: f32, clip: IRect) -> Mask {
+        let bounds = self.bounds();
+        if by <= 0.0 || bounds.is_empty() {
+            return self.clone();
+        }
+        // Three averages in a row are nearly a bell curve.
+        let r = ((by * 0.74).round() as usize).max(1);
+        let rect = bounds.inflate(3 * r as i32 + 1).intersect(&clip.union(&bounds));
+        let mut out = self.within(rect);
+        (0..3).for_each(|_| average(&mut out.data, rect.width() as usize, r));
+        let mut turned = flipped(&out.data, rect.width() as usize);
+        (0..3).for_each(|_| average(&mut turned, rect.height() as usize, r));
+        out.data = flipped(&turned, rect.height() as usize);
+        out
+    }
+
+    /// Larger by so many pixels all around, or smaller if it is less than 0.
+    /// What ends with `clip` stays there.
+    pub fn grown(&self, by: f32, clip: IRect) -> Mask {
+        let bounds = self.bounds();
+        if by == 0.0 || bounds.is_empty() {
+            return self.clone();
+        }
+        let clip = clip.union(&bounds);
+        if by > 0.0 {
+            let mut out = self.within(bounds.inflate(by.ceil() as i32 + 1).intersect(&clip));
+            widen(&mut out, by);
+            return out;
+        }
+        let mut out = self.within(bounds.inflate(2).intersect(&clip));
+        out.invert();
+        widen(&mut out, -by);
+        out.invert();
+        out
+    }
+
     /// Splits `img` into (selected part, remainder).
     pub fn cut(&self, img: &Image) -> (Image, Image) {
         let area = img.tile_bounds();
@@ -136,6 +214,75 @@ impl Mask {
         };
         (scale(img, true), scale(img, false))
     }
+}
+
+/// Averages every row over `r` pixels to both sides. The ends go on.
+fn average(data: &mut [u8], w: usize, r: usize) {
+    let n = 2 * r as u32 + 1;
+    data.par_chunks_exact_mut(w).with_min_len(16).for_each(|row| {
+        let old = row.to_vec();
+        let at = |i: isize| old[i.clamp(0, w as isize - 1) as usize] as u32;
+        let r = r as isize;
+        let mut sum: u32 = (-r..=r).map(at).sum();
+        for (x, d) in row.iter_mut().enumerate() {
+            *d = ((sum + n / 2) / n) as u8;
+            let x = x as isize;
+            sum = sum + at(x + r + 1) - at(x - r);
+        }
+    });
+}
+
+/// Rows become columns.
+fn flipped(data: &[u8], w: usize) -> Vec<u8> {
+    let h = data.len() / w.max(1);
+    let mut out = vec![0; data.len()];
+    out.par_chunks_exact_mut(h.max(1)).with_min_len(16).enumerate().for_each(|(x, col)| {
+        col.iter_mut().enumerate().for_each(|(y, d)| *d = data[y * w + x]);
+    });
+    out
+}
+
+/// Adds all pixels that are not farther away than `by`.
+fn widen(m: &mut Mask, by: f32) {
+    let (w, h) = (m.rect.width() as usize, m.rect.height() as usize);
+    // Pixels that are partly in count as a little away. All squared.
+    let away = |v: u8| match v {
+        0 => 1e12f32,
+        v => (1.0 - v as f32 / 255.0).powi(2),
+    };
+    let reach = by.ceil() as usize + 1;
+    // It is enough to know the closest one in each row.
+    let mut near: Vec<f32> = m.data.par_iter().map(|v| away(*v)).collect();
+    near.par_chunks_exact_mut(w).with_min_len(16).for_each(closest);
+    let mut turned = vec![0f32; w * h];
+    turned.par_chunks_exact_mut(h).with_min_len(16).enumerate().for_each(|(x, col)| {
+        col.iter_mut().enumerate().for_each(|(y, d)| *d = near[y * w + x]);
+        let old = col.to_vec();
+        for (y, d) in col.iter_mut().enumerate() {
+            for (i, v) in old[y.saturating_sub(reach)..(y + reach + 1).min(h)].iter().enumerate() {
+                *d = d.min(v + (y.min(reach) as f32 - i as f32).powi(2));
+            }
+        }
+    });
+    m.data.par_chunks_exact_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
+        for (x, d) in row.iter_mut().enumerate() {
+            let v = (1.0 + by - turned[x * h + y].sqrt()).clamp(0.0, 1.0);
+            *d = (*d).max((v * 255.0 + 0.5) as u8);
+        }
+    });
+}
+
+/// How far it is to the closest pixel in a row, squared.
+fn closest(row: &mut [f32]) {
+    fn pass<'a>(row: impl Iterator<Item = &'a mut f32>) {
+        let mut last = f32::MAX;
+        for d in row {
+            last = (last + 1.0).min(d.sqrt());
+            *d = last * last;
+        }
+    }
+    pass(row.iter_mut());
+    pass(row.iter_mut().rev());
 }
 
 #[cfg(test)]
@@ -165,6 +312,35 @@ mod tests {
         let big = m.moved(&Affine::scale(3.0, 3.0), clip);
         assert_eq!((big.get(60, 100), big.get(20, 100)), (255, 0));
         assert!(m.moved(&Affine::scale(0.0, 1.0), clip).is_empty());
+    }
+
+    #[test]
+    fn a_mask_grows_and_shrinks() {
+        let clip = IRect::from_size(200, 100);
+        let m = Mask::full(IRect::new(50, 40, 90, 60));
+        let big = m.grown(6.0, clip);
+        assert_eq!(big.bounds(), IRect::new(44, 34, 96, 66));
+        assert_eq!((big.get(44, 50), big.get(44, 34), big.get(46, 36)), (255, 0, 255), "with round corners");
+        let small = m.grown(-6.0, clip);
+        assert_eq!(small.bounds(), IRect::new(56, 46, 84, 54));
+        assert!(m.grown(-30.0, clip).is_empty());
+        // Where the paper ends, nothing was left out.
+        let edge = Mask::full(IRect::new(0, 0, 90, 60));
+        assert_eq!(edge.grown(-6.0, clip).bounds(), IRect::new(0, 0, 84, 54));
+        assert_eq!(edge.grown(500.0, clip).bounds(), clip);
+        // Half a pixel stays half a pixel.
+        let soft = Mask { rect: IRect::new(0, 0, 3, 1), data: vec![255, 255, 128] };
+        assert_eq!(soft.grown(3.0, clip).get(5, 0), 128);
+    }
+
+    #[test]
+    fn a_soft_edge_is_even_on_both_sides() {
+        let clip = IRect::from_size(400, 200);
+        let m = Mask::full(IRect::new(0, 0, 200, 200)).feathered(10.0, clip);
+        assert_eq!((m.get(150, 100), m.get(260, 100), m.get(0, 0), m.get(100, 199)), (255, 0, 255, 255));
+        let (inside, outside) = (m.get(195, 100) as i32, m.get(204, 100) as i32);
+        assert!((inside + outside - 255).abs() <= 3 && inside > 150 && outside > 40, "{inside} {outside}");
+        assert!(m.get(185, 100) > 230 && m.get(214, 100) < 25);
     }
 
     #[test]

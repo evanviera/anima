@@ -1,8 +1,9 @@
 //! Commands that add, copy, change and remove drawings, on all selected layers
 //! at once.
 
-use crate::app::{App, Clip, Row};
+use crate::app::{App, Clip, Row, Tool};
 use crate::commands::Cmd;
+use anima_core::export::place_picture;
 use anima_core::transform::{paste, transform};
 use anima_core::{Image, Instance, Layer, Mark, Timing};
 use std::collections::HashMap;
@@ -22,6 +23,19 @@ fn new_at(l: &mut Layer, frame: u32, hold: u32) {
         }
     }
 }
+
+/// Where something from the clipboard goes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PasteTo {
+    Drawing {
+        over: bool,
+    },
+    /// To the pictures one only looks at.
+    Reference,
+}
+
+/// For how many frames to wait for the clipboard.
+const PATIENCE: u8 = 4;
 
 impl App {
     /// Changes the chosen drawings of each layer in `list` as one step. They
@@ -178,10 +192,18 @@ impl App {
         let parts: Vec<Arc<Image>> = match self.canvas.float.as_ref().filter(|f| f.touched) {
             Some(f) => f.previews().map(|(i, image)| self.brought(image, i)).collect(),
             None => {
-                let masks = self.selection.as_ref().map(|_| self.masks(None))?;
+                // A layer is one picture while painting.
+                let all = self.selection.is_none() && self.painting;
+                if self.selection.is_none() && !all {
+                    return None;
+                }
+                let masks = self.masks(None);
                 let shown = |i: usize| {
                     let l = &self.shot().layers[i];
                     let image = &l.instances[l.resolve(self.cursor.frame)?].image;
+                    if all {
+                        return Some(self.brought(image, i));
+                    }
                     Some(self.brought(&Arc::new(masks.on(i)?.cut(image).0), i))
                 };
                 self.drawn().into_iter().filter_map(shown).collect()
@@ -209,7 +231,10 @@ impl App {
             Some(Clip::Pixels(i)) if i.is_blank() => self.toast("Nothing to copy here"),
             Some(c) => {
                 let one = !self.several();
+                let all = self.selection.is_none();
                 self.toast(match &c {
+                    Clip::Pixels(_) if all && one => "Copied the layer".to_owned(),
+                    Clip::Pixels(_) if all => "Copied the selected layers as one picture".to_owned(),
                     Clip::Pixels(_) if one => "Copied selection".to_owned(),
                     Clip::Pixels(_) => "Copied the selection from all selected layers as one picture".to_owned(),
                     Clip::Drawings(rows) => {
@@ -246,7 +271,80 @@ impl App {
         });
     }
 
-    pub fn paste(&mut self, over: bool) {
+    /// Pastes what is on the clipboard. For a key it is here already. A menu
+    /// has to ask for it, and it comes a moment later.
+    pub fn ask_to_paste(&mut self, to: PasteTo, ctx: &egui::Context) {
+        if ctx.input(|i| i.events.iter().any(is_paste)) {
+            self.take_picture(ctx);
+            return self.paste_to(to);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        self.pasting = Some((to, PATIENCE));
+        ctx.request_repaint();
+    }
+
+    pub fn wait_for_clipboard(&mut self, ctx: &egui::Context) {
+        let Some((to, left)) = self.pasting.take() else { return };
+        if ctx.input(|i| i.events.iter().any(is_paste)) {
+            self.take_picture(ctx);
+            // It is not one for the key as well.
+            ctx.input_mut(|i| i.events.retain(|e| !is_paste(e)));
+        } else if left > 0 {
+            self.pasting = Some((to, left - 1));
+            return ctx.request_repaint();
+        }
+        self.paste_to(to);
+    }
+
+    /// A picture that another app has put on the clipboard.
+    fn take_picture(&mut self, ctx: &egui::Context) {
+        let picture = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PasteImage(p) => Some(p.clone()),
+                _ => None,
+            })
+        });
+        if let Some(p) = picture {
+            let px = p.pixels().iter().map(|c| c.to_array()).collect();
+            let image =
+                place_picture(p.resolution()[0], p.resolution()[1], px, self.project.canvas(), self.project.sheet());
+            self.clip = Some(Clip::Pixels(Arc::new(image)));
+        }
+    }
+
+    fn paste_to(&mut self, to: PasteTo) {
+        match to {
+            PasteTo::Reference => self.paste_reference(),
+            PasteTo::Drawing { .. } if self.clip.is_none() => self.toast("There is nothing to paste"),
+            PasteTo::Drawing { .. } if self.painting => self.paste_layer(),
+            PasteTo::Drawing { over } => self.paste(over),
+        }
+    }
+
+    /// While painting, what is pasted gets a layer of its own.
+    fn paste_layer(&mut self) {
+        let image = match self.clip.clone() {
+            Some(Clip::Pixels(image)) => Some(image),
+            Some(Clip::Drawings(rows)) => {
+                let first = rows.iter().filter_map(|r| Some(r.list.first()?.image.clone()));
+                first.reduce(|below, above| Arc::new(paste(&below, &above)))
+            }
+            None => None,
+        };
+        let Some(image) = image.filter(|i| !i.is_blank()) else { return self.toast("There is nothing to paste") };
+        self.commit_float();
+        self.selection = None;
+        self.edit_shot("Paste", |s, c| {
+            let mut l = Layer::new(s.free_layer_name());
+            l.hold_throughout(s.len());
+            l.instances[0].image = image;
+            c.layer = s.insert_above(c.layer, l);
+        });
+        self.timeline.reveal_layer = true;
+        self.tool = Tool::Transform;
+    }
+
+    fn paste(&mut self, over: bool) {
         match self.clip.clone() {
             Some(Clip::Pixels(image)) => match self.target() {
                 Ok(t) => self.start_float(t, image),
@@ -337,6 +435,10 @@ impl App {
 
 fn copies(list: &[Instance]) -> Vec<Instance> {
     list.iter().map(Instance::copy).collect()
+}
+
+fn is_paste(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))
 }
 
 #[cfg(test)]

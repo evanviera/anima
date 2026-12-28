@@ -143,7 +143,7 @@ impl App {
         if let Some(how) = self.swap.as_ref().and_then(|s| s.shown_on(self, layer)) {
             out = self.altered.image(how, &out, passing);
         }
-        out
+        self.adjust.shown_on(layer, &out).unwrap_or(out)
     }
 
     pub fn clear_rough(&mut self) {

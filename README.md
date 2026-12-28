@@ -8,6 +8,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **[Perspective guides](#perspective-guides)** that you put on your drawing by its corners and edges, or that fit themselves to it. Your lines go along them.
 - **[Draw and hold](#draw-and-hold):** hold the pen still at the end of a rough line, circle or box, and it becomes a clean one, as clean as you like. **[Push](#pushing-lines)** a line that is not quite right into place.
 - **[Pencil](#pencil)** with any of your brushes and hard edges only, and **[gradients](#gradients)** that you can still change after you have drawn them.
+- **[Paint mode](#painting):** a large canvas with the layers of the shot and no timeline, for backgrounds and design. With [adjustments and filters](#adjustments-and-filters), a wand, distort and warp, and a picture to look at beside it.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
@@ -17,7 +18,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **Editor:** cut the film right in the app. Every clip is the shot itself, so what you draw is in the film at once. Tracks, trims, dissolves, punch-ins, titles, music, movies and your own voice.
 - **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
 - **Your keys:** every key can be changed, kept in presets and shared as a file. There are layouts in the style of TVPaint and Storyboard Pro, and the key files of TVPaint, Storyboard Pro and Blender can be imported.
-- Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
+- Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform, distort and warp of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
 - **Imports** TVPaint and Storyboard Pro projects and Photoshop files as real layers.
 - **Exports** PNG sequences and GIF, and MP4 and ProRes 4444 if [ffmpeg](https://ffmpeg.org) is installed.
 - **AI apps** such as Claude can help with everything around the drawing, if you turn that on: setting up shots, finding what is left to do, laying out an animatic.
@@ -81,7 +82,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Record a move of the camera or of layers with the pen | `Shift+W` |
 | Compositor | `Shift+G` |
 | Final picture over the drawing | hold `Y`, or tap it to keep it on |
-| Switch between drawing and editing the film | `Shift+Tab` |
+| Go to the next mode: Animate, Paint, Edit | `Shift+Tab` |
 | Look up and change keys | `F1` |
 
 These are the keys of Anima's own layout. For another one press `F1` and choose *TVPaint style* or *Storyboard Pro style*, or drop your own key file on the window. More on this under [Your keys](#your-keys).
@@ -92,6 +93,8 @@ These are the keys of Anima's own layout. For another one press `F1` and choose 
 - **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
 - **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
 - A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
+- **While you pick a colour**, a ring around the pointer shows it, and below it the one you had.
+- **Fill** (`G`): keep the pen down after the click and drag to the right to fill more, to the left to fill less.
 - The **colour picker** comes as a square with a hue bar, a triangle or a square in a hue ring, a colour wheel, or sliders. Right-click it, or use the small triangle next to the recent colours or *Brush › Colour picker*, to choose.
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
@@ -171,6 +174,43 @@ Sketch in blue or red, ink in black, all on one layer if you like. The eraser ha
 
 Black lines stay whole where a rough line ran underneath, without a coloured fringe.
 
+## Painting
+
+Anima has three modes, at the top right of the window: **Animate** for drawing on the timeline, **Paint** for painting and designing, and **Edit** for [the film](#editing-the-film). `Shift+Tab` goes from one to the next.
+
+Paint shows the same shot with the same layers, only without the timeline. What you paint is in the shot at once, and there is nothing to convert or to flatten.
+
+- **The panels are docked** at the right: *Colour*, *Reference*, *Brushes* and *Layers*. Click on a title to open or close one, and drag the edge between two of them. The arrows at the top put all of them away.
+- **A new layer is there for the whole shot.** Layers with several drawings show how many there are, and you paint on the one at the playhead.
+- **Folders open and close on their own here.** A background of twenty layers can stay a single closed folder in the timeline.
+- **The keys are those of Photoshop** where Animate has others: `Ctrl+J` copies the layer or what is selected to a new one, `Ctrl+U`, `Ctrl+L`, `Ctrl+M` and `Ctrl+B` open the adjustments. All of them can be changed under `F1`.
+
+### Adjustments and filters
+
+The *Image* menu has hue and saturation, brightness and contrast, levels, curves, colour balance, gradient map, invert, desaturate and [replace colours](#replacing-colours). The *Filter* menu has soft, directional, zoom and lens blur, sharpen and noise.
+
+You see the change on the canvas while you make it. It stays inside the selection if there is one, and once you press **OK** it is part of the painting. Each can go for the drawing you see or for all drawings of the layer. `Ctrl+Alt+F` does the last filter again.
+
+### Selecting
+
+- **The wand** (`W`) selects what has the same colour. Drag after the click to find more or less. It can look at one layer or at all of them, at the connected area or everywhere.
+- `Ctrl` + click on the **picture of a layer** selects what is painted on it.
+- *Select* also has **Feather** (`Shift+F6`), **Grow**, **Shrink** and **Select again** (`Ctrl+Shift+D`).
+- In all of these, `Shift` adds and `Alt` subtracts.
+
+### Distort and warp
+
+The transform tool (`V`) has three ways, in Animate as well. **Free** moves, scales and turns. **Distort** pulls each corner on its own, for a sign on a wall in perspective; `Ctrl` + drag on a corner does the same. **Warp** bends the drawing like a sheet of rubber: drag anywhere on it.
+
+### Pictures from elsewhere
+
+- **Paste** a picture that you copied in another app, and it gets a layer of its own.
+- **Reference** shows pictures to look at while you paint: open them, paste them or drop them on the panel. Click in one to pick its colours, and zoom with the wheel. They are not part of the project. Anima remembers the ones that are files.
+
+### Brushes that vary the colour
+
+*Colour variation* in the brush settings scatters hue, saturation and brightness, or mixes in the background colour, with any brush. *Within a stroke* gives every mark of the tip a colour of its own; without it, each stroke has one.
+
 ## Perspective guides
 
 ![A guide with two vanishing points, and lines that go along it](docs/perspective.png)
@@ -231,7 +271,7 @@ Below the colour picker are your palettes. They belong to you, not to the projec
 
 ## Replacing colours
 
-`Edit > Replace colours…` (`Ctrl+Alt+R`) lists the colours of a drawing, a layer or a whole shot. Give any number of them a new colour or remove them, see it on the canvas right away, then press **Replace**. This also works on the marks of colour layers. `Enter` does the same again on other drawings.
+*Replace colours…* (`Ctrl+Alt+R`), in the *Edit* menu and while painting in *Image*, lists the colours of a drawing, a layer or a whole shot. Give any number of them a new colour or remove them, see it on the canvas right away, then press **Replace**. This also works on the marks of colour layers. `Enter` does the same again on other drawings.
 
 ## Several layers at once
 

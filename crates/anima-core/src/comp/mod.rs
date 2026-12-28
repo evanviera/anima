@@ -16,6 +16,7 @@ pub mod eval;
 pub mod group;
 pub mod kinds;
 mod nodes;
+pub mod retouch;
 pub mod stage;
 pub mod starters;
 pub mod table;

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adjust;
 mod ai;
 mod app;
 #[cfg(target_os = "macos")]
@@ -10,6 +11,7 @@ mod canvas;
 mod colors;
 mod commands;
 mod dialogs;
+mod dock;
 mod drawings;
 mod files;
 mod film;
@@ -43,9 +45,11 @@ mod push_tool;
 #[cfg(target_os = "macos")]
 mod quit;
 mod record;
+mod reference;
 mod repeat;
 mod resizing;
 mod rough;
+mod select;
 mod shortcuts;
 mod shots;
 mod sounds;

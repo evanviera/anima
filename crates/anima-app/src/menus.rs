@@ -1,11 +1,14 @@
 //! What is in which menu. The commands themselves are in `commands::TABLE`.
-//! Its sections have the same names while drawing, so that a command is under
-//! the same heading in the menus and in the list of keys.
+//! Its sections have the same names while animating and painting, so that a
+//! command is under the same heading in the menus and in the list of keys.
 
-use crate::app::{App, Tool};
+use crate::adjust::Effect;
+use crate::app::{App, Mode, Tool};
 use crate::commands::Cmd::*;
 use crate::commands::{self, Cmd};
+use crate::dock::Panel as P;
 use crate::film::{self, Do};
+use crate::select::Edge;
 use crate::{picker, presets};
 use anima_core::Mark;
 use egui::Ui;
@@ -27,13 +30,55 @@ use Item::*;
 
 pub type Menu = (&'static str, &'static [Item]);
 
-const WINDOW: Menu =
-    ("Window", &[Do(EditMode), Line, Do(NodeEditor), Do(MotionGraph), Line, Do(HidePanels), Do(FullScreen)]);
-const EDIT_WINDOW: Menu = ("Window", &[Do(EditMode), Line, Do(HidePanels), Do(FullScreen)]);
+const WINDOW: Menu = (
+    "Window",
+    &[
+        Do(Go(Mode::Animate)),
+        Do(Go(Mode::Paint)),
+        Do(Go(Mode::Edit)),
+        Do(EditMode),
+        Line,
+        Do(NodeEditor),
+        Do(MotionGraph),
+        Line,
+        Do(HidePanels),
+        Do(FullScreen),
+    ],
+);
+const PAINT_WINDOW: Menu = (
+    "Window",
+    &[
+        Do(Go(Mode::Animate)),
+        Do(Go(Mode::Paint)),
+        Do(Go(Mode::Edit)),
+        Do(EditMode),
+        Line,
+        Do(Panel(P::Colour)),
+        Do(Panel(P::Reference)),
+        Do(Panel(P::Brushes)),
+        Do(Panel(P::Layers)),
+        Do(Dock),
+        Line,
+        Do(HidePanels),
+        Do(FullScreen),
+    ],
+);
+const EDIT_WINDOW: Menu = (
+    "Window",
+    &[
+        Do(Go(Mode::Animate)),
+        Do(Go(Mode::Paint)),
+        Do(Go(Mode::Edit)),
+        Do(EditMode),
+        Line,
+        Do(HidePanels),
+        Do(FullScreen),
+    ],
+);
 const HELP: Menu = ("Help", &[Do(Shortcuts), Line, Do(ConnectAi), Line, Do(Update)]);
 
-/// While drawing.
-pub const DRAW: &[Menu] = &[
+/// While animating.
+pub const ANIMATE: &[Menu] = &[
     (
         "File",
         &[
@@ -86,6 +131,8 @@ pub const DRAW: &[Menu] = &[
             Do(CopyToSpare),
             Do(SwapSpare),
             Line,
+            Do(Distort),
+            Do(Warp),
             Do(Confirm),
             Do(Cancel),
         ],
@@ -291,6 +338,196 @@ pub const DRAW: &[Menu] = &[
     HELP,
 ];
 
+/// While painting: nothing about time.
+pub const PAINTING: &[Menu] = &[
+    (
+        "File",
+        &[
+            Do(New),
+            Do(Open),
+            Recent,
+            Line,
+            Do(Save),
+            Do(SaveAs),
+            Line,
+            Sub(
+                "Import",
+                &[
+                    Do(ImportPictures),
+                    Do(ImportPhotoshop),
+                    Line,
+                    Do(ImportTvpaint),
+                    Do(ImportStoryboard),
+                    Line,
+                    Do(ImportBrushes),
+                ],
+            ),
+            Do(Export),
+            Line,
+            Do(ProjectSettings),
+            Do(ResizeProject),
+            Line,
+            Do(Quit),
+        ],
+    ),
+    (
+        "Edit",
+        &[
+            Do(Undo),
+            Do(Redo),
+            Do(Repeat),
+            Line,
+            Do(Cut),
+            Do(Copy),
+            Do(Paste),
+            Do(CutToLayer),
+            Do(CopyToLayer),
+            Line,
+            Do(Clear),
+            Do(ClearRough),
+            Do(FillFront),
+            Do(FillBack),
+            Line,
+            Do(CopyToSpare),
+            Do(SwapSpare),
+            Line,
+            Do(Distort),
+            Do(Warp),
+            Do(Confirm),
+            Do(Cancel),
+        ],
+    ),
+    (
+        "Image",
+        &[
+            Do(Retouch(Effect::Hue)),
+            Do(Retouch(Effect::Brightness)),
+            Do(Retouch(Effect::Levels)),
+            Do(Retouch(Effect::Curves)),
+            Do(Retouch(Effect::Balance)),
+            Line,
+            Do(Retouch(Effect::GradientMap)),
+            Do(ReplaceColors),
+            Line,
+            Do(Retouch(Effect::Invert)),
+            Do(Retouch(Effect::Desaturate)),
+        ],
+    ),
+    (
+        "Select",
+        &[
+            Do(SelectAll),
+            Do(Deselect),
+            Do(Reselect),
+            Do(InvertSelection),
+            Do(SelectPaint),
+            Line,
+            Do(Selected(Edge::Feather)),
+            Do(Selected(Edge::Grow)),
+            Do(Selected(Edge::Shrink)),
+            Line,
+            Do(SelectLayers),
+            Do(AddLayerUp),
+            Do(AddLayerDown),
+        ],
+    ),
+    (
+        "Tools",
+        &[
+            Do(Use(Tool::Brush)),
+            Do(Use(Tool::Pencil)),
+            Do(Use(Tool::Eraser)),
+            Do(Use(Tool::Smudge)),
+            Line,
+            Do(Use(Tool::Line)),
+            Do(Use(Tool::Shape)),
+            Do(Use(Tool::Fill)),
+            Do(Use(Tool::Gradient)),
+            Do(Use(Tool::Picker)),
+            Line,
+            Do(Use(Tool::Rect)),
+            Do(Use(Tool::Lasso)),
+            Do(Use(Tool::Wand)),
+            Do(Use(Tool::Transform)),
+            Do(Use(Tool::Push)),
+            Line,
+            Do(Use(Tool::Guide)),
+            Do(Use(Tool::Hand)),
+        ],
+    ),
+    (
+        "Brush",
+        &[
+            Do(Bigger),
+            Do(Smaller),
+            PenPressure,
+            Line,
+            Do(SwapColors),
+            Do(DefaultColors),
+            Picker,
+            Line,
+            Do(RoughEraser),
+            Do(BrushFromDrawing),
+        ],
+    ),
+    (
+        "Layer",
+        &[
+            Do(NewLayer),
+            Do(NewFolder),
+            Line,
+            Do(DuplicateLayer),
+            Do(RenameLayer),
+            Do(GroupLayer),
+            Do(DeleteLayer),
+            Line,
+            Do(MergeDown),
+            Do(ClipLayer),
+            Line,
+            Sub("Show and hide", &[Do(ToggleLayer), Do(SoloLayer), Do(ShowAllLayers)]),
+            Sub("Order", &[Do(MoveLayerUp), Do(MoveLayerDown)]),
+            Sub("Go to", &[Do(LayerUp), Do(LayerDown), Do(PickLayer)]),
+        ],
+    ),
+    (
+        "Filter",
+        &[
+            Do(LastFilter),
+            Line,
+            Do(Retouch(Effect::SoftBlur)),
+            Do(Retouch(Effect::DirectionalBlur)),
+            Do(Retouch(Effect::ZoomBlur)),
+            Do(Retouch(Effect::LensBlur)),
+            Line,
+            Do(Retouch(Effect::Sharpen)),
+            Do(Retouch(Effect::Noise)),
+        ],
+    ),
+    ("Shot", &[Do(PrevShot), Do(NextShot)]),
+    (
+        "View",
+        &[
+            Do(ZoomIn),
+            Do(ZoomOut),
+            Do(FitView),
+            Do(ActualSize),
+            Line,
+            Do(FrameAll),
+            Do(FrameSelected),
+            Line,
+            Do(FlipView),
+            Do(RotateLeft),
+            Do(RotateRight),
+            Do(ResetRotation),
+            Line,
+            Do(LookThrough),
+            Sub("Perspective guide", &[Do(ShowGuide), Do(SnapGuide), Line, Do(MatchGuide), Do(RemoveGuide)]),
+        ],
+    ),
+    PAINT_WINDOW,
+    HELP,
+];
+
 /// While editing the film.
 pub const EDIT: &[Menu] = &[
     (
@@ -477,7 +714,12 @@ pub const EDIT: &[Menu] = &[
 pub const SYSTEM: [Cmd; 3] = [Update, Shortcuts, ConnectAi];
 
 pub fn bar(app: &mut App, ui: &mut Ui) {
-    for (name, items) in if app.film.on { EDIT } else { DRAW } {
+    let menus = match app.now() {
+        Mode::Animate => ANIMATE,
+        Mode::Paint => PAINTING,
+        Mode::Edit => EDIT,
+    };
+    for (name, items) in menus {
         ui.menu_button(*name, |ui| show(app, ui, items));
     }
 }
@@ -519,19 +761,22 @@ mod tests {
     /// keys says it is.
     #[test]
     fn every_command_is_in_one_menu() {
-        for (menus, now) in [(DRAW, Place::Draw), (EDIT, Place::Edit)] {
+        let (animate, paint) = ([Place::Draw, Place::Animate, Place::Both], [Place::Draw, Place::Paint, Place::Both]);
+        for (menus, now) in [(ANIMATE, &animate[..]), (PAINTING, &paint), (EDIT, &[Place::Edit, Place::Both])] {
             let places: Vec<(Cmd, &str)> = menus.iter().flat_map(|m| all(m.1).into_iter().map(|c| (c, m.0))).collect();
             for (section, list) in TABLE.iter().filter(|s| ![GRAPH, NODES, HELD, PAINT].contains(&s.0)) {
-                for (cmd, ..) in list.iter().filter(|c| [now, Place::Both].contains(&c.0.place())) {
+                for (cmd, ..) in list.iter().filter(|c| now.contains(&c.0.place())) {
                     let found: Vec<_> = places.iter().filter(|p| p.0 == *cmd).map(|p| p.1).collect();
                     assert_eq!(found.len(), 1, "{cmd:?} is in {found:?}");
                     // What only the film has is together in the list of keys.
-                    assert!(matches!(cmd, Film(_)) || found == [*section], "{cmd:?} is in {found:?}");
+                    // While painting there is a menu for changing colours.
+                    let there = matches!(cmd, Film(_)) || *cmd == ReplaceColors && found == ["Image"];
+                    assert!(there || found == [*section], "{cmd:?} is in {found:?}");
                 }
             }
             // And nothing that does not work here.
             for (cmd, menu) in places {
-                assert!([now, Place::Both].contains(&cmd.place()), "{cmd:?} in {menu}");
+                assert!(now.contains(&cmd.place()), "{cmd:?} in {menu}");
             }
         }
     }
@@ -549,7 +794,7 @@ mod tests {
                 }
             }
         }
-        DRAW.iter().chain(EDIT).for_each(|m| tidy(m.0, m.1));
+        ANIMATE.iter().chain(PAINTING).chain(EDIT).for_each(|m| tidy(m.0, m.1));
         assert!(SYSTEM.iter().all(|c| all(HELP.1).contains(c)));
     }
 }

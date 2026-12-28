@@ -292,6 +292,14 @@ impl App {
             Cmd::AddLayerUp | Cmd::AddLayerDown => self.extend_layers(cmd == Cmd::AddLayerUp),
             Cmd::SelectLayers => self.select_layers(&self.timeline_rows()),
             Cmd::Preset(id) => self.new_from_preset(id),
+            Cmd::NewLayer if self.painting => {
+                self.edit_shot("New layer", |s, c| {
+                    let mut l = Layer::new(s.free_layer_name());
+                    l.hold_throughout(s.len());
+                    c.layer = s.insert_above(c.layer, l);
+                });
+                self.timeline.reveal_layer = true;
+            }
             Cmd::NewLayer if self.prefs.layers.usual.is_some_and(|id| self.prefs.layers.get(id).is_some()) => {
                 self.new_from_preset(self.prefs.layers.usual.expect("just checked"));
             }
@@ -319,6 +327,11 @@ impl App {
                 self.timeline.reveal_layer = true;
             }
             Cmd::GroupLayer => self.edit_shot("Group", |s, c| c.layer = s.group_layers(&list, "Folder")),
+            Cmd::DuplicateLayer if self.painting && self.selection.is_some() => {
+                // Only what is selected, as in Photoshop.
+                self.timing_command(Cmd::CopyToLayer);
+                self.selection = None;
+            }
             Cmd::DuplicateLayer => {
                 let new = self.edit_shot("Duplicate layer", |s, _| {
                     let new = s.duplicate_layers(&list);

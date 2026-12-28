@@ -1,11 +1,14 @@
 //! Every command in one table: menus, buttons, tooltips and shortcuts are all
 //! generated from it.
 
-use crate::app::{App, Form, Tool};
+use crate::adjust::Effect;
+use crate::app::{App, Form, Mode as Work, Tool};
+use crate::dock;
 use crate::film::{self, Do};
 use crate::graph;
 use crate::keys::{self, Keymap};
 use crate::nodes;
+use crate::select::Edge;
 use anima_core::{Mark, StrokeMode};
 use egui::{Key, KeyboardShortcut, Modifiers};
 
@@ -39,10 +42,19 @@ pub enum Cmd {
     SelectAll,
     Deselect,
     InvertSelection,
+    Reselect,
+    /// Everything that is painted on the layer.
+    SelectPaint,
+    Selected(Edge),
     ClearRough,
     ReplaceColors,
+    /// An adjustment or a filter.
+    Retouch(Effect),
+    LastFilter,
     CopyToSpare,
     SwapSpare,
+    Distort,
+    Warp,
     Confirm,
     Cancel,
 
@@ -174,8 +186,18 @@ pub enum Cmd {
     Shortcuts,
     ConnectAi,
     Update,
-    /// Between drawing and editing the film.
+    /// On to the next mode.
     EditMode,
+    Go(Work),
+    /// The panels on the right while painting.
+    Dock,
+    Panel(dock::Panel),
+    /// Black and white.
+    DefaultColors,
+    /// Of the brush, in percent.
+    Opacity(u8),
+    FillFront,
+    FillBack,
     /// Something that is done to the film.
     Film(Do),
     /// Something for the graph while the pointer is over it.
@@ -206,7 +228,11 @@ const AS: Modifiers = Modifiers::ALT.plus(Modifiers::SHIFT);
 /// another while editing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place {
+    /// While animating and while painting.
     Draw,
+    /// What has to do with time.
+    Animate,
+    Paint,
     Edit,
     Both,
     /// With the pointer over the graph.
@@ -219,7 +245,7 @@ impl Place {
     /// Places whose keys come before those of the rest of the program, so that
     /// they can mean something else there.
     pub fn is_apart(self) -> bool {
-        !matches!(self, Place::Draw | Place::Both)
+        matches!(self, Place::Edit | Place::Graph | Place::Nodes)
     }
 }
 
@@ -266,10 +292,14 @@ pub const TABLE: &[Section] = &[
             (CutToLayer, "Cut to a new layer", &[k(CS, Key::X)]),
             (CopyToLayer, "Copy to a new layer", &[k(CS, Key::C)]),
             (Clear, "Clear drawing or selection", &[k(N, Key::Delete), k(N, Key::Backspace)]),
+            (FillFront, "Fill with the colour", &[k(A, Key::Backspace), k(A, Key::Delete)]),
+            (FillBack, "Fill with the background colour", &[k(C, Key::Backspace), k(C, Key::Delete)]),
             (ClearRough, "Clear rough lines", &[k(CA, Key::B)]),
             (ReplaceColors, "Replace colours…", &[k(CA, Key::R)]),
             (CopyToSpare, "Copy drawing to the spare page", &[k(S, Key::J)]),
             (SwapSpare, "Swap drawing with the spare page", &[k(N, Key::J)]),
+            (Distort, "Distort: pull the corners", &[]),
+            (Warp, "Warp: bend it like a sheet", &[]),
             (Confirm, "Apply transform", &[]),
             (Cancel, "Cancel", &[k(N, Key::Escape)]),
         ],
@@ -280,12 +310,42 @@ pub const TABLE: &[Section] = &[
             (SelectAll, "Select all", &[k(C, Key::A)]),
             (Deselect, "Deselect", &[k(C, Key::D)]),
             (InvertSelection, "Invert selection", &[k(CS, Key::I)]),
+            (Reselect, "Select again", &[k(CS, Key::D)]),
+            (SelectPaint, "Select what is painted", &[]),
+            (Selected(Edge::Feather), "Feather…", &[k(S, Key::F6)]),
+            (Selected(Edge::Grow), "Grow…", &[]),
+            (Selected(Edge::Shrink), "Shrink…", &[]),
             (SelectDrawings, "Select all drawings of the layer", &[k(CS, Key::A)]),
             (SelectBack, "Select one more drawing to the left", &[k(S, Key::ArrowLeft)]),
             (SelectForward, "Select one more drawing to the right", &[k(S, Key::ArrowRight)]),
             (SelectLayers, "Select all layers", &[k(CA, Key::A)]),
             (AddLayerUp, "Select the layer above as well", &[k(S, Key::ArrowUp)]),
             (AddLayerDown, "Select the layer below as well", &[k(S, Key::ArrowDown)]),
+        ],
+    ),
+    (
+        "Image",
+        &[
+            (Retouch(Effect::Hue), "Hue and saturation…", &[k(C, Key::U)]),
+            (Retouch(Effect::Brightness), "Brightness and contrast…", &[]),
+            (Retouch(Effect::Levels), "Levels…", &[k(C, Key::L)]),
+            (Retouch(Effect::Curves), "Curves…", &[k(C, Key::M)]),
+            (Retouch(Effect::Balance), "Colour balance…", &[k(C, Key::B)]),
+            (Retouch(Effect::GradientMap), "Gradient map…", &[]),
+            (Retouch(Effect::Invert), "Invert colours", &[k(C, Key::I)]),
+            (Retouch(Effect::Desaturate), "Desaturate", &[k(CS, Key::U)]),
+        ],
+    ),
+    (
+        "Filter",
+        &[
+            (LastFilter, "Last filter again", &[k(CA, Key::F)]),
+            (Retouch(Effect::SoftBlur), "Soft blur…", &[]),
+            (Retouch(Effect::DirectionalBlur), "Directional blur…", &[]),
+            (Retouch(Effect::ZoomBlur), "Zoom blur…", &[]),
+            (Retouch(Effect::LensBlur), "Lens blur…", &[]),
+            (Retouch(Effect::Sharpen), "Sharpen…", &[]),
+            (Retouch(Effect::Noise), "Noise…", &[]),
         ],
     ),
     (
@@ -306,7 +366,8 @@ pub const TABLE: &[Section] = &[
             ),
             (Use(Tool::Rect), "Rectangle selection", &[k(N, Key::M)]),
             (Use(Tool::Lasso), "Lasso selection", &[k(N, Key::L)]),
-            (Use(Tool::Transform), "Move and transform", &[k(N, Key::V)]),
+            (Use(Tool::Wand), "Wand: select by colour", &[k(N, Key::W)]),
+            (Use(Tool::Transform), "Move and transform", &[k(N, Key::V), k(C, Key::T)]),
             (Use(Tool::Push), "Push lines into place", &[k(S, Key::U)]),
             (Use(Tool::Motion), "Move and animate whole layers", &[k(S, Key::M)]),
             (Use(Tool::Pegs), "Shift and trace", &[k(N, Key::Q)]),
@@ -321,6 +382,7 @@ pub const TABLE: &[Section] = &[
             (Bigger, "Bigger brush", &[k(N, Key::CloseBracket)]),
             (Smaller, "Smaller brush", &[k(N, Key::OpenBracket)]),
             (SwapColors, "Swap colours", &[k(N, Key::X)]),
+            (DefaultColors, "Black and white", &[k(N, Key::D)]),
             (RoughEraser, "Eraser for rough lines only", &[k(S, Key::B)]),
             (BrushFromDrawing, "Brush from drawing or selection", &[k(C, Key::B)]),
         ],
@@ -453,9 +515,17 @@ pub const TABLE: &[Section] = &[
     (
         "Window",
         &[
-            (EditMode, "Switch between Draw and Edit", &[k(S, Key::Tab)]),
+            (Go(Work::Animate), "Animate", &[k(CA, Key::Num1)]),
+            (Go(Work::Paint), "Paint", &[k(CA, Key::Num2)]),
+            (Go(Work::Edit), "Edit", &[k(CA, Key::Num3)]),
+            (EditMode, "Next mode", &[k(S, Key::Tab)]),
             (NodeEditor, "Compositor", &[k(S, Key::G), k(S, Key::F3)]),
             (MotionGraph, "Graph of the motion", &[k(S, Key::F6)]),
+            (Dock, "Panels on the right", &[]),
+            (Panel(dock::Panel::Colour), "Colour", &[]),
+            (Panel(dock::Panel::Reference), "Reference", &[]),
+            (Panel(dock::Panel::Brushes), "Brushes", &[]),
+            (Panel(dock::Panel::Layers), "Layers", &[]),
             (HidePanels, "Hide panels", &[k(N, Key::Tab)]),
             (FullScreen, "Full screen", &[k(N, Key::F11)]),
         ],
@@ -638,6 +708,16 @@ pub const TABLE: &[Section] = &[
             (Shape(Form::Rect, false), "Rectangle", &[]),
             (Shape(Form::Ellipse, true), "Filled ellipse", &[]),
             (Shape(Form::Ellipse, false), "Ellipse", &[]),
+            (Opacity(10), "Opacity 10 %", &[k(N, Key::Num1)]),
+            (Opacity(20), "Opacity 20 %", &[k(N, Key::Num2)]),
+            (Opacity(30), "Opacity 30 %", &[k(N, Key::Num3)]),
+            (Opacity(40), "Opacity 40 %", &[k(N, Key::Num4)]),
+            (Opacity(50), "Opacity 50 %", &[k(N, Key::Num5)]),
+            (Opacity(60), "Opacity 60 %", &[k(N, Key::Num6)]),
+            (Opacity(70), "Opacity 70 %", &[k(N, Key::Num7)]),
+            (Opacity(80), "Opacity 80 %", &[k(N, Key::Num8)]),
+            (Opacity(90), "Opacity 90 %", &[k(N, Key::Num9)]),
+            (Opacity(100), "Opacity 100 %", &[k(N, Key::Num0)]),
         ],
     ),
 ];
@@ -686,14 +766,37 @@ impl Cmd {
             | ResizeProject | Quit => Place::Both,
             Undo | Redo | Cut | Copy | Paste | SelectAll | Deselect | Cancel => Place::Both,
             FrameAll | FrameSelected => Place::Both,
-            HidePanels | FullScreen | Shortcuts | ConnectAi | Update | EditMode => Place::Both,
+            HidePanels | FullScreen | Shortcuts | ConnectAi | Update | EditMode | Go(_) => Place::Both,
+            Dock | Panel(_) | DefaultColors | Opacity(_) | FillFront | FillBack => Place::Paint,
+            Retouch(_) | LastFilter => Place::Paint,
+            Use(Tool::Wand) | Reselect | SelectPaint | Selected(_) => Place::Paint,
+            // There is no time while painting.
+            Use(Tool::Motion | Tool::Pegs | Tool::Camera) | Lines => Place::Animate,
+            ImportSound | PasteOver | SelectDrawings | SelectBack | SelectForward => Place::Animate,
+            NewDrawing | InsertDrawing | DuplicateDrawing | SplitDrawing | DeleteDrawing | RemoveDrawing => {
+                Place::Animate
+            }
+            Longer | Shorter | SetExposure | RepeatDrawings | Stretch | JoinSame | ReverseDrawings => Place::Animate,
+            MarkAs(_) | OnionSkin | MovePegs | Flip | Play | PreviewAround => Place::Animate,
+            PrevDrawing | NextDrawing | PrevKey | NextKey | PrevFrame | NextFrame | FirstFrame | LastFrame => {
+                Place::Animate
+            }
+            MarkIn | MarkOut | ClearMarks => Place::Animate,
+            Preset(_) | LayerPresets | SavePreset | NewColorLayer | CarryColors | SplitLayer | LayerLight | Groups => {
+                Place::Animate
+            }
+            DuplicateStructure | DuplicateStructureBelow | MatchBelow | LockTiming => Place::Animate,
+            NewShot | DuplicateShot | DeleteShot | SplitShot => Place::Animate,
+            CameraKey | PrevCameraKey | NextCameraKey | ResetCamera | Record => Place::Animate,
+            MotionKey | PrevMotionKey | NextMotionKey | ClearMotionKeys | MotionGraph | StillLayers => Place::Animate,
+            CopyMotion | PasteMotion | ResetMotion | ClearMotion | BakeMotion | NodeEditor => Place::Animate,
             _ => Place::Draw,
         }
     }
 
     /// Whether it can be one of several that run after each other.
     pub fn can_chain(self) -> bool {
-        !self.is_held() && !self.place().is_apart() && !matches!(self, Chain(_) | Confirm | Quit | EditMode)
+        !self.is_held() && !self.place().is_apart() && !matches!(self, Chain(_) | Confirm | Quit | EditMode | Go(_))
     }
 
     /// Empty for those that people made themselves: see [`App::label`].

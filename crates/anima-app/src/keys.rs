@@ -9,13 +9,12 @@ mod tvpaint;
 pub use sets::EXTENSION;
 pub use sets::{read, Read};
 
-use crate::app::{Form, Tool};
+use crate::app::{Form, Mode, Tool};
 use crate::commands::{Cmd, Place, TABLE};
 use anima_core::Mark;
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -349,19 +348,21 @@ pub struct Keymap {
     keys: HashMap<Cmd, Vec<KeyboardShortcut>>,
     /// Keys that are down and have given a command already.
     spent: Mutex<HashSet<Key>>,
-    /// The film is being edited, where other keys count.
-    editing: AtomicBool,
+    /// While painting and editing other keys count.
+    mode: Mutex<Mode>,
 }
 
 /// Commands with the same number cannot share a key. What is done to the film
-/// comes first in Edit mode, and what is about the curves over the graph, so
-/// these can use keys that mean something else everywhere else.
+/// comes first in Edit mode, what only painters need in Paint, and what is
+/// about the curves over the graph, so these can use keys that mean something
+/// else everywhere else.
 fn ring(c: Cmd) -> usize {
     match c.place() {
-        Place::Draw | Place::Both => 0,
+        Place::Draw | Place::Animate | Place::Both => 0,
         Place::Edit => 1,
         Place::Graph => 2,
         Place::Nodes => 3,
+        Place::Paint => 4,
     }
 }
 
@@ -378,7 +379,7 @@ impl Keymap {
                 .map(|(c, _, k)| (*c, k.iter().map(|k| tidy(k.logical_key, k.modifiers)).collect()))
                 .collect(),
             spent: Mutex::default(),
-            editing: AtomicBool::new(false),
+            mode: Mutex::default(),
         };
         let parse = |t: &str| t.split(' ').filter_map(from_text).collect::<Vec<_>>();
         map.change(&p.layout.table().iter().map(|(c, t)| (*c, parse(t))).collect::<Vec<_>>());
@@ -407,7 +408,7 @@ impl Keymap {
     }
 
     pub fn install(self, ctx: &egui::Context) {
-        self.set_editing(Keymap::get(ctx).editing.load(Ordering::Relaxed));
+        self.set_mode(Keymap::get(ctx).mode());
         ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, Arc::new(self)));
     }
 
@@ -415,21 +416,31 @@ impl Keymap {
         self.keys.get(&cmd).map_or(&[], |k| k)
     }
 
-    /// Which of the two modes the keys are for.
-    pub fn set_editing(&self, on: bool) {
-        self.editing.store(on, Ordering::Relaxed);
+    /// Which of the modes the keys are for.
+    pub fn set_mode(&self, to: Mode) {
+        *self.mode.lock().unwrap() = to;
+    }
+
+    fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
     }
 
     /// The key to show next to a command: the first that leads there.
     pub fn main(&self, cmd: Cmd) -> Option<KeyboardShortcut> {
         let list = self.of(cmd);
         let works = |k: &&KeyboardShortcut| self.find(k.logical_key, k.modifiers) == Some(cmd);
-        list.iter().find(works).or(list.first().filter(|_| cmd.place() != Place::Both)).copied()
+        // Something else may have it here.
+        let gone = cmd.place() == Place::Both || cmd.place() == Place::Draw && self.mode() == Mode::Paint;
+        list.iter().find(works).or(list.first().filter(|_| !gone)).copied()
     }
 
     pub fn find(&self, key: Key, m: Modifiers) -> Option<Cmd> {
-        let own = if self.editing.load(Ordering::Relaxed) { Place::Edit } else { Place::Draw };
-        self.find_in(own, key, m).or_else(|| self.find_in(Place::Both, key, m))
+        let own: &[Place] = match self.mode() {
+            Mode::Animate => &[Place::Draw, Place::Animate, Place::Both],
+            Mode::Paint => &[Place::Paint, Place::Draw, Place::Both],
+            Mode::Edit => &[Place::Edit, Place::Both],
+        };
+        own.iter().find_map(|p| self.find_in(*p, key, m))
     }
 
     /// The command of only this place.
@@ -459,6 +470,9 @@ impl Keymap {
     /// Whether a key of the command is held down right now, or was pressed and
     /// let go again since the last frame.
     pub fn held(&self, i: &egui::InputState, cmd: Cmd) -> bool {
+        if cmd.place() == Place::Animate && self.mode() != Mode::Animate {
+            return false;
+        }
         let spent = self.spent.lock().unwrap();
         let is = |s: &KeyboardShortcut, m: Modifiers| s.modifiers == tidy(Key::A, m).modifiers || symbol(s.logical_key);
         self.of(cmd).iter().any(|s| {
@@ -631,7 +645,7 @@ pub mod tests {
         let find = |t: &str| map.find(k(t).logical_key, k(t).modifiers);
         assert_eq!((find("V"), find("U"), find("Space")), (Some(Cmd::PrevDrawing), Some(Cmd::Undo), Some(Cmd::Pan)));
         assert_eq!(map.main(Cmd::Undo), Some(k("U")));
-        map.set_editing(true);
+        map.set_mode(Mode::Edit);
         let tool = |t| Some(Cmd::Film(Do::Use(t)));
         assert_eq!((find("V"), find("U")), (tool(film::Tool::Select), tool(film::Tool::Slide)));
         assert_eq!((find("Space"), find("Ctrl+S")), (Some(Cmd::Film(Do::Play)), Some(Cmd::Save)));
@@ -640,5 +654,28 @@ pub mod tests {
         // Nobody loses a key to the other mode.
         assert_eq!(p.assign(Cmd::Film(Do::Split), vec![k("V")]), Some(Cmd::Film(Do::Use(film::Tool::Select))));
         assert_eq!(check(&p).of(Cmd::PrevDrawing), [k("V")]);
+    }
+
+    #[test]
+    fn painting_has_the_keys_painters_know() {
+        for layout in Layout::ALL {
+            let map = check(&KeyPrefs::of(layout));
+            let find = |t: &str| from_text(t).and_then(|k| map.find(k.logical_key, k.modifiers));
+            let before = ["Ctrl+Backspace", "Ctrl+Z", "Delete"].map(find);
+            assert_eq!(before, [Some(Cmd::RemoveDrawing), Some(Cmd::Undo), Some(Cmd::Clear)]);
+            map.set_mode(Mode::Paint);
+            let now = ["Ctrl+Backspace", "Ctrl+Z", "Delete"].map(find);
+            assert_eq!(now, [Some(Cmd::FillBack), Some(Cmd::Undo), Some(Cmd::Clear)]);
+            assert_eq!((find("5"), find("D")), (Some(Cmd::Opacity(50)), Some(Cmd::DefaultColors)));
+            // What is about time does nothing here.
+            let off = |c: &&Cmd| c.place() == Place::Animate;
+            assert_eq!(
+                map.keys
+                    .keys()
+                    .filter(off)
+                    .find(|c| map.of(**c).iter().any(|k| { map.find(k.logical_key, k.modifiers) == Some(**c) })),
+                None
+            );
+        }
     }
 }

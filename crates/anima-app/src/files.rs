@@ -44,6 +44,8 @@ pub struct Files {
     tx: Sender<Done>,
     rx: Receiver<Done>,
     tasks: Vec<Task>,
+    /// Files that were dropped at a time, and nobody knows where yet.
+    dropped: Option<(Vec<PathBuf>, f64)>,
     next_id: u64,
     pick: Option<Pick>,
     picking: bool,
@@ -158,6 +160,7 @@ impl Files {
             tx,
             rx,
             tasks: Vec::new(),
+            dropped: None,
             next_id: 1,
             pick: None,
             picking: false,
@@ -449,10 +452,17 @@ impl App {
         self.files.task(format!("Importing {} pictures", paths.len()), None, move || {
             let r = export::import_sequence(&paths, canvas, sheet, start);
             Box::new(move |app| match r {
-                Ok(layer) => {
+                Ok(mut layer) => {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
                     app.go_to_shot(s);
-                    app.edit_shot("Import pictures", |s, c| c.layer = s.insert_above(c.layer, layer));
+                    // One picture is there all the time when there is no time.
+                    let whole = app.painting && layer.instances.len() == 1;
+                    app.edit_shot("Import pictures", |s, c| {
+                        if whole {
+                            layer.hold_throughout(s.len());
+                        }
+                        c.layer = s.insert_above(c.layer, layer);
+                    });
                     app.timeline.reveal_layer = true;
                 }
                 Err(e) => app.error(format!("Could not import: {e}")),
@@ -642,7 +652,30 @@ impl App {
             self.film.dropped(media, ctx.input(|i| i.time));
             return self.open_paths(rest);
         }
+        if !paths.is_empty() && self.references.rect.is_some() {
+            // The pointer only says where it is once it moves again.
+            self.files.dropped = Some((paths, ctx.input(|i| i.time)));
+            return self.place_dropped_files(ctx);
+        }
         self.open_paths(paths);
+        self.place_dropped_files(ctx);
+    }
+
+    /// Pictures that are dropped on the reference panel are only to be looked at.
+    fn place_dropped_files(&mut self, ctx: &egui::Context) {
+        let Some((paths, when)) = self.files.dropped.take() else { return };
+        let (now, moves, pos) = ctx.input(|i| (i.time, i.pointer.delta() != egui::Vec2::ZERO, i.pointer.latest_pos()));
+        if !moves && now < when + 0.4 {
+            self.files.dropped = Some((paths, when));
+            return ctx.request_repaint();
+        }
+        let there = self.references.rect.zip(pos).is_some_and(|(r, p)| r.contains(p));
+        let (pictures, rest): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|p| there && PICTURES.contains(&extension(p).as_str()));
+        self.open_paths(rest);
+        if there && !pictures.is_empty() {
+            self.open_references(pictures, true);
+        }
     }
 
     /// Files dropped on the window or given on the command line.

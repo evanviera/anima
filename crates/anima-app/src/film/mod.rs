@@ -1,7 +1,7 @@
 //! Edit mode: cutting the film together from the shots of the project.
 //!
 //! Nothing here holds pictures of the shots. The film points at them, so what
-//! is drawn in Draw mode is in the film at once.
+//! is drawn or painted is in the film at once.
 
 mod bin;
 mod commands;
@@ -351,7 +351,7 @@ impl App {
         self.stop();
         self.drop_drag();
         self.film.on = on;
-        Keymap::get(&self.files.ctx).set_editing(on);
+        Keymap::get(&self.files.ctx).set_mode(self.now());
         if on {
             if let Some((id, f)) = self.drawing_in_film() {
                 self.film.frame = f;

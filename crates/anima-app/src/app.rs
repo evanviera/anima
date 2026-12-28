@@ -1,11 +1,14 @@
 //! Application state, and what every command does to it.
 
+use crate::adjust::{self, Adjusting};
 use crate::ai::{Ai, Setup};
 use crate::audio::Speaker;
 use crate::canvas::Canvas;
 use crate::colors::Colors;
 use crate::commands::{self, Cmd};
 use crate::dialogs::{After, Dialog};
+use crate::dock::{self, Dock};
+use crate::drawings::PasteTo;
 use crate::files::{Files, Recovery};
 use crate::film;
 use crate::flip::Flipping;
@@ -23,12 +26,15 @@ use crate::player::Player;
 use crate::prefs::Prefs;
 use crate::preview::Preview;
 use crate::record::Record;
+use crate::reference::References;
 use crate::repeat::{Action, Spot};
 use crate::rough::{Altered, Hold};
+use crate::select::{self, Selecting};
 use crate::swap::{self, Swap};
 use crate::theme::{self, Icon};
 use crate::thumbs::Thumbs;
 use crate::timeline::Timeline;
+use crate::transform_tool::Way;
 use crate::update::Updates;
 use crate::{canvas, dialogs, panels, presets, push_tool, timeline};
 use anima_core::history::Cursor;
@@ -53,6 +59,8 @@ pub enum Tool {
     Picker,
     Rect,
     Lasso,
+    /// Selects what has the same colour.
+    Wand,
     Transform,
     /// Pushes paint along with the pen.
     Push,
@@ -67,7 +75,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 18] = [
+    pub const ALL: [(Tool, Icon); 19] = [
         (Tool::Brush, Icon::Brush),
         (Tool::Pencil, Icon::Pencil),
         (Tool::Eraser, Icon::Eraser),
@@ -79,6 +87,7 @@ impl Tool {
         (Tool::Picker, Icon::Picker),
         (Tool::Rect, Icon::Rect),
         (Tool::Lasso, Icon::Lasso),
+        (Tool::Wand, Icon::Wand),
         (Tool::Transform, Icon::Move),
         (Tool::Push, Icon::Push),
         (Tool::Motion, Icon::Motion),
@@ -93,6 +102,43 @@ impl Tool {
     }
 }
 
+/// What one is doing: there is a switch for it at the top.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum Mode {
+    /// Drawing over time.
+    #[default]
+    Animate,
+    /// Painting on the frame one is on, without a timeline.
+    Paint,
+    /// Cutting the film together.
+    Edit,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Animate, Mode::Paint, Mode::Edit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Animate => "Animate",
+            Mode::Paint => "Paint",
+            Mode::Edit => "Edit",
+        }
+    }
+
+    pub fn next(self) -> Mode {
+        Mode::ALL[(self as usize + 1) % 3]
+    }
+
+    /// Whether this tool is of any use here.
+    pub fn has(self, tool: Tool) -> bool {
+        match self {
+            Mode::Paint => !matches!(tool, Tool::Motion | Tool::Pegs | Tool::Camera),
+            Mode::Animate => tool != Tool::Wand,
+            Mode::Edit => true,
+        }
+    }
+}
+
 /// What the shape tool draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Form {
@@ -101,6 +147,7 @@ pub enum Form {
     Ellipse,
 }
 
+#[derive(Clone)]
 pub struct Selection {
     pub mask: Arc<Mask>,
     /// Edges between selected and unselected pixels, in canvas pixels.
@@ -129,6 +176,10 @@ pub enum Prepare {
     Nothing,
     NewDrawing,
     SplitHold,
+    /// A new drawing that stays up to this frame, or to the next drawing.
+    NewHold(u32),
+    /// The blank layer gets one drawing for the whole shot of so many frames.
+    WholeShot(u32),
 }
 
 /// The drawing an editing tool works on.
@@ -152,6 +203,13 @@ impl Target {
             Prepare::Nothing => {}
             Prepare::NewDrawing => _ = l.new_drawing(self.frame),
             Prepare::SplitHold => _ = l.split_instance(self.frame),
+            Prepare::NewHold(until) => {
+                l.new_drawing(self.frame);
+                if let Some((i, _)) = l.locate(self.frame).filter(|(i, _)| i + 1 == l.instances.len()) {
+                    l.set_exposure(i, until.saturating_sub(self.frame).max(1));
+                }
+            }
+            Prepare::WholeShot(len) => l.hold_throughout(len),
         }
         if let Some(i) = l.resolve(self.frame) {
             l.instances[i].image = image;
@@ -216,6 +274,11 @@ pub struct App {
     pub groups_open: bool,
     /// The window that replaces colours.
     pub swap: Option<Swap>,
+    pub adjust: Adjusting,
+    pub selecting: Selecting,
+    pub references: References,
+    /// Waits for the clipboard, for so many more frames.
+    pub pasting: Option<(PasteTo, u8)>,
     /// Only the clean lines are shown.
     pub lines: Hold,
     pub altered: Altered,
@@ -223,6 +286,7 @@ pub struct App {
     pub selection: Option<Selection>,
     /// The transform tool changes every drawing of the layer.
     pub transform_all: bool,
+    pub transform_way: Way,
     pub clip: Option<Clip>,
     /// A page to put a drawing aside.
     spare: Arc<Image>,
@@ -242,6 +306,9 @@ pub struct App {
     pub glide: Glide,
     pub colors: Colors,
     pub speaker: Speaker,
+    /// Paint mode, as long as the film is not edited.
+    pub painting: bool,
+    pub dock: Dock,
     /// Edit mode.
     pub film: film::Film,
     pub ai: Ai,
@@ -299,11 +366,16 @@ impl App {
             nodes: Nodes::default(),
             groups_open: false,
             swap: None,
+            adjust: Adjusting::default(),
+            selecting: Selecting::default(),
+            references: References::default(),
+            pasting: None,
             lines: Hold::default(),
             altered: Altered::default(),
             player: None,
             selection: None,
             transform_all: false,
+            transform_way: Way::Free,
             clip: None,
             spare: Arc::new(Image::new()),
             last_action: None,
@@ -318,6 +390,8 @@ impl App {
             glide: Glide::default(),
             colors: Colors::default(),
             speaker: Speaker::default(),
+            painting: false,
+            dock: Dock::default(),
             film: film::Film::default(),
             ai: Ai::default(),
             updates: Updates::default(),
@@ -557,6 +631,21 @@ impl App {
             }
         }
         let free = l.timing == Timing::Free;
+        if self.painting {
+            // One paints on what one sees, for as long as it is seen.
+            let len = self.shot().len();
+            if free && l.instances.len() == 1 && l.instances[0].image.is_blank() {
+                let image = l.instances[0].image.clone();
+                return Ok(Target { layer, frame, prepare: Prepare::WholeShot(len.max(frame + 1)), image });
+            }
+            if let Some(i) = l.resolve(frame) {
+                return Ok(Target { layer, frame, prepare: Prepare::Nothing, image: l.instances[i].image.clone() });
+            }
+            if free {
+                let image = Arc::new(Image::new());
+                return Ok(Target { layer, frame, prepare: Prepare::NewHold(len), image });
+            }
+        }
         let (prepare, image) = match (l.locate(frame), l.resolve(frame)) {
             (Some((i, off)), _) => {
                 let split = off > 0 && self.prefs.auto_break && free;
@@ -586,7 +675,7 @@ impl App {
 
     /// What there is to select: all that the camera sees, and the paint of the
     /// current drawing.
-    fn selectable(&self) -> IRect {
+    pub fn selectable(&self) -> IRect {
         let drawing = self.layer().resolve(self.cursor.frame).map(|i| self.layer().instances[i].image.tile_bounds());
         let stage = self.project.stage(self.shot());
         let back = self.place_of(self.cursor.layer).and_then(|m| m.invert());
@@ -726,7 +815,9 @@ impl App {
             Cmd::Peek => self.final_on(),
             Cmd::HidePanels => self.hide_panels,
             Cmd::ClipLayer => self.layer().clip,
-            Cmd::EditMode => self.film.on,
+            Cmd::Go(mode) => self.now() == mode,
+            Cmd::Dock => self.prefs.dock.on,
+            Cmd::Panel(p) => self.prefs.dock.on && self.prefs.dock.is_open(p),
             Cmd::Film(d) => self.is_on_film(d),
             _ => false,
         }
@@ -739,14 +830,17 @@ impl App {
             (Cmd::Paste, _) if self.film.on => return self.film.can_paste(),
             (Cmd::Deselect, _) if self.film.on => return true,
             (_, commands::Place::Draw) if self.film.on => return false,
+            (_, commands::Place::Animate) if self.now() != Mode::Animate => return false,
+            (_, commands::Place::Paint) if self.now() != Mode::Paint => return false,
             _ => {}
         }
         let l = self.layer();
         match cmd {
             Cmd::Undo => self.history.undo_label().is_some() || self.canvas.touched(),
             Cmd::Redo => self.history.redo_label().is_some(),
-            Cmd::Paste | Cmd::PasteOver => self.clip.is_some(),
-            Cmd::Deselect | Cmd::InvertSelection => self.selection.is_some(),
+            // Other apps may have something on the clipboard.
+            Cmd::Paste | Cmd::PasteOver => true,
+            Cmd::Deselect | Cmd::InvertSelection | Cmd::Selected(_) => self.selection.is_some(),
             Cmd::Confirm => self.canvas.touched(),
             Cmd::ClearMarks => self.shot().marks.is_some(),
             Cmd::DeleteShot => self.project.shots.len() > 1,
@@ -757,6 +851,8 @@ impl App {
             Cmd::NextCameraKey => self.shot().camera.next_key(self.cursor.frame as i32).is_some(),
             Cmd::ResetCamera => !self.shot().camera.is_untouched(),
             Cmd::RemoveGuide => self.shot().guide.is_some(),
+            // Without a camera it begins to use one.
+            Cmd::LookThrough => !self.painting || self.camera_in_use(),
             Cmd::PrevMotionKey
             | Cmd::NextMotionKey
             | Cmd::ClearMotionKeys
@@ -849,6 +945,8 @@ impl App {
                 | Cmd::MotionGraph
                 | Cmd::Groups
                 | Cmd::ReplaceColors
+                | Cmd::Dock
+                | Cmd::Panel(_)
         );
         if self.film.on && self.run_editing(cmd, ctx) {
             return;
@@ -878,7 +976,10 @@ impl App {
                 chain.cmds().for_each(|c| self.run(c, ctx));
                 self.history.join(mark, &self.chain_name(&chain));
             }
-            Cmd::EditMode => self.set_editing(!self.film.on),
+            Cmd::EditMode => self.go(self.now().next()),
+            Cmd::Go(mode) => self.go(mode),
+            Cmd::Dock => self.prefs.dock.on = !self.prefs.dock.on,
+            Cmd::Panel(p) => self.toggle_panel(p),
             // See `run_editing`.
             Cmd::Film(_) => {}
             Cmd::Curve(act) => self.graph_act(ctx, act),
@@ -903,7 +1004,7 @@ impl App {
                 self.copy(ctx);
                 self.clear("Cut");
             }
-            Cmd::Paste => self.paste(self.prefs.overwrite),
+            Cmd::Paste => self.ask_to_paste(PasteTo::Drawing { over: self.prefs.overwrite }, ctx),
             Cmd::PasteOver
             | Cmd::CutToLayer
             | Cmd::CopyToLayer
@@ -937,6 +1038,8 @@ impl App {
                 self.last_action = Some(Arc::new(Action::Clear));
             }
             Cmd::ClearRough => self.clear_rough(),
+            Cmd::Retouch(effect) => self.retouch(effect),
+            Cmd::LastFilter => self.last_filter(),
             Cmd::ReplaceColors => {
                 self.swap = match self.swap {
                     Some(_) => None,
@@ -955,6 +1058,9 @@ impl App {
             }
             Cmd::SelectAll => self.set_selection(Some(Mask::full(self.selectable()))),
             Cmd::Deselect => self.selection = None,
+            Cmd::Reselect => self.select_again(),
+            Cmd::SelectPaint => self.select_paint(self.cursor.layer, canvas::Combine::Replace),
+            Cmd::Selected(edge) => self.open_edging(edge),
             Cmd::InvertSelection => {
                 if let Some(s) = &self.selection {
                     let mut full = Mask::new(self.selectable());
@@ -968,6 +1074,11 @@ impl App {
                     full.invert();
                     self.set_selection(Some(full));
                 }
+            }
+            Cmd::Distort | Cmd::Warp => {
+                self.run(Cmd::Use(Tool::Transform), ctx);
+                self.refresh_float();
+                self.set_transform_way(if cmd == Cmd::Warp { Way::Warp } else { Way::Distort });
             }
             Cmd::Confirm => self.commit_float(),
             Cmd::Cancel => {
@@ -1023,6 +1134,22 @@ impl App {
                 let fg = self.prefs.fg;
                 self.set_color(self.prefs.bg);
                 self.prefs.bg = fg;
+            }
+
+            Cmd::DefaultColors => {
+                self.set_color([0.0; 3]);
+                self.prefs.bg = [1.0; 3];
+            }
+            Cmd::Opacity(percent) => {
+                let b = self.active_brush_mut();
+                b.opacity = percent as f32 / 100.0;
+                self.toast(format!("Opacity {percent} %"));
+            }
+            Cmd::FillFront | Cmd::FillBack => {
+                self.commit_float();
+                if let Some(t) = self.paint_target(false) {
+                    self.act(Action::FillAll { back: cmd == Cmd::FillBack }, &t);
+                }
             }
 
             Cmd::NewDrawing
@@ -1235,19 +1362,27 @@ impl App {
         if !self.hide_panels {
             panels::menu_bar(self, ui);
             panels::options_bar(self, ui);
-            if self.graph.open {
+            if self.graph.open && !self.painting {
                 graph::show(self, ui);
             }
-            timeline::show(self, ui);
+            if !self.painting {
+                timeline::show(self, ui);
+            }
             panels::tool_strip(self, ui);
-            if self.nodes.open {
+            if self.painting {
+                dock::show(self, ui);
+            } else if self.nodes.open {
                 nodes::show(self, ui);
             } else {
                 panels::side_panel(self, ui);
             }
         }
-        groups::window(self, ctx);
+        if !self.painting {
+            groups::window(self, ctx);
+        }
         swap::window(self, ctx);
+        adjust::window(self, ctx);
+        select::window(self, ctx);
         canvas::show(self, ui)
     }
 
@@ -1308,6 +1443,9 @@ impl eframe::App for App {
         if self.dialog.is_none() {
             self.node_keys(&ctx);
             self.graph_keys(&ctx);
+            self.adjust_keys(&ctx);
+            self.edging_keys(&ctx);
+            self.wait_for_clipboard(&ctx);
             for cmd in commands::pressed(&ctx) {
                 self.run(cmd, &ctx);
             }

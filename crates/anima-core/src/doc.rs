@@ -387,6 +387,15 @@ impl Layer {
         self.instances[idx].len = len.clamp(1, MAX_FRAME);
     }
 
+    /// Leaves one drawing, for all of a shot of so many frames, and for what is
+    /// added to it later.
+    pub fn hold_throughout(&mut self, len: u32) {
+        self.start = 0;
+        self.instances.truncate(1);
+        self.set_exposure(0, len);
+        self.post = Behavior::Hold;
+    }
+
     /// Gives every drawing the same exposure ("on ones", "on twos", ...).
     pub fn set_all_exposures(&mut self, len: u32) {
         self.instances.iter_mut().for_each(|i| i.len = len.clamp(1, MAX_FRAME));

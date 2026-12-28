@@ -1,20 +1,23 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
-**Storyboard Pro projects can be imported** (`.sbpz` and `.sboard`), with *File › Import* or by dropping them on the window. Scenes become shots, with their panels, layers, groups, camera and layer moves, and the texts below the panels as markers. Curves become pixels at the size they have in the picture. Anima lists what it could not carry over.
+**Three modes: Animate, Paint and Edit.** *Draw* is called *Animate* now. *Paint* is new: the layers of the same shot on a large canvas, without a timeline, for backgrounds and design. Colours, brushes and layers are docked at the right, and each panel opens and closes at its title. `Shift+Tab` goes from one mode to the next.
 
-**Two new tools**
+**Adjustments and filters**, in the new *Image* and *Filter* menus of Paint: hue and saturation, brightness and contrast, levels, curves, colour balance, gradient map, invert and desaturate; soft, directional, zoom and lens blur, sharpen and noise. You see the change while you make it. It stays inside the selection, and is part of the painting once you press *OK*. One step can change every drawing of a layer.
 
-- **Pencil** (`T`): your own brushes with hard edges only. Every pixel is either painted or not.
-- **Gradient** (`Shift+F`): linear, radial, angle, reflected and diamond, with an editor for the colours and presets. Drag its ends or change its colours until you go on with something else.
+**Selecting**
 
-**Resize a project** with *File › Resize project…*. Choose the size of the frame, and everything goes along: drawings that are larger than the frame, camera moves, layer motion, guides and effects. *Sharp* keeps lines crisp when they get larger. It is one step to undo.
+- **Wand** (`W`): click on a colour, and drag to select more or less.
+- `Command` + click on the picture of a layer selects what is painted on it.
+- Feather, grow, shrink, and select again.
 
-**Draw and hold** snaps to the clean shape, and sliding now goes between your own line and the clean one. `Option` turns the shape, `Shift+Option` changes its size.
+**Distort and warp** in the transform tool, also in Animate. Pull the corners one by one, or bend a drawing like a sheet of rubber.
 
-**Tidier menus.** Shorter ones, with *Select*, *Brush*, *Playback*, *Window* and *Help* as new ones. *Look for updates…* is in the Anima menu at the top of the screen now, and in *Help*.
+**Helpers for painting**
 
-**The compositor does what it says.** Every node was tried on paintings, characters and line drawings. Paper is kept apart from paint, so *Outline*, *Rim light* and *Cast shadow* follow the character and not the page. Hold the pointer over a node, a socket or a value to read what it is for. A yellow **!** marks a node that changes nothing where it stands, and says why.
+- **Paste pictures from other apps.** In Paint they get a layer of their own.
+- **Reference pictures** in a panel beside the canvas. Click in one to pick its colours.
+- **Fill:** drag after the click to fill more or less.
+- **A ring around the pointer** shows a colour before you pick it.
+- **Colour variation** for every brush: scatter the hue, saturation and brightness.
 
-**AI apps can draw,** if you have connected one: on layers of their own, for clean-up, corrections and notes over a rough. They leave your drawings alone.
-
-There is also more room around the frame, up to 16384 pixels in 4K. Projects that use the new outlines cannot be opened in older versions.
+In Paint, some keys are those of Photoshop. The keys of Animate are as they were.
