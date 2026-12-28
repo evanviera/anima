@@ -163,6 +163,15 @@ impl Default for Fill {
     }
 }
 
+/// Tools that can leave out soft edges, as the pencil always does.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hard {
+    pub eraser: bool,
+    /// Lines and shapes.
+    pub shapes: bool,
+}
+
 /// Which lines are rough ones.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -221,6 +230,8 @@ pub struct Prefs {
     pub onion: Onion,
     pub flip: Flip,
     pub fill: Fill,
+    pub gradient: crate::gradients::GradientPrefs,
+    pub hard: Hard,
     pub rough: Rough,
     pub layers: Presets,
     pub new: NewProject,
@@ -273,6 +284,8 @@ impl Default for Prefs {
             onion: Onion::default(),
             flip: Flip::default(),
             fill: Fill::default(),
+            gradient: Default::default(),
+            hard: Hard::default(),
             rough: Rough::default(),
             layers: Presets::default(),
             new: NewProject::default(),

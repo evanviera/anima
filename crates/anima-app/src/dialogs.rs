@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::files::{Pick, PickKind};
 use crate::film;
 use crate::prefs::NewProject;
-use crate::{ai, motion_tool, presets, shortcuts, theme, timing, update};
+use crate::{ai, motion_tool, presets, resizing, shortcuts, theme, timing, update};
 use anima_core::export::{self, Progress, Range, Still};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -79,6 +79,7 @@ impl Settings {
 pub enum Dialog {
     New(NewProject),
     Settings(Settings),
+    Resize(resizing::Sizes),
     Export(Export),
     Unsaved(After),
     Recover(Vec<PathBuf>),
@@ -119,6 +120,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         match &mut dialog {
             Dialog::New(n) => new_project(ui, n),
             Dialog::Settings(s) => settings(ui, s, app),
+            Dialog::Resize(s) => resizing::dialog(ui, s, app),
             Dialog::Export(e) => export_dialog(ui, e, app),
             Dialog::Unsaved(after) => unsaved(ui, after),
             Dialog::Recover(files) => recover(ui, files),
@@ -152,7 +154,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         // What was set up there took some work.
         Outcome::Close if matches!(dialog, Dialog::Shortcuts(_) | Dialog::Presets(_)) => app.prefs.save(),
-        Outcome::Close => {}
+        Outcome::Close => {
+            if let Dialog::Resize(s) = &dialog {
+                s.stop();
+            }
+        }
         Outcome::Do(f) => f(app),
     }
 }
@@ -174,17 +180,11 @@ pub fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add).inner
 }
 
-fn size_fields(ui: &mut Ui, n: &mut NewProject, presets: bool) {
-    if presets {
+fn size_fields(ui: &mut Ui, n: &mut NewProject, new: bool) -> bool {
+    let mut resize = false;
+    if new {
         ui.horizontal_wrapped(|ui| {
-            for (name, w, h) in [
-                ("HD", 1920, 1080),
-                ("2K", 2048, 1080),
-                ("4K UHD", 3840, 2160),
-                ("HD 720", 1280, 720),
-                ("Square", 1080, 1080),
-                ("Vertical", 1080, 1920),
-            ] {
+            for (name, w, h) in resizing::SIZES {
                 if ui.selectable_label((n.width, n.height) == (w, h), name).clicked() {
                     (n.width, n.height) = (w, h);
                 }
@@ -194,6 +194,11 @@ fn size_fields(ui: &mut Ui, n: &mut NewProject, presets: bool) {
     egui::Grid::new("size").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
         ui.label("Size");
         ui.horizontal(|ui| {
+            if !new {
+                ui.label(format!("{} × {} px", n.width, n.height));
+                resize = ui.button("Resize…").clicked();
+                return;
+            }
             ui.add(egui::DragValue::new(&mut n.width).range(16..=Project::MAX_SIZE));
             ui.label("×");
             ui.add(egui::DragValue::new(&mut n.height).range(16..=Project::MAX_SIZE).suffix(" px"));
@@ -226,6 +231,7 @@ fn size_fields(ui: &mut Ui, n: &mut NewProject, presets: bool) {
         });
         ui.end_row();
     });
+    resize
 }
 
 fn new_project(ui: &mut Ui, n: &mut NewProject) -> Outcome {
@@ -247,24 +253,20 @@ fn settings(ui: &mut Ui, s: &mut Settings, app: &App) -> Outcome {
         ui.label("Name");
         ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(240.0));
     });
-    size_fields(ui, &mut s.size, false);
-    if (s.size.width, s.size.height) != (app.project.width, app.project.height) {
-        ui.weak("Drawings keep their size and stay centred.");
-    }
-    match buttons(ui, "Apply", true) {
+    let resize = size_fields(ui, &mut s.size, false);
+    match buttons(ui, "Apply", true).or(resize.then_some(true)) {
         Some(true) => {
             let (name, n) = (s.name.trim().to_owned(), s.size.clone());
+            let name = if name.is_empty() { app.project.name.clone() } else { name };
+            let p = &app.project;
+            let changed = (&name, n.fps, n.background) != (&p.name, p.fps, p.background);
             Outcome::Do(Box::new(move |app| {
-                app.edit("Project settings", |p, _| {
-                    if !name.is_empty() {
-                        p.name = name;
-                    }
-                    p.fps = n.fps;
-                    p.background = n.background;
-                    p.resize_canvas(n.width, n.height);
-                });
-                app.selection = None;
-                app.canvas.fit = true;
+                if changed {
+                    app.edit("Project settings", |p, _| (p.name, p.fps, p.background) = (name, n.fps, n.background));
+                }
+                if resize {
+                    app.open_resize();
+                }
             }))
         }
         Some(false) => Outcome::Close,

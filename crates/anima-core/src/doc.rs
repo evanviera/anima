@@ -26,7 +26,7 @@ use crate::timing::Timing;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Longest exposure and timeline position we accept.
@@ -992,10 +992,22 @@ pub struct Project {
     pub media: Vec<crate::film::Source>,
 }
 
+/// Longest side of the largest sheet that can be shown.
+static LARGEST: AtomicI32 = AtomicI32::new(Project::MAX_SIZE as i32);
+
+/// Allows for more paper around large canvases, where the graphics card can
+/// show it.
+pub fn set_largest_sheet(side: u32) {
+    LARGEST.store((side as i32).max(Project::MAX_SIZE as i32), Ordering::Relaxed);
+}
+
 /// As much as can be painted on around a canvas.
 fn sheet_around(canvas: IRect) -> IRect {
+    let large = LARGEST.load(Ordering::Relaxed);
     let more = |v: i32| {
-        let v = (Project::MAX_SIZE as i32 - v).max(0) / 2;
+        // In 4K there is as much room for a pan as in HD.
+        let all = (v / 15 * 64).clamp(Project::MAX_SIZE as i32, large);
+        let v = (all - v).max(0) / 2;
         v - v % TILE
     };
     let (x, y) = (more(canvas.width()), more(canvas.height()));

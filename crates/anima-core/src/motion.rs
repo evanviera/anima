@@ -593,6 +593,16 @@ impl Curve {
         self.keys.iter_mut().for_each(|k| k.frame += by);
     }
 
+    /// Makes all values this many times as large.
+    fn larger(&mut self, k: f32) {
+        self.value *= k;
+        let far = |h: Option<(f32, f32)>| h.map(|h| (h.0, h.1 * k));
+        for key in &mut self.keys {
+            key.value *= k;
+            (key.left, key.right) = (far(key.left), far(key.right));
+        }
+    }
+
     /// Makes sense of all values, one by one.
     pub(crate) fn repair(&mut self, sane: impl Fn(f32) -> f32) {
         self.value = sane(self.value);
@@ -863,6 +873,19 @@ impl Motion {
     /// Goes along when all drawings are moved on the paper.
     pub(crate) fn move_paper(&mut self, dx: i32, dy: i32) {
         self.pivot = self.pivot.map(|p| (p.0 + dx as f32, p.1 + dy as f32));
+    }
+
+    /// Goes along when everything gets `k` times as large and is put elsewhere.
+    pub(crate) fn resize(&mut self, k: f32, way: &Affine) {
+        if self.pivot.is_some() || !self.stays() {
+            let p = self.pivot.unwrap_or_default();
+            self.pivot = Some(way.apply(p.0, p.1));
+        }
+        self.larger(k);
+    }
+    /// Only how far it goes.
+    pub(crate) fn larger(&mut self, k: f32) {
+        [Channel::X, Channel::Y].into_iter().for_each(|c| self.curve_mut(c).larger(k));
     }
 
     /// Forgets where the layer goes, but not how it fades.

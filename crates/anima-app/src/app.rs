@@ -41,11 +41,15 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Tool {
     Brush,
+    /// A brush whose pixels are painted fully or not at all.
+    Pencil,
     Eraser,
     Smudge,
     Line,
     Shape,
     Fill,
+    /// Colours that go over into each other.
+    Gradient,
     Picker,
     Rect,
     Lasso,
@@ -63,13 +67,15 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 16] = [
+    pub const ALL: [(Tool, Icon); 18] = [
         (Tool::Brush, Icon::Brush),
+        (Tool::Pencil, Icon::Pencil),
         (Tool::Eraser, Icon::Eraser),
         (Tool::Smudge, Icon::Smudge),
         (Tool::Line, Icon::Line),
         (Tool::Shape, Icon::Shape),
         (Tool::Fill, Icon::Fill),
+        (Tool::Gradient, Icon::Gradient),
         (Tool::Picker, Icon::Picker),
         (Tool::Rect, Icon::Rect),
         (Tool::Lasso, Icon::Lasso),
@@ -83,7 +89,7 @@ impl Tool {
     ];
 
     pub fn paints(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line)
+        matches!(self, Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::Smudge | Tool::Line)
     }
 }
 
@@ -190,6 +196,7 @@ pub struct App {
     pub library: Library,
     pub tool: Tool,
     pub brush: Brush,
+    pub pencil: Brush,
     pub eraser: Brush,
     pub smudge: Brush,
     /// The size and the strength of the push tool.
@@ -231,6 +238,7 @@ pub struct App {
     pub trace: Option<Trace>,
     pub palettes: Palettes,
     pub graph: Graph,
+    pub gradient: crate::gradients::State,
     pub glide: Glide,
     pub colors: Colors,
     pub speaker: Speaker,
@@ -273,6 +281,7 @@ impl App {
             history: History::default(),
             path: None,
             brush: library.starting_brush().clone(),
+            pencil: library.starting_pencil(),
             eraser: library.starting_eraser(),
             smudge: Brush::smudge(),
             pusher: push_tool::finger(),
@@ -305,6 +314,7 @@ impl App {
             trace: None,
             palettes: Palettes::load(),
             graph: Graph::default(),
+            gradient: Default::default(),
             glide: Glide::default(),
             colors: Colors::default(),
             speaker: Speaker::default(),
@@ -382,10 +392,29 @@ impl App {
 
     /// Takes back one step. Returns what it was.
     pub fn undo_step(&mut self) -> Option<String> {
+        let before = self.project.canvas();
         let label = self.history.undo(&mut self.project, &mut self.cursor)?;
-        self.after_change();
+        self.after_step(before);
         self.toast(format!("Undo {}", in_a_sentence(&label)));
         Some(label)
+    }
+
+    /// The other way round.
+    fn redo_step(&mut self) {
+        let before = self.project.canvas();
+        if let Some(label) = self.history.redo(&mut self.project, &mut self.cursor) {
+            self.after_step(before);
+            self.toast(format!("Redo {}", in_a_sentence(&label)));
+        }
+    }
+
+    fn after_step(&mut self, before: anima_core::IRect) {
+        self.after_change();
+        if before != self.project.canvas() {
+            // The project has another size again.
+            self.selection = None;
+            self.canvas.fit = true;
+        }
     }
 
     /// Keeps everything that points into the document valid.
@@ -576,10 +605,19 @@ impl App {
     }
     pub fn active_brush_mut(&mut self) -> &mut Brush {
         match self.tool {
+            Tool::Pencil => &mut self.pencil,
             Tool::Eraser => &mut self.eraser,
             Tool::Smudge => &mut self.smudge,
             Tool::Push => &mut self.pusher,
             _ => &mut self.brush,
+        }
+    }
+
+    /// Draws with another brush from the library. The pencil has one of its own.
+    pub fn choose_brush(&mut self, b: &Arc<Brush>) {
+        match self.tool {
+            Tool::Pencil => (self.pencil, self.library.pencil) = (Brush::clone(b), Some(b.clone())),
+            _ => (self.brush, self.library.current) = (Brush::clone(b), Some(b.clone())),
         }
     }
 
@@ -828,8 +866,10 @@ impl App {
             Cmd::ImportPictures => self.pick_pictures(),
             Cmd::ImportPhotoshop => self.pick_photoshop(),
             Cmd::ImportTvpaint => self.pick_tvpaint(),
+            Cmd::ImportStoryboard => self.pick_storyboard(),
             Cmd::ImportSound => self.pick_sound(),
             Cmd::ImportBrushes => self.pick_brushes(),
+            Cmd::ResizeProject => self.open_resize(),
             Cmd::ProjectSettings => self.dialog = Some(Dialog::Settings(dialogs::Settings::new(&self.project))),
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Cmd::Chain(id) => {
@@ -855,10 +895,7 @@ impl App {
             }
             Cmd::Redo => {
                 self.cancel_float();
-                if let Some(label) = self.history.redo(&mut self.project, &mut self.cursor) {
-                    self.after_change();
-                    self.toast(format!("Redo {}", in_a_sentence(&label)));
-                }
+                self.redo_step();
             }
             Cmd::Repeat => self.repeat(),
             Cmd::Copy => self.copy(ctx),
@@ -935,7 +972,7 @@ impl App {
             Cmd::Confirm => self.commit_float(),
             Cmd::Cancel => {
                 let ready = std::mem::take(&mut self.record.armed);
-                if ready || self.trace.take().is_some() || self.leave_shape() {
+                if ready || self.trace.take().is_some() || self.leave_shape() || self.gradient.last.take().is_some() {
                     return;
                 }
                 if !self.cancel_float() && self.timeline.range.take().is_none() {
@@ -966,7 +1003,7 @@ impl App {
             }
             Cmd::Mode(mode) => {
                 self.mode = mode;
-                if !matches!(self.tool, Tool::Brush | Tool::Line | Tool::Shape) {
+                if !matches!(self.tool, Tool::Brush | Tool::Pencil | Tool::Line | Tool::Shape | Tool::Gradient) {
                     self.commit_float();
                     self.tool = Tool::Brush;
                 }
@@ -1164,10 +1201,12 @@ impl App {
         let Some(brush) = Brush::from_drawing("My brush", part.as_ref().unwrap_or(&image)) else {
             return self.toast("There is nothing here to make a brush of");
         };
-        self.library.save_preset(&brush);
-        self.brush = self.library.current.as_deref().cloned().unwrap_or(brush);
+        let brush = self.library.save_preset(&brush);
         self.commit_float();
-        self.tool = Tool::Brush;
+        if self.tool != Tool::Pencil {
+            self.tool = Tool::Brush;
+        }
+        self.choose_brush(&brush);
         self.toast("Made a brush and put it under your presets");
     }
 
@@ -1272,6 +1311,10 @@ impl eframe::App for App {
             for cmd in commands::pressed(&ctx) {
                 self.run(cmd, &ctx);
             }
+            #[cfg(target_os = "macos")]
+            for cmd in crate::appmenu::chosen() {
+                self.run(cmd, &ctx);
+            }
             if let Some(m) = self.tab_pressed.take() {
                 if !self.node_tab(&ctx, m) {
                     keys.find(egui::Key::Tab, m).into_iter().for_each(|cmd| self.run(cmd, &ctx));
@@ -1286,6 +1329,8 @@ impl eframe::App for App {
         self.glide.cursor(&ctx, &self.prefs.keys.hand, self.free_to_glide(&ctx));
         if !self.film.on {
             self.shape_bar(&ctx);
+            self.check_gradient();
+            self.gradient_window(&ctx);
         }
         self.show_tasks(&ctx, area);
         self.show_toasts(&ctx, area);

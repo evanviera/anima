@@ -8,6 +8,7 @@
 //! * [`abr`]     Photoshop brushes (`.abr`)
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
+//! * [`storyboard`] Storyboard Pro projects (`.sbpz`, `.sboard`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
 //! * [`camera`]  the 2D camera of a shot, and [`keyed`] values in general
 //! * [`clean`]   clean shapes from rough strokes
@@ -44,6 +45,7 @@ pub mod file;
 pub mod fill;
 pub mod film;
 pub mod geom;
+pub mod gradient;
 pub mod guide;
 pub mod history;
 pub mod image;
@@ -58,9 +60,11 @@ pub mod push;
 pub mod recolor;
 pub mod regions;
 pub mod render;
+pub mod resize;
 pub mod sketch;
 pub mod sound;
 pub mod stack;
+pub mod storyboard;
 pub mod timing;
 pub mod transform;
 pub mod tvpaint;

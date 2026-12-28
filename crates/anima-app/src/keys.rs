@@ -169,8 +169,10 @@ const TVPAINT: &[(Cmd, &str)] = &[
     (Cmd::Repeat, "Enter"),
     (Cmd::Clear, "Backspace Delete Shift+K"),
     (Cmd::Use(Tool::Brush), "D"),
+    (Cmd::Use(Tool::Pencil), "Alt+B"),
     (Cmd::Use(Tool::Line), "L"),
     (Cmd::Use(Tool::Fill), "F"),
+    (Cmd::Use(Tool::Gradient), "Shift+F"),
     (Cmd::Shape(Form::Free, true), "H"),
     (Cmd::Shape(Form::Rect, false), "R"),
     (Cmd::Shape(Form::Rect, true), "Shift+R"),
@@ -217,6 +219,7 @@ const TVPAINT: &[(Cmd, &str)] = &[
 /// Where the Storyboard Pro style does. Its tools are on Alt and a letter.
 const STORYBOARD: &[(Cmd, &str)] = &[
     (Cmd::Use(Tool::Brush), "B Alt+B"),
+    (Cmd::Use(Tool::Pencil), "Alt+Slash"),
     (Cmd::Use(Tool::Eraser), "E Alt+E"),
     (Cmd::Use(Tool::Transform), "Alt+S"),
     (Cmd::Use(Tool::Fill), "Alt+I G"),

@@ -9,7 +9,7 @@ use anima_core::film::movie;
 use anima_core::geom::IRect;
 use anima_core::history::Cursor;
 use anima_core::sound::{self, Clip, Sound};
-use anima_core::{abr, export, file, palette, psd, tvpaint, Layer, Project};
+use anima_core::{abr, export, file, palette, psd, storyboard, tvpaint, Layer, Project};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -68,9 +68,15 @@ pub fn workers() -> &'static rayon::ThreadPool {
 pub const PICTURES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 pub const PHOTOSHOP: [&str; 2] = ["psd", "psb"];
 pub const TVPAINT: [&str; 2] = ["tvpp", "tvp"];
+/// Storyboard Pro: a packed project, and the board in the folder of one.
+pub const STORYBOARD: [&str; 2] = ["sbpz", "sboard"];
 
 /// A project made from another program's file, and what got lost on the way.
 fn convert(path: &Path, progress: &Progress) -> Result<(Project, Vec<String>), String> {
+    if is_storyboard(path) {
+        // Can be bigger than what fits in memory, so it reads as it goes.
+        return storyboard::open(path, progress).map(|i| (i.project, i.notes)).map_err(|e| e.to_string());
+    }
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if TVPAINT.contains(&extension(path).as_str()) {
         let mut i = tvpaint::import(&data, &stem(path), progress).map_err(|e| e.to_string())?;
@@ -136,7 +142,12 @@ pub fn read_project(path: &Path, progress: &Progress) -> Result<Opened, String> 
 /// A project of another program.
 fn is_foreign(path: &Path) -> bool {
     let ext = extension(path);
-    TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str())
+    TVPAINT.contains(&ext.as_str()) || PHOTOSHOP.contains(&ext.as_str()) || is_storyboard(path)
+}
+
+/// Also the folder of a Storyboard Pro project that is not packed.
+fn is_storyboard(path: &Path) -> bool {
+    STORYBOARD.contains(&extension(path).as_str()) || storyboard::is_folder(path)
 }
 
 impl Files {
@@ -291,9 +302,10 @@ impl App {
                 title: "Open".into(),
                 kind: PickKind::Open,
                 filters: vec![
-                    ("Everything Anima opens", [&[file::EXTENSION][..], &TVPAINT, &PHOTOSHOP].concat()),
+                    ("Everything Anima opens", [&[file::EXTENSION][..], &TVPAINT, &STORYBOARD, &PHOTOSHOP].concat()),
                     ("Anima projects", vec![file::EXTENSION]),
                     ("TVPaint projects", TVPAINT.to_vec()),
+                    ("Storyboard Pro projects", STORYBOARD.to_vec()),
                     ("Photoshop files", PHOTOSHOP.to_vec()),
                 ],
                 then: Box::new(|app, mut paths| app.open_project(paths.remove(0), Vec::new())),
@@ -329,7 +341,7 @@ impl App {
 
     fn open_converted(&mut self, path: PathBuf, others: Vec<PathBuf>) {
         let progress = Arc::new(Progress::default());
-        let shown = TVPAINT.contains(&extension(&path).as_str()).then(|| progress.clone());
+        let shown = (!PHOTOSHOP.contains(&extension(&path).as_str())).then(|| progress.clone());
         self.files.task(format!("Importing {}", stem(&path)), shown, move || {
             let r = convert(&path, &progress);
             Box::new(move |app| match r {
@@ -462,6 +474,15 @@ impl App {
             title: "Import a TVPaint project".into(),
             kind: PickKind::Open,
             filters: vec![("TVPaint projects", TVPAINT.to_vec())],
+            then: Box::new(|app, mut paths| app.ask_then(After::Open(vec![paths.remove(0)]))),
+        });
+    }
+
+    pub fn pick_storyboard(&mut self) {
+        self.pick(Pick {
+            title: "Import a Storyboard Pro project".into(),
+            kind: PickKind::Open,
+            filters: vec![("Storyboard Pro projects", STORYBOARD.to_vec())],
             then: Box::new(|app, mut paths| app.ask_then(After::Open(vec![paths.remove(0)]))),
         });
     }
@@ -638,7 +659,7 @@ impl App {
                 e if palette::READS.contains(&e) => self.import_palette(path),
                 keys::EXTENSION | "cfg" | "xml" | "py" => self.import_keys(path),
                 e if sound::EXTENSIONS.contains(&e) => sounds.push(path),
-                e if e == file::EXTENSION || TVPAINT.contains(&e) => projects.push(path),
+                e if e == file::EXTENSION || TVPAINT.contains(&e) || is_storyboard(&path) => projects.push(path),
                 e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),
                 _ => self.error(format!("Anima cannot open {}", path.display())),
             }

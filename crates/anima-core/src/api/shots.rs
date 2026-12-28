@@ -3,6 +3,8 @@
 use super::look::{drawing, layer as told, mark};
 use super::*;
 use crate::doc::{Behavior, Group, Instance, Mark};
+use crate::export::Progress;
+use crate::resize::{Fit, Method, Resize};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -37,12 +39,13 @@ pub fn tools() -> Vec<Tool> {
             name: "change_project",
             title: "Change the project settings",
             about: "Changes the name, picture size, frame rate or paper of the project. When the size changes, \
-                    drawings keep theirs and stay centred.",
+                    drawings keep theirs and stay centred, unless scale_drawings is true.",
             kind: Kind::Changes,
             takes: json!({
                 "name": { "type": "string" },
                 "width": { "type": "integer" },
                 "height": { "type": "integer" },
+                "scale_drawings": { "type": "boolean", "description": "Everything grows or shrinks with the picture size: drawings, also outside of the frame, motion, camera moves and effects. All of the picture stays in the frame" },
                 "frames_per_second": { "type": "number" },
                 "paper": { "type": ["string", "null"], "description": "Colour such as #ffffff, or null for see-through" },
             }),
@@ -236,6 +239,8 @@ pub struct ChangeProject {
     name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    #[serde(default)]
+    scale_drawings: bool,
     frames_per_second: Option<f32>,
     /// Not there, null, or a colour.
     #[serde(default, deserialize_with = "some")]
@@ -254,7 +259,12 @@ pub fn project(p: &mut Project, a: ChangeProject) -> Result<Done, String> {
     if ![w, h].iter().all(|v| (16..=Project::MAX_SIZE).contains(v)) {
         return Err(format!("{w} × {h} is not possible. Each side can have 16 to {} pixels", Project::MAX_SIZE));
     }
-    p.resize_canvas(w, h);
+    if a.scale_drawings {
+        let to = Resize { width: w, height: h, fit: Fit::Whole, method: Method::Sharp };
+        *p = to.run(p, &Progress::default())?.0;
+    } else {
+        p.resize_canvas(w, h);
+    }
     if let Some(fps) = a.frames_per_second {
         if !(1.0..=120.0).contains(&fps) {
             return Err("The frame rate can be 1 to 120".into());

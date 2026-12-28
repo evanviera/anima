@@ -29,6 +29,8 @@ pub struct Library {
     pub search: String,
     /// The preset the current brush started from.
     pub current: Option<Arc<Brush>>,
+    /// The same for the pencil.
+    pub pencil: Option<Arc<Brush>>,
     previews: HashMap<usize, (Arc<Brush>, Preview)>,
     tx: Sender<(usize, egui::ColorImage)>,
     rx: Receiver<(usize, egui::ColorImage)>,
@@ -82,12 +84,14 @@ impl Library {
             open_group: None,
             search: String::new(),
             current: None,
+            pencil: None,
             previews: HashMap::new(),
             tx,
             rx,
             ctx: files.ctx.clone(),
             own_changed: false,
         };
+        lib.pencil = lib.find("Pixel Pen");
         lib.current = lib.find("Ink Pen").or_else(|| lib.groups.last().and_then(|g| g.brushes.first().cloned()));
         lib
     }
@@ -98,6 +102,10 @@ impl Library {
 
     pub fn starting_brush(&self) -> &Brush {
         self.current.as_ref().expect("there are built-in brushes")
+    }
+
+    pub fn starting_pencil(&self) -> Brush {
+        self.pencil.as_deref().unwrap_or(self.starting_brush()).clone()
     }
 
     pub fn starting_eraser(&self) -> Brush {
@@ -118,7 +126,8 @@ impl Library {
         let _ = std::fs::remove_file(prefs::dir().join("brushes").join(format!("{name}.abr")));
     }
 
-    pub fn save_preset(&mut self, brush: &Brush) {
+    /// Returns it as it is in the list now: its name may have been taken.
+    pub fn save_preset(&mut self, brush: &Brush) -> Arc<Brush> {
         let mut b = brush.clone();
         b.group = OWN.into();
         let own = match self.groups.iter().position(|g| g.name == OWN && !g.imported) {
@@ -136,11 +145,11 @@ impl Library {
             n += 1;
         }
         let b = Arc::new(b);
-        self.current = Some(b.clone());
-        self.groups[own].brushes.push(b);
+        self.groups[own].brushes.push(b.clone());
         self.open_group = Some(OWN.into());
         self.own_changed = true;
         self.save();
+        b
     }
 
     pub fn remove_preset(&mut self, brush: &Arc<Brush>) {

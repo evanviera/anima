@@ -342,6 +342,13 @@ fn project_settings_change() {
     run(&mut p, "change_project", json!({ "paper": "#102030" }));
     assert_eq!(p.background, Some([16, 32, 48]));
     assert!(fails(&p, "change_project", json!({ "width": 0 })).contains("not possible"));
+    let before =
+        p.shots[0].layers.iter().flat_map(|l| &l.instances).map(|i| i.image.content_bounds()).max_by_key(|r| r.area());
+    run(&mut p, "change_project", json!({ "width": 256, "height": 72, "scale_drawings": true }));
+    let after =
+        p.shots[0].layers.iter().flat_map(|l| &l.instances).map(|i| i.image.content_bounds()).max_by_key(|r| r.area());
+    let (before, after) = (before.unwrap(), after.unwrap());
+    assert!((after.width() - before.width() * 2).abs() < 4, "{before:?} {after:?}");
 }
 
 #[test]

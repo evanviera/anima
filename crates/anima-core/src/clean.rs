@@ -144,46 +144,87 @@ impl Shape {
     /// Places along it, about `step` apart, with all corners among them. A
     /// closed one does not come back to its start.
     pub fn outline(&self, step: f32) -> Vec<Point> {
+        self.ways(step).into_iter().map(|w| self.at(w)).collect()
+    }
+
+    /// The same places, as [`Shape::at`] takes them.
+    fn ways(&self, step: f32) -> Vec<f32> {
         let p = &self.points;
         let count = |len: f32| (len / step).ceil().clamp(1.0, 4000.0) as usize;
+        let evenly = |n: usize| (0..=n).map(|i| i as f32 / n as f32).collect::<Vec<f32>>();
         match self.kind {
-            Kind::Arc => {
-                let Some((c, r)) = circle(p[0], p[1], p[2]) else {
-                    return Shape::new(Kind::Line, vec![p[0], p[2]]).outline(step);
-                };
-                let angle = |p: Point| (p.1 - c.1).atan2(p.0 - c.0);
-                let from = angle(p[0]);
-                let [mid, end] = [p[1], p[2]].map(|p| (angle(p) - from).rem_euclid(TAU));
-                // Whichever way comes past the point in between.
-                let sweep = if mid <= end { end } else { end - TAU };
-                let n = count(sweep.abs() * r);
-                let at = |i: usize| (from + sweep * i as f32 / n as f32).sin_cos();
-                (0..=n).map(at).map(|(s, cos)| (c.0 + r * cos, c.1 + r * s)).collect()
-            }
-            Kind::Curve => {
-                let n = count(dist(p[0], p[1]) + dist(p[1], p[2]) + dist(p[2], p[3]));
-                (0..=n).map(|i| bezier(p, i as f32 / n as f32)).collect()
-            }
+            Kind::Arc => evenly(match self.bow() {
+                Some((_, r, _, sweep)) => count(sweep.abs() * r),
+                None => count(dist(p[0], p[2])),
+            }),
+            Kind::Curve => evenly(count(dist(p[0], p[1]) + dist(p[1], p[2]) + dist(p[2], p[3]))),
             Kind::Ellipse | Kind::Circle => {
-                let (c, a, b) = self.axes();
-                let n = count(PI * (a.0.hypot(a.1) + b.0.hypot(b.1))).max(16);
-                let at = |i: usize| (i as f32 / n as f32 * TAU).sin_cos();
-                (0..n).map(at).map(|(s, k)| (c.0 + a.0 * k + b.0 * s, c.1 + a.1 * k + b.1 * s)).collect()
+                let (_, a, b) = self.axes();
+                let mut all = evenly(count(PI * (a.0.hypot(a.1) + b.0.hypot(b.1))).max(16));
+                all.pop();
+                all
             }
             _ => {
                 let mut out = Vec::new();
-                let edges = if self.kind.closed() { p.len() } else { p.len() - 1 };
+                let edges = self.edges();
                 for i in 0..edges {
-                    let (a, b) = (p[i], p[(i + 1) % p.len()]);
-                    let n = count(dist(a, b));
-                    out.extend((0..n).map(|i| mix(a, b, i as f32 / n as f32)));
+                    let n = count(dist(p[i], p[(i + 1) % p.len()]));
+                    out.extend((0..n).map(|k| (i as f32 + k as f32 / n as f32) / edges as f32));
                 }
                 if !self.kind.closed() {
-                    out.extend(p.last());
+                    out.push(1.0);
                 }
                 out
             }
         }
+    }
+
+    /// A place on it, from 0 at its start to 1 at its end. Closed ones go on
+    /// around.
+    fn at(&self, way: f32) -> Point {
+        let p = &self.points;
+        let way = if self.kind.closed() { way.rem_euclid(1.0) } else { way.clamp(0.0, 1.0) };
+        match self.kind {
+            Kind::Arc => match self.bow() {
+                Some((c, r, from, sweep)) => {
+                    let (s, k) = (from + sweep * way).sin_cos();
+                    (c.0 + r * k, c.1 + r * s)
+                }
+                None => mix(p[0], p[2], way),
+            },
+            Kind::Curve => bezier(p, way),
+            Kind::Ellipse | Kind::Circle => {
+                let (c, a, b) = self.axes();
+                let (s, k) = (way * TAU).sin_cos();
+                (c.0 + a.0 * k + b.0 * s, c.1 + a.1 * k + b.1 * s)
+            }
+            _ => {
+                let edges = self.edges();
+                let i = ((way * edges as f32 + 1e-4) as usize).min(edges - 1);
+                let t = (way * edges as f32 - i as f32).clamp(0.0, 1.0);
+                mix(p[i], p[(i + 1) % p.len()], t)
+            }
+        }
+    }
+
+    fn edges(&self) -> usize {
+        if self.kind.closed() {
+            self.points.len()
+        } else {
+            self.points.len() - 1
+        }
+    }
+
+    /// An arc: its middle and size, where it begins and how far it goes. None
+    /// if it is straight.
+    fn bow(&self) -> Option<(Point, f32, f32, f32)> {
+        let p = &self.points;
+        let (c, r) = circle(p[0], p[1], p[2])?;
+        let angle = |p: Point| (p.1 - c.1).atan2(p.0 - c.0);
+        let from = angle(p[0]);
+        let [mid, end] = [p[1], p[2]].map(|p| (angle(p) - from).rem_euclid(TAU));
+        // Whichever way comes past the point in between.
+        Some((c, r, from, if mid <= end { end } else { end - TAU }))
     }
 
     /// What a stroke along it would have been like, with the pressure of the
@@ -220,27 +261,35 @@ impl Shape {
 
     // ---- Changing it ---------------------------------------------------------
 
-    /// Slides it: what was under the pen at `from` comes to `to`. Open shapes
-    /// stay where they begin, others grow and turn around their middle.
-    pub fn slid(&self, from: Point, to: Point) -> Shape {
+    /// Turns it around its middle, or around where it begins if it is open,
+    /// along with a pen that goes from one place to another.
+    pub fn turning(&self, from: Point, to: Point) -> Affine {
         let c = self.center();
-        let (a, b) = ((from.0 - c.0, from.1 - c.1), (to.0 - c.0, to.1 - c.1));
-        let (la, lb) = (a.0.hypot(a.1), b.0.hypot(b.1));
-        if la < 1.0 {
-            return self.clone();
+        // Right at the middle there is no direction.
+        if dist(from, c) < 1.0 || dist(to, c) < 1.0 {
+            return Affine::IDENTITY;
         }
-        let mut turn = turned(b.1.atan2(b.0) - a.1.atan2(a.0));
-        if self.kind.closed() {
-            // It takes a little before it turns, so that one can also just make
-            // it bigger.
-            const REST: f32 = 0.1;
-            turn = (turn.abs() - REST).max(0.0).copysign(turn);
+        let angle = |p: Point| (p.1 - c.1).atan2(p.0 - c.0);
+        self.about(&Affine::rotate(turned(angle(to) - angle(from))))
+    }
+
+    /// The same for its size.
+    pub fn sizing(&self, from: Point, to: Point) -> Affine {
+        let c = self.center();
+        let before = dist(from, c);
+        if before < 1.0 {
+            return Affine::IDENTITY;
         }
-        let k = (lb / la).max(0.02);
-        let m = Affine::translate(-c.0, -c.1)
-            .then(&Affine::rotate(turn))
-            .then(&Affine::scale(k, k))
-            .then(&Affine::translate(c.0, c.1));
+        let k = (dist(to, c) / before).max(0.02);
+        self.about(&Affine::scale(k, k))
+    }
+
+    fn about(&self, m: &Affine) -> Affine {
+        let c = self.center();
+        Affine::translate(-c.0, -c.1).then(m).then(&Affine::translate(c.0, c.1))
+    }
+
+    pub fn moved(&self, m: &Affine) -> Shape {
         self.each(|p| m.apply(p.0, p.1))
     }
 
@@ -355,6 +404,150 @@ impl Shape {
             _ => self.clone(),
         }
     }
+}
+
+/// Everything between a rough stroke and the clean shape it became: which place
+/// of the one belongs to which of the other, in the order the pen went.
+#[derive(Clone)]
+pub struct Between(Vec<Pair>);
+
+#[derive(Clone, Copy)]
+struct Pair {
+    /// Where on the shape.
+    way: f32,
+    /// From there to the rough stroke.
+    off: Point,
+    /// The pen there, and how it would press on the clean one.
+    rough: InputSample,
+    pressure: f32,
+}
+
+impl Between {
+    /// So many places are looked at on each of them.
+    const PLACES: f32 = 480.0;
+
+    pub fn new(rough: &[InputSample], shape: &Shape) -> Between {
+        let way: Vec<Point> = rough.iter().map(|s| (s.x, s.y)).collect();
+        let len: f32 = way.windows(2).map(|w| dist(w[0], w[1])).sum();
+        if way.len() < 2 || len < 1.0 {
+            return Between(Vec::new());
+        }
+        let hand = evenly(rough, (len / 1.5).clamp(16.0, Self::PLACES) as usize);
+        let hand_at: Vec<Point> = hand.iter().map(|s| (s.x, s.y)).collect();
+        let around: f32 = shape.outline(8.0).windows(2).map(|w| dist(w[0], w[1])).sum();
+        let mut ways = shape.ways((around / Self::PLACES).max(1.5));
+        if shape.kind.closed() {
+            ways = around_from(shape, ways, &way);
+        }
+        let line: Vec<Point> = ways.iter().map(|w| shape.at(*w)).collect();
+        let feel = Feel::new(rough);
+        let pairs = matched(&hand_at, &line);
+        let last = pairs.len() - 1;
+        // The one that waits for the other makes kinks in what is in between.
+        let calm = |k: usize, f: fn(&(usize, usize)) -> usize| {
+            let r = 9.min(k).min(last - k);
+            pairs[k - r..=k + r].iter().map(|p| f(p) as f32).sum::<f32>() / (2 * r + 1) as f32
+        };
+        let pair = |k: usize| {
+            let (i, j) = (calm(k, |p| p.0), calm(k, |p| p.1));
+            let (a, b) = (i as usize, (i as usize + 1).min(hand.len() - 1));
+            let rough = hand[a].lerp(&hand[b], i.fract());
+            let (a, b) = (j as usize, (j as usize + 1).min(ways.len() - 1));
+            let way = ways[a] + (ways[b] - ways[a]) * j.fract();
+            let on = shape.at(way);
+            let t = j / (ways.len() - 1).max(1) as f32;
+            let pressure = if shape.kind.closed() { feel.around(t) } else { feel.at(t) };
+            Pair { way, off: (rough.x - on.0, rough.y - on.1), rough, pressure }
+        };
+        Between((0..=last).map(pair).collect())
+    }
+
+    /// A stroke between the two: `clean` is 0 for the rough one and 1 for the
+    /// clean one. `shape` may have been changed since, and `placed` is how it
+    /// was turned and sized.
+    pub fn samples(&self, shape: &Shape, clean: f32, placed: &Affine) -> Vec<InputSample> {
+        let k = 1.0 - clean.clamp(0.0, 1.0);
+        let turn = Affine { e: 0.0, f: 0.0, ..*placed };
+        let sample = |p: &Pair| {
+            let (on, off) = (shape.at(p.way), turn.apply(p.off.0, p.off.1));
+            let pressure = p.pressure + (p.rough.pressure - p.pressure) * k;
+            InputSample { x: on.0 + off.0 * k, y: on.1 + off.1 * k, pressure, ..p.rough }
+        };
+        self.0.iter().map(sample).collect()
+    }
+}
+
+/// `n` samples, the same way apart from each other.
+fn evenly(rough: &[InputSample], n: usize) -> Vec<InputSample> {
+    let mut far = vec![0.0f32];
+    for w in rough.windows(2) {
+        far.push(far[far.len() - 1] + (w[0].x - w[1].x).hypot(w[0].y - w[1].y));
+    }
+    let all = far[far.len() - 1];
+    let at = |i: usize| {
+        let want = all * i as f32 / (n - 1) as f32;
+        let k = far.partition_point(|f| *f < want).clamp(1, rough.len() - 1);
+        let step = far[k] - far[k - 1];
+        let t = if step > 0.0 { ((want - far[k - 1]) / step).clamp(0.0, 1.0) } else { 1.0 };
+        rough[k - 1].lerp(&rough[k], t)
+    };
+    (0..n).map(at).collect()
+}
+
+/// The places of a closed shape from where the pen began, the way it went, and
+/// back to there.
+fn around_from(shape: &Shape, ways: Vec<f32>, way: &[Point]) -> Vec<f32> {
+    let n = ways.len();
+    let line: Vec<Point> = ways.iter().map(|w| shape.at(*w)).collect();
+    let near = |i: &usize| dist(line[*i], way[0]);
+    let start = (0..n).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap_or(0);
+    // Counted on past the end, so that the way never jumps.
+    if area(way) * area(&line) < 0.0 {
+        return (0..=n).map(|i| ways[(start + n - i % n) % n] - ((i + n - 1 - start) / n) as f32).collect();
+    }
+    (0..=n).map(|i| ways[(start + i) % n] + ((start + i) / n) as f32).collect()
+}
+
+/// Goes along two lines at once and stays as close together as it can.
+fn matched(a: &[Point], b: &[Point]) -> Vec<(usize, usize)> {
+    let (n, m) = (a.len(), b.len());
+    let size = extent(b).max(1.0);
+    let far = |i: usize, j: usize| {
+        let d = dist(a[i], b[j]) / size;
+        // Where a line comes close to itself, distance alone does not say.
+        let ahead = i as f32 / n as f32 - j as f32 / m as f32;
+        d * d + 0.08 * ahead * ahead + 1e-6
+    };
+    // How it got to each pair: 0 both went on, 1 only the first, 2 the second.
+    let mut from = vec![0u8; n * m];
+    let mut row = vec![f32::MAX; m];
+    for i in 0..n {
+        let mut before = f32::MAX; // both one back
+        for j in 0..m {
+            let up = row[j];
+            let left = if j > 0 { row[j - 1] } else { f32::MAX };
+            let (best, how) = match (i, j) {
+                (0, 0) => (0.0, 0),
+                _ if before <= up && before <= left => (before, 0),
+                _ if up <= left => (up, 1),
+                _ => (left, 2),
+            };
+            (before, row[j]) = (up, best + far(i, j));
+            from[i * m + j] = how;
+        }
+    }
+    let (mut i, mut j) = (n - 1, m - 1);
+    let mut out = vec![(i, j)];
+    while (i, j) != (0, 0) {
+        match from[i * m + j] {
+            0 => (i, j) = (i - 1, j - 1),
+            1 => i -= 1,
+            _ => j -= 1,
+        }
+        out.push((i, j));
+    }
+    out.reverse();
+    out
 }
 
 /// How somebody pressed along a stroke.
@@ -1003,14 +1196,78 @@ mod tests {
     }
 
     #[test]
-    fn sliding_turns_lines_and_grows_the_rest() {
-        let l = Shape::new(Kind::Line, vec![(0.0, 0.0), (100.0, 0.0)]).slid((100.0, 0.0), (0.0, 200.0));
-        assert!(dist(l.points[1], (0.0, 200.0)) < 0.01 && l.points[0] == (0.0, 0.0));
+    fn it_turns_and_grows_around_its_middle() {
+        let l = Shape::new(Kind::Line, vec![(0.0, 0.0), (100.0, 0.0)]);
+        let t = l.moved(&l.turning((100.0, 0.0), (0.0, 200.0)));
+        assert!(dist(t.points[1], (0.0, 100.0)) < 0.01 && t.points[0] == (0.0, 0.0), "{t:?}");
+        let t = l.moved(&l.sizing((100.0, 0.0), (0.0, 200.0)));
+        assert!(dist(t.points[1], (200.0, 0.0)) < 0.01, "only longer: {t:?}");
         let c = Shape::new(Kind::Ellipse, vec![(100.0, 100.0), (200.0, 100.0), (100.0, 150.0)]);
-        let big = c.slid((200.0, 100.0), (300.0, 104.0));
-        assert!(big.points[1].1 == 100.0 && (big.points[1].0 - 300.0).abs() < 0.2, "it does not turn by accident");
-        let far = c.slid((200.0, 100.0), (100.0, 200.0));
-        assert!(far.points[1].1 > 190.0);
+        let t = c.moved(&c.turning((200.0, 100.0), (100.0, 300.0)));
+        assert!(dist(t.points[1], (100.0, 200.0)) < 0.01 && dist(t.points[0], c.points[0]) < 0.01);
+        assert_eq!(c.turning((100.0, 100.0), (300.0, 100.0)), Affine::IDENTITY, "nothing to go by");
+    }
+
+    fn pen(way: &[Point]) -> Vec<InputSample> {
+        let at = |(i, p): (usize, &Point)| InputSample {
+            x: p.0,
+            y: p.1,
+            pressure: 0.5,
+            time: i as f64 * 0.01,
+            ..Default::default()
+        };
+        way.iter().enumerate().map(at).collect()
+    }
+
+    /// How far the points of one line are from another, at most.
+    fn off(a: &[Point], b: &[Point]) -> f32 {
+        let near = |p: &Point| b.windows(2).map(|w| to_edge(*p, w[0], w[1])).fold(f32::MAX, f32::min);
+        a.iter().map(near).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn between_the_rough_and_the_clean_one() {
+        let c = (400.0, 300.0);
+        let ways = [
+            round(c, 260.0, 130.0, 25.0, 80.0, 385.0),
+            round(c, 260.0, 130.0, 25.0, 80.0, -350.0),
+            round(c, 200.0, 200.0, 0.0, 200.0, 140.0),
+            along(&[(100.0, 100.0), (600.0, 180.0)]),
+            along(&[(100.0, 100.0), (600.0, 110.0), (595.0, 350.0), (95.0, 345.0), (102.0, 108.0)]),
+            along(&[(100.0, 300.0), (200.0, 100.0), (300.0, 300.0), (400.0, 100.0)]),
+        ];
+        for way in ways {
+            let way = shaky(&way, 5.0);
+            let (rough, shape) = (pen(&way), best(&way));
+            let b = Between::new(&rough, &shape);
+            let at =
+                |t: f32| -> Vec<Point> { b.samples(&shape, t, &Affine::IDENTITY).iter().map(|s| (s.x, s.y)).collect() };
+            let mut line = shape.outline(1.0);
+            if shape.kind.closed() {
+                line.push(line[0]);
+            }
+            let whole = off(&way, &line);
+            assert!(off(&at(1.0), &line) < 0.5, "{:?}: clean at one end", shape.kind);
+            assert!(off(&at(0.0), &way) < 1.5 && off(&way, &at(0.0)) < 4.0, "{:?}: rough at the other", shape.kind);
+            let half = off(&at(0.5), &line);
+            assert!(half < whole * 0.5 + 1.0 && half > whole * 0.3, "{:?}: {half} of {whole}", shape.kind);
+            // It goes on smoothly, without going back over itself.
+            let (len, all) = (|p: &[Point]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f32>(), at(0.5));
+            assert!(len(&all) < len(&way).max(len(&line)) * 1.02, "{:?}", shape.kind);
+            assert!(all.windows(2).all(|w| dist(w[0], w[1]) < 12.0));
+        }
+    }
+
+    #[test]
+    fn what_was_rough_comes_along() {
+        let way = shaky(&round((400.0, 300.0), 200.0, 120.0, 0.0, 0.0, 360.0), 6.0);
+        let (rough, shape) = (pen(&way), best(&way));
+        let b = Between::new(&rough, &shape);
+        let m = shape.turning((600.0, 300.0), (400.0, 500.0));
+        let now = b.samples(&shape.moved(&m), 0.0, &m);
+        let want: Vec<Point> = way.iter().map(|p| m.apply(p.0, p.1)).collect();
+        let now: Vec<Point> = now.iter().map(|s| (s.x, s.y)).collect();
+        assert!(off(&now, &want) < 1.5, "all of it is turned");
     }
 
     #[test]

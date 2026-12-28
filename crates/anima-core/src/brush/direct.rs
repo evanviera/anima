@@ -161,7 +161,11 @@ impl Direct {
             Self::limit(params, r2, y, &mut amounts);
             let from = (y as i32 + r2.y0 - r.y0) as usize * rw + (r2.x0 - r.x0) as usize;
             for ((d, s), k) in row.iter_mut().zip(&px[from..from + w]).zip(&amounts) {
-                let a = s[3] * k;
+                let a = match params.hard {
+                    true if s[3] < 0.5 || *k < 0.5 => 0.0,
+                    true => 1.0,
+                    false => s[3] * k,
+                };
                 if a > 0.0 {
                     let rgb = [s[0] / s[3], s[1] / s[3], s[2] / s[3]];
                     let mode = match params.mode {

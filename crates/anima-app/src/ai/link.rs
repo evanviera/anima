@@ -224,7 +224,7 @@ fn serve(stream: TcpStream, token: &str, tx: &Sender<Call>, wake: &dyn Fn()) -> 
 /// The other end: has something done by the window that is open.
 pub fn call(dir: &Path, client: &str, tool: &str, args: Value) -> Reply {
     const CLOSED: &str = "Anima is not open, or its switch for AI apps is off. Ask the user to open Anima and to turn \
-                          it on under View, Connect AI apps. Then try again.";
+                          it on under Help, Connect AI apps. Then try again.";
     let Some(a) = read_address(dir) else { return Reply::error(CLOSED) };
     let Ok(stream) = TcpStream::connect_timeout(&here(a.port), Duration::from_secs(2)) else {
         return Reply::error(CLOSED);

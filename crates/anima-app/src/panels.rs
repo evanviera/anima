@@ -1,14 +1,14 @@
 //! Menu bar, tool options, tool strip, colours and brushes.
 
 use crate::app::{App, Form, Tool};
-use crate::commands::{self, Cmd, Place, HELD, PAINT, TABLE};
+use crate::commands::{self, Cmd};
 use crate::dialogs::After;
 use crate::keys::in_words;
 use crate::library::{OWN, PREVIEW};
-use crate::{camera, guides, held, light_table, motion_tool, palettes, picker, presets, rough, theme};
+use crate::{camera, gradients, guides, held, light_table, menus, motion_tool, palettes, picker, rough, theme};
 use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
-use anima_core::{Brush, Mark, StrokeMode};
+use anima_core::{Brush, StrokeMode};
 use egui::{vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
 
@@ -16,73 +16,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6, 2));
     egui::Panel::top("menu").frame(frame).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            let now = if app.film.on { Place::Edit } else { Place::Draw };
-            let fits = |c: Cmd| [now, Place::Both].contains(&c.place());
-            for (section, list) in TABLE.iter().filter(|s| ![HELD, PAINT].contains(&s.0)) {
-                if !list.iter().any(|c| fits(c.0)) {
-                    continue;
-                }
-                ui.menu_button(*section, |ui| {
-                    for (cmd, ..) in list.iter().filter(|c| fits(c.0)) {
-                        // These two are in a menu of their own.
-                        if matches!(cmd, Cmd::LayerPresets | Cmd::SavePreset) {
-                            continue;
-                        }
-                        commands::item(app, ui, *cmd);
-                        if *cmd == Cmd::Open {
-                            recent_menu(app, ui);
-                        }
-                        if *cmd == Cmd::NewLayer {
-                            ui.menu_button("New layer from a preset", |ui| presets::menu(app, ui));
-                        }
-                        let last = matches!(
-                            cmd,
-                            Cmd::SaveAs
-                                | Cmd::Export
-                                | Cmd::ImportBrushes
-                                | Cmd::ProjectSettings
-                                | Cmd::Repeat
-                                | Cmd::CopyToLayer
-                                | Cmd::ReplaceColors
-                                | Cmd::InvertSelection
-                                | Cmd::SwapSpare
-                                | Cmd::Use(Tool::Hand)
-                                | Cmd::RemoveDrawing
-                                | Cmd::SetExposure
-                                | Cmd::SelectDrawings
-                                | Cmd::MarkAs(Mark::Fix)
-                                | Cmd::SelectForward
-                                | Cmd::LastFrame
-                                | Cmd::PreviewAround
-                                | Cmd::MovePegs
-                                | Cmd::CarryColors
-                                | Cmd::LockTiming
-                                | Cmd::SplitLayer
-                                | Cmd::ClipLayer
-                                | Cmd::ClearMotionKeys
-                                | Cmd::StillLayers
-                                | Cmd::PasteMotion
-                                | Cmd::ClearMotion
-                                | Cmd::LayerLight
-                                | Cmd::SplitShot
-                                | Cmd::NextShot
-                                | Cmd::ResetCamera
-                                | Cmd::ResetRotation
-                                | Cmd::LookThrough
-                        );
-                        if last {
-                            ui.separator();
-                        }
-                    }
-                    if *section == "View" && !app.film.on {
-                        ui.menu_button("Colour picker", |ui| picker::menu(&mut app.prefs.picker, ui));
-                        let changed = ui.checkbox(&mut app.prefs.pen_pressure, "Use pen pressure").changed();
-                        if changed {
-                            ui.close();
-                        }
-                    }
-                });
-            }
+            menus::bar(app, ui);
             modes(app, ui);
         });
     });
@@ -121,7 +55,7 @@ fn modes(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn recent_menu(app: &mut App, ui: &mut Ui) {
+pub fn recent_menu(app: &mut App, ui: &mut Ui) {
     if app.prefs.recent.is_empty() {
         return;
     }
@@ -160,14 +94,14 @@ pub fn tool_strip(app: &mut App, ui: &mut Ui) {
 
 /// In how many columns the tools have room in this height, and how large.
 fn tool_sizes(height: f32) -> (usize, f32) {
-    let size = |columns| {
+    let size = |columns: usize| {
         let rows = Tool::ALL.len().div_ceil(columns) + 1;
-        ((height - 18.0) / rows as f32 - 3.0).floor().clamp(18.0, 32.0)
+        ((height - 18.0) / rows as f32 - 3.0).floor().min(32.0)
     };
-    if size(1) >= 24.0 {
-        (1, size(1))
-    } else {
-        (2, size(2))
+    match (size(1), size(2)) {
+        (one, _) if one >= 24.0 => (1, one),
+        (_, two) if two >= 20.0 => (2, two),
+        _ => (3, size(3).max(18.0)),
     }
 }
 
@@ -224,7 +158,7 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
             // Shorter where the window is narrow.
             ui.spacing_mut().slider_width = ((ui.available_width() - 715.0) / 4.0).clamp(30.0, 90.0);
             match app.tool {
-                Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line => brush_options(app, ui),
+                Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::Smudge | Tool::Line => brush_options(app, ui),
                 Tool::Shape => shape_options(app, ui),
                 Tool::Pegs => light_table::pegs_options(app, ui),
                 Tool::Camera => camera::options(app, ui),
@@ -232,6 +166,7 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                 Tool::Push => push_options(app, ui),
                 Tool::Motion => motion_tool::options(app, ui),
                 Tool::Fill => fill_options(app, ui),
+                Tool::Gradient => gradients::options(app, ui),
                 Tool::Transform => transform_options(app, ui),
                 Tool::Rect | Tool::Lasso => {
                     for c in [Cmd::SelectAll, Cmd::Deselect, Cmd::InvertSelection] {
@@ -266,7 +201,7 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
     let name = match app.tool {
         Tool::Eraser => "Eraser".to_owned(),
         Tool::Smudge => "Smudge".to_owned(),
-        _ => app.brush.name.clone(),
+        _ => app.active_brush().name.clone(),
     };
     ui.allocate_ui_with_layout(egui::vec2(104.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(104.0);
@@ -287,10 +222,19 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
         return colouring_options(app, ui);
     }
     guides::drawing_options(app, ui);
+    let hard = app.stroke_params(tool, false, 0).hard;
     let b = app.active_brush_mut();
-    bar_slider(ui, "Opacity", &mut b.opacity, 0.01..=1.0, false, "%");
-    bar_slider(ui, "Flow", &mut b.flow, 0.01..=1.0, false, "%");
+    // Paint is all or nothing with hard edges.
+    if !hard {
+        bar_slider(ui, "Opacity", &mut b.opacity, 0.01..=1.0, false, "%");
+        bar_slider(ui, "Flow", &mut b.flow, 0.01..=1.0, false, "%");
+    }
     bar_slider(ui, "Smoothing", &mut b.smoothing, 0.0..=1.0, false, "%");
+    match tool {
+        Tool::Eraser => hard_edges(&mut app.prefs.hard.eraser, ui),
+        Tool::Line => hard_edges(&mut app.prefs.hard.shapes, ui),
+        _ => {}
+    }
     if tool != Tool::Eraser {
         return mode_menu(app, ui);
     }
@@ -300,6 +244,10 @@ fn brush_options(app: &mut App, ui: &mut Ui) {
     let config =
         egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     egui::containers::menu::MenuButton::new(text).config(config).ui(ui, |ui| rough::menu(app, ui));
+}
+
+fn hard_edges(on: &mut bool, ui: &mut Ui) {
+    ui.checkbox(on, "Hard edges").on_hover_text("As with the pencil: pixels change completely or not at all");
 }
 
 fn push_options(app: &mut App, ui: &mut Ui) {
@@ -313,7 +261,7 @@ fn push_options(app: &mut App, ui: &mut Ui) {
     ui.weak(format!("Drag {what} into place. Only what is selected moves, if there is a selection."));
 }
 
-fn mode_menu(app: &mut App, ui: &mut Ui) {
+pub fn mode_menu(app: &mut App, ui: &mut Ui) {
     ui.label(egui::RichText::new("Mode").color(theme::DIM));
     egui::ComboBox::from_id_salt("mode").width(84.0).selected_text(app.mode.label()).show_ui(ui, |ui| {
         for m in StrokeMode::ALL {
@@ -347,6 +295,7 @@ fn shape_options(app: &mut App, ui: &mut Ui) {
             app.brush.set_size(size);
         }
     }
+    hard_edges(&mut app.prefs.hard.shapes, ui);
     mode_menu(app, ui);
     guides::drawing_options(app, ui);
     ui.add_space(6.0);
@@ -581,7 +530,8 @@ fn brush_list(app: &mut App, ui: &mut Ui) {
 
 fn brush_row(app: &mut App, ui: &mut Ui, rect: Rect, b: &Arc<Brush>) {
     let r = ui.interact(rect, ui.scope_id().with(Arc::as_ptr(b)), Sense::click());
-    let on = app.library.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, b));
+    let now = if app.tool == Tool::Pencil { &app.library.pencil } else { &app.library.current };
+    let on = now.as_ref().is_some_and(|c| Arc::ptr_eq(c, b));
     let p = ui.painter();
     if on {
         p.rect_filled(rect, 4.0, theme::ACCENT_DIM);
@@ -601,11 +551,10 @@ fn brush_row(app: &mut App, ui: &mut Ui, rect: Rect, b: &Arc<Brush>) {
     let size = format!("{:.0}", b.shape.size);
     p.text(rect.right_top() + vec2(-6.0, 3.0), Align2::RIGHT_TOP, size, FontId::proportional(10.0), theme::DIM);
     if r.clicked() {
-        app.brush = Brush::clone(b);
-        app.library.current = Some(b.clone());
-        if !matches!(app.tool, Tool::Brush | Tool::Line) {
+        if !matches!(app.tool, Tool::Brush | Tool::Pencil | Tool::Line) {
             app.run(Cmd::Use(Tool::Brush), ui.ctx());
         }
+        app.choose_brush(b);
     }
     r.context_menu(|ui| {
         if ui.button("Use as eraser").clicked() {
@@ -657,11 +606,15 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
         ui.add(field);
         if ui.button("Save as preset").clicked() {
             let b = app.active_brush().clone();
-            app.library.save_preset(&b);
+            let b = app.library.save_preset(&b);
+            if matches!(app.tool, Tool::Brush | Tool::Pencil | Tool::Line) {
+                app.choose_brush(&b);
+            }
             app.toast(format!("Saved “{}” under {OWN}", b.name));
         }
     });
     match tool {
+        Tool::Pencil => drop(ui.weak("These are the settings of the pencil. It leaves out all that is soft.")),
         Tool::Eraser => drop(ui.weak("These are the settings of the eraser.")),
         Tool::Smudge => drop(ui.weak("These are the settings of the smudge tool.")),
         Tool::Push => drop(ui.weak("These are the settings of the push tool. Only the size and the flow count.")),
@@ -777,7 +730,7 @@ mod tests {
     #[test]
     fn the_tools_fit_into_any_window() {
         use super::*;
-        assert_eq!(tool_sizes(640.0), (1, 32.0));
+        assert_eq!(tool_sizes(700.0), (1, 32.0));
         for height in 218..900 {
             let (columns, size) = tool_sizes(height as f32);
             let rows = Tool::ALL.len().div_ceil(columns) as f32 + 1.0;

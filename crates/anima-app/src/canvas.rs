@@ -5,8 +5,9 @@ use crate::camera;
 use crate::commands::Cmd;
 use crate::glide::closer;
 use crate::gpu::{self, CanvasCallback, DrawItem, Job, Op, ViewUniform};
+use crate::gradients::Pulling;
 use crate::guides;
-use crate::held::{self, Held, Shaped};
+use crate::held::{self, Held, Shaped, With};
 use crate::keys::{Go, Keymap};
 use crate::motion_tool;
 use crate::nodes::{dropper, handles};
@@ -267,6 +268,7 @@ enum Gesture {
     /// A stroke that has become a clean shape.
     Held(Box<Held>),
     Push(Box<Pushing>),
+    Gradient(Box<Pulling>),
     Guide(guides::Grab),
 }
 
@@ -471,6 +473,7 @@ impl Canvas {
             Gesture::Ruled(r) => vec![(r.target.layer, &r.image)],
             Gesture::Held(h) => vec![(h.target.layer, &h.image)],
             Gesture::Push(p) => p.live(),
+            Gesture::Gradient(p) => vec![(p.target.layer, &p.image)],
             _ => self.float.as_ref().filter(|f| f.touched).map_or(Vec::new(), |f| f.live()),
         }
     }
@@ -665,7 +668,9 @@ impl App {
         let hold = &self.prefs.hold;
         let Gesture::Paint(p) = &self.canvas.gesture else { return };
         // An airbrush is held still to spray.
-        let shapes = hold.on && matches!(p.tool, Tool::Brush | Tool::Eraser) && !self.brush_of(p.tool).airbrush;
+        let brush = self.brush_of(p.tool);
+        let shapes = hold.on && matches!(p.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && !brush.airbrush;
+        let smoothing = brush.smoothing;
         let Gesture::Paint(p) = &mut self.canvas.gesture else { return };
         if !shapes || now - p.rest.1 < hold.delay as f64 || extent(&p.samples) * scale < SHORT {
             return;
@@ -683,8 +688,8 @@ impl App {
             let end = (0..samples.len()).max_by(|a, b| far(&samples[*a]).total_cmp(&far(&samples[*b])));
             samples.truncate(end.map_or(0, |i| i + 1));
         }
-        let (target, tool, erase, seed) = (p.target.clone(), p.tool, p.erase, p.params.seed);
-        let Some(mut held) = Held::new(target, tool, erase, samples, p.to_layer) else { return };
+        let (target, tool, how, seed) = (p.target.clone(), p.tool, (p.tool, p.erase), p.params.seed);
+        let Some(mut held) = Held::new(target, how, samples, smoothing, p.to_layer) else { return };
         held.seed = seed;
         held.drawn_as(p.stroke.take_path());
         let (image, gone) = (p.image.clone(), p.stroke.take_retired());
@@ -703,6 +708,14 @@ impl App {
         let Gesture::Held(h) = &mut self.canvas.gesture else { return };
         let new = image.map_or_else(|| h.target.image.clone(), Arc::new);
         let (old, kept) = (std::mem::replace(&mut h.image, new), h.target.image.clone());
+        self.canvas.retire_image(&old, &kept);
+    }
+
+    fn redraw_gradient_gesture(&mut self) {
+        let Gesture::Gradient(p) = &self.canvas.gesture else { return };
+        let new = self.redraw_gradient(p);
+        let Gesture::Gradient(p) = &mut self.canvas.gesture else { return };
+        let (old, kept) = (std::mem::replace(&mut p.image, new), p.target.image.clone());
         self.canvas.retire_image(&old, &kept);
     }
 
@@ -868,8 +881,15 @@ impl App {
         match self.tool {
             Tool::Line if !m.eraser => self.begin_ruled(m, erase, keys.ctrl),
             Tool::Shape => self.begin_ruled(m, erase, keys.ctrl),
-            Tool::Brush | Tool::Eraser | Tool::Smudge | Tool::Line => self.begin_stroke(m, erase, keys),
+            Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::Smudge | Tool::Line => self.begin_stroke(m, erase, keys),
             Tool::Fill => self.fill_at(at.0, at.1, erase),
+            Tool::Gradient => {
+                let view = self.canvas.layer_matrix(self.files.ctx.pixels_per_point());
+                if let Some(p) = self.begin_gradient(m.pos, at, &view, erase) {
+                    self.canvas.gesture = Gesture::Gradient(Box::new(p));
+                    self.redraw_gradient_gesture();
+                }
+            }
             Tool::Camera if button == PointerButton::Primary => {
                 let grab = self.grab_camera(m.pos, &matrix);
                 if !self.record.armed || self.begin_recording(Subject::Camera, m.paper) {
@@ -927,11 +947,13 @@ impl App {
         let prev = self.canvas.pointer.unwrap_or(m.pos);
         let center = self.canvas.rect.center();
         let guide = self.snapping(self.tool, keys.ctrl);
+        let scale = self.canvas.matrix(ppp).det().abs().sqrt();
         match &mut self.canvas.gesture {
             Gesture::None => {}
             Gesture::Paint(_) => self.go_on(m, ppp),
-            Gesture::Held(h) => h.drag(m.paper, keys.shift, guide.as_ref()),
+            Gesture::Held(h) => _ = h.drag(m.paper, With { even: keys.shift, alt: keys.alt }, scale, guide.as_ref()),
             Gesture::Push(p) => p.push_to(&self.pusher, &m.sample),
+            Gesture::Gradient(p) => p.pull(at, keys.shift),
             Gesture::Guide(g) => {
                 let g = *g;
                 self.drag_guide(&g, m.paper, keys.shift, keys.alt);
@@ -1083,6 +1105,12 @@ impl App {
                 self.commit_shape(*h);
             }
             Gesture::Push(p) => self.end_push(*p),
+            Gesture::Gradient(p) => {
+                let (old, kept) = (p.image.clone(), p.target.image.clone());
+                self.canvas.retire_image(&old, &kept);
+                let view = self.canvas.layer_matrix(self.files.ctx.pixels_per_point());
+                self.end_gradient(*p, view.det().abs().sqrt());
+            }
             Gesture::Guide(_) => self.release_guide(),
             _ => {}
         }
@@ -1091,8 +1119,10 @@ impl App {
     /// Nothing comes of what was begun.
     fn give_up(&mut self) {
         let gesture = std::mem::replace(&mut self.canvas.gesture, Gesture::None);
-        if let Gesture::Held(h) = gesture {
-            self.put_shape_back(*h);
+        match gesture {
+            Gesture::Held(h) => self.put_shape_back(*h),
+            Gesture::Gradient(p) => self.put_gradient_back(*p),
+            _ => {}
         }
         self.release_motion();
         self.cancel_recording();
@@ -1188,7 +1218,7 @@ impl App {
 
 /// Tools that pick a colour while Alt is held.
 fn picks(tool: Tool) -> bool {
-    (tool.paints() && tool != Tool::Smudge) || matches!(tool, Tool::Fill | Tool::Shape)
+    (tool.paints() && tool != Tool::Smudge) || matches!(tool, Tool::Fill | Tool::Gradient | Tool::Shape)
 }
 
 /// Neighbouring drawings of a layer on the light table, furthest first.
@@ -1435,9 +1465,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         ctx.request_repaint();
     }
     app.hold_still(now, app.canvas.matrix(ppp).det().abs().sqrt(), keys.ctrl);
-    if !events.is_empty() {
+    // A key can make a difference while the pen rests.
+    let at = app.canvas.pointer.map(|p| app.canvas.to_canvas(p, ppp));
+    let (guide, scale) = (app.snapping(app.tool, keys.ctrl), app.canvas.matrix(ppp).det().abs().sqrt());
+    let turned = match (&mut app.canvas.gesture, at) {
+        (Gesture::Held(h), Some(at)) if events.is_empty() => {
+            h.drag(at, With { even: keys.shift, alt: keys.alt }, scale, guide.as_ref())
+        }
+        _ => false,
+    };
+    if !events.is_empty() || turned {
         app.redraw_ruled();
         app.redraw_held();
+        app.redraw_gradient_gesture();
     }
     if let Gesture::Push(p) = &mut app.canvas.gesture {
         let gone = p.render(app.project.sheet());
@@ -1767,6 +1807,14 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
         app.paint_guide_handles(painter, paper, pointer);
     }
     app.paint_shape(painter, paper);
+    app.paint_gradient(
+        painter,
+        m,
+        match &app.canvas.gesture {
+            Gesture::Gradient(p) => Some(p),
+            _ => None,
+        },
+    );
     app.paint_recording(painter, paper);
     match &app.canvas.gesture {
         Gesture::Paint(p) => {
@@ -1836,7 +1884,7 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
             Tool::Motion => app.motion_cursor(p, paper, keys.ctrl),
             Tool::Pegs => peg.map_or(CursorIcon::Grab, |(_, rig)| rig.cursor(p, m)),
             Tool::Guide => app.guide_cursor(p, paper),
-            _ if app.over_shape(p, paper) => CursorIcon::Grab,
+            _ if app.over_shape(p, paper) || app.over_gradient(p, m) => CursorIcon::Grab,
             _ if show_brush && radius > 5.0 => CursorIcon::None,
             _ => CursorIcon::Crosshair,
         };
