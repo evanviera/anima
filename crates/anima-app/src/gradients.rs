@@ -178,7 +178,7 @@ impl App {
     pub fn commit_gradient(&mut self, mut p: Pulling) {
         // Nearly always it has been painted just like this for the screen.
         if let Some(old) = self.redraw_pulled(&mut p) {
-            self.canvas.retire_image(&old, &p.image);
+            self.canvas.retire_image(&old, &p.target.image);
         }
         // Even if nothing changes it is one step, so that it can be lifted again.
         self.commit_drawing("Gradient", &p.target, (*p.image).clone());
