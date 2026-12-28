@@ -172,7 +172,7 @@ const TVPAINT: &[(Cmd, &str)] = &[
     (Cmd::Use(Tool::Line), "L"),
     (Cmd::Use(Tool::Fill), "F"),
     (Cmd::Use(Tool::Gradient), "Shift+F"),
-    (Cmd::Shape(Form::Free, true), "H"),
+    (Cmd::Use(Tool::LassoFill), "H"),
     (Cmd::Shape(Form::Rect, false), "R"),
     (Cmd::Shape(Form::Rect, true), "Shift+R"),
     (Cmd::Use(Tool::Lasso), "Shift+S"),

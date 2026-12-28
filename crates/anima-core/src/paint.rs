@@ -5,6 +5,7 @@
 
 use crate::brush::{StrokeMode, StrokeParams};
 use crate::color::Rgb;
+use crate::geom::IRect;
 use crate::image::{tile_rect, Image, Px, Tile, TILE, TILE_LEN, TILE_US};
 use crate::mask::Mask;
 use std::sync::Arc;
@@ -153,45 +154,57 @@ pub fn fresh(px: &mut [Px], new: &[[f32; 4]], up: &[f32]) {
     to_bytes(new.as_flattened(), &ups, px);
 }
 
+/// How much of each pixel of a tile is painted: what is in the mask, within the
+/// limits of `p`. None if that is nothing, and `true` if it is all of them.
+pub(crate) fn covered(mask: &Mask, tr: IRect, p: &StrokeParams) -> Option<(Vec<f32>, bool)> {
+    let r = tr.intersect(&mask.rect).intersect(&p.clip);
+    if r.is_empty() {
+        return None;
+    }
+    let n = r.width() as usize;
+    let mut cover = vec![0.0; TILE_LEN];
+    let (mut any, mut all) = (false, r == tr);
+    for y in r.y0..r.y1 {
+        let at = ((y - tr.y0) * TILE + r.x0 - tr.x0) as usize;
+        let cover = &mut cover[at..at + n];
+        if let Some((x, row)) = mask.row(r.x0, y, n) {
+            cover[x..].iter_mut().zip(row).for_each(|(c, m)| *c = *m as f32 / 255.0);
+        }
+        if let Some(s) = &p.selection {
+            let (x, row) = s.row(r.x0, y, n).unwrap_or((n, &[]));
+            cover[..x].fill(0.0);
+            cover[x + row.len()..].fill(0.0);
+            cover[x..].iter_mut().zip(row).for_each(|(c, s)| *c *= *s as f32 / 255.0);
+        }
+        if p.hard {
+            cover.iter_mut().for_each(|c| *c = if *c >= 0.5 { 1.0 } else { 0.0 });
+        }
+        any |= cover.iter().fold(false, |o, c| o | (*c > 0.0));
+        all &= cover.iter().fold(true, |o, c| o & (*c == 1.0));
+    }
+    any.then_some((cover, all))
+}
+
 /// Paints one colour through a mask.
 pub fn through(image: &Image, mask: &Mask, p: &StrokeParams) -> Image {
     let mut out = image.clone();
     let mode = if p.mode == StrokeMode::Smudge { StrokeMode::Color } else { p.mode };
     let area = mask.rect.intersect(&p.clip);
     out.replace_tiles(area, |key, old| {
-        let tr = tile_rect(key);
-        let r = tr.intersect(&area);
-        let n = r.width() as usize;
-        let mut cover = vec![0.0; TILE_LEN];
-        let (mut any, mut all) = (false, r == tr);
-        for y in r.y0..r.y1 {
-            let at = ((y - tr.y0) * TILE + r.x0 - tr.x0) as usize;
-            let cover = &mut cover[at..at + n];
-            if let Some((x, row)) = mask.row(r.x0, y, n) {
-                cover[x..].iter_mut().zip(row).for_each(|(c, m)| *c = *m as f32 / 255.0);
-            }
-            if let Some(s) = &p.selection {
-                let (x, row) = s.row(r.x0, y, n).unwrap_or((n, &[]));
-                cover[..x].fill(0.0);
-                cover[x + row.len()..].fill(0.0);
-                cover[x..].iter_mut().zip(row).for_each(|(c, s)| *c *= *s as f32 / 255.0);
-            }
-            if p.hard {
-                cover.iter_mut().for_each(|c| *c = if *c >= 0.5 { 1.0 } else { 0.0 });
-            }
-            any |= cover.iter().fold(false, |o, c| o | (*c > 0.0));
-            all &= cover.iter().fold(true, |o, c| o & (*c == 1.0));
-        }
-        if !any || (old.is_none() && matches!(mode, StrokeMode::Erase | StrokeMode::Recolor)) {
+        if old.is_none() && matches!(mode, StrokeMode::Erase | StrokeMode::Recolor) {
             return None;
         }
+        let tr = tile_rect(key);
+        let (cover, all) = covered(mask, tr, p)?;
         if all && mode == StrokeMode::Color {
             return Some(Arc::new(Tile::solid(mode.apply([0; 4], p.color, 1.0))));
         }
         let mut px = old.map_or_else(|| vec![[0; 4]; TILE_LEN], |t| t.px().to_vec());
+        let r = tr.intersect(&area);
         for y in r.y0..r.y1 {
             let at = ((y - tr.y0) * TILE + r.x0 - tr.x0) as usize;
-            run(mode, &mut px[at..at + n], p.color, &cover[at..at + n]);
+            let row = at..at + r.width() as usize;
+            run(mode, &mut px[row.clone()], p.color, &cover[row]);
         }
         Some(Arc::new(Tile::new(px)))
     });

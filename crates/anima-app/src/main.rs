@@ -28,6 +28,7 @@ mod guides;
 mod held;
 mod keyrows;
 mod keys;
+mod lasso_fill;
 mod layers;
 mod library;
 mod light_table;

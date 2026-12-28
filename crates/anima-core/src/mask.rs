@@ -91,6 +91,16 @@ impl Mask {
     /// Rasterises a closed polygon (even-odd), anti-aliased, clipped to `clip`.
     /// The mask is no larger than the polygon.
     pub fn polygon(clip: IRect, pts: &[(f32, f32)]) -> Self {
+        Self::rasterised(clip, pts, false)
+    }
+
+    /// The same with everything that the outline goes around, also where it
+    /// crosses itself or goes around twice.
+    pub fn enclosed(clip: IRect, pts: &[(f32, f32)]) -> Self {
+        Self::rasterised(clip, pts, true)
+    }
+
+    fn rasterised(clip: IRect, pts: &[(f32, f32)], whole: bool) -> Self {
         const SUB: i32 = 4;
         let span = |of: fn(&(f32, f32)) -> f32| {
             let v = pts.iter().map(of).filter(|v| v.is_finite());
@@ -119,6 +129,7 @@ impl Mask {
             };
             let edges: Vec<_> = edges.iter().filter(near).copied().collect();
             let (mut cover, mut xs) = (vec![0f32; w], Vec::new());
+            let mut ways: Vec<(f32, bool)> = Vec::new();
             for (y, row) in (top..).zip(rows.chunks_exact_mut(w)) {
                 cover.fill(0.0);
                 for s in 0..SUB {
@@ -127,6 +138,21 @@ impl Mask {
                     for (a, b) in &edges {
                         if (a.1 <= sy) != (b.1 <= sy) {
                             xs.push(a.0 + (sy - a.1) / (b.1 - a.1) * (b.0 - a.0));
+                        }
+                    }
+                    if whole {
+                        // Only where the outline is left for good.
+                        let down = edges.iter().filter(|(a, b)| (a.1 <= sy) != (b.1 <= sy)).map(|(a, b)| a.1 <= b.1);
+                        ways.clear();
+                        ways.extend(xs.drain(..).zip(down));
+                        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let mut around = 0;
+                        for (x, down) in &ways {
+                            let was = around;
+                            around += if *down { 1 } else { -1 };
+                            if (was == 0) != (around == 0) {
+                                xs.push(*x);
+                            }
                         }
                     }
                     xs.sort_by(f32::total_cmp);
@@ -375,6 +401,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn going_around_twice_leaves_no_hole() {
+        let area = IRect::from_size(20, 20);
+        let square = [(2.0, 2.0), (18.0, 2.0), (18.0, 18.0), (2.0, 18.0)];
+        assert_eq!(Mask::enclosed(area, &square), Mask::polygon(area, &square));
+        let twice = [square, [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)]].concat();
+        assert_eq!(Mask::polygon(area, &twice).get(10, 10), 0);
+        assert_eq!(Mask::enclosed(area, &twice).get(10, 10), 255);
+        // Both halves of an eight, although they go around in different ways.
+        let eight = Mask::enclosed(area, &[(2.0, 2.0), (18.0, 18.0), (18.0, 2.0), (2.0, 18.0)]);
+        assert_eq!((eight.get(4, 10), eight.get(16, 10), eight.get(10, 4)), (255, 255, 0));
     }
 
     #[test]

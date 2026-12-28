@@ -7,7 +7,9 @@ use crate::keys::in_words;
 use crate::library::{OWN, PREVIEW};
 use crate::select::{self, Edge};
 use crate::transform_tool::Way;
-use crate::{brush_panel, camera, gradients, guides, light_table, menus, motion_tool, palettes, picker, rough, theme};
+use crate::{
+    brush_panel, camera, gradients, guides, lasso_fill, light_table, menus, motion_tool, palettes, picker, rough, theme,
+};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, StrokeMode};
 use egui::{vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -174,6 +176,7 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                 Tool::Motion => motion_tool::options(app, ui),
                 Tool::Fill => fill_options(app, ui),
                 Tool::Gradient => gradients::options(app, ui),
+                Tool::LassoFill => lasso_fill::options(app, ui),
                 Tool::Transform => transform_options(app, ui),
                 Tool::Rect | Tool::Lasso | Tool::Wand => {
                     if app.tool == Tool::Wand {
@@ -615,7 +618,7 @@ mod tests {
     fn the_tools_fit_into_any_window() {
         use super::*;
         let all = Tool::ALL.iter().filter(|t| Mode::Animate.has(t.0)).count();
-        assert_eq!(tool_sizes(700.0, all), (1, 32.0));
+        assert_eq!(tool_sizes(760.0, all), (1, 32.0));
         for height in 218..900 {
             let (columns, size) = tool_sizes(height as f32, all);
             let rows = all.div_ceil(columns) as f32 + 1.0;

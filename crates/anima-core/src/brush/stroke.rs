@@ -935,11 +935,13 @@ fn jitter_color(c: &ColorDynamics, p: &StrokeParams, control: f32, rng: &mut Rng
     }
     let [mut h, mut s, mut v] = rgb_to_hsv(rgb);
     h += c.hue * 0.5 * rng.signed();
+    // Grey has no hue that could come out, neither here nor below.
+    let grey = s <= 0.0;
     s = (s + c.saturation * rng.signed()).clamp(0.0, 1.0);
     v = (v + c.brightness * rng.signed()).clamp(0.0, 1.0);
     s = match c.purity {
-        // Grey has no hue that could come out.
-        p if p >= 0.0 && s > 0.0 => s + (1.0 - s) * p,
+        _ if grey => 0.0,
+        p if p >= 0.0 => s + (1.0 - s) * p,
         p => s * (1.0 + p.min(0.0)),
     };
     hsv_to_rgb([h, s.clamp(0.0, 1.0), v])
@@ -1303,6 +1305,8 @@ mod tests {
         assert_eq!(pure(1.0, RED), [204, 0, 0, 255]);
         assert_eq!(pure(-1.0, RED), [204, 204, 204, 255]);
         assert_eq!(pure(1.0, [0.6; 3]), [153, 153, 153, 255]);
+        let px = colors(&with(ColorDynamics { saturation: 1.0, hue: 1.0, ..tip }), [0.6; 3]);
+        assert!(px.iter().all(|p| *p == [153, 153, 153, 255]), "it never had a colour");
     }
 
     #[test]

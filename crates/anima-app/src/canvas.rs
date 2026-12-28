@@ -9,6 +9,7 @@ use crate::gradients::Pulling;
 use crate::guides;
 use crate::held::{self, Held, Shaped, With};
 use crate::keys::{Go, Keymap};
+use crate::lasso_fill::Sweep;
 use crate::motion_tool;
 use crate::nodes::{dropper, handles};
 use crate::outline;
@@ -277,6 +278,7 @@ pub enum Gesture {
     Held(Box<Held>),
     Push(Box<Pushing>),
     Gradient(Box<Pulling>),
+    Sweep(Box<Sweep>),
     Guide(guides::Grab),
 }
 
@@ -508,6 +510,7 @@ impl Canvas {
             Gesture::Held(h) => vec![(h.target.layer, &h.image)],
             Gesture::Push(p) => p.live(),
             Gesture::Gradient(p) => vec![(p.target.layer, &p.image)],
+            Gesture::Sweep(s) => vec![(s.target.layer, &s.image)],
             Gesture::Find(f) if f.live().is_some() => f.live().into_iter().collect(),
             _ => self.float.as_ref().filter(|f| f.touched).map_or(Vec::new(), |f| f.live()),
         }
@@ -882,6 +885,11 @@ impl App {
                     self.redraw_gradient_gesture();
                 }
             }
+            Tool::LassoFill => {
+                if let Some(s) = self.begin_sweep(m.sample, erase) {
+                    self.canvas.gesture = Gesture::Sweep(Box::new(s));
+                }
+            }
             Tool::Camera if button == PointerButton::Primary => {
                 let grab = self.grab_camera(m.pos, &matrix);
                 if !self.record.armed || self.begin_recording(Subject::Camera, m.paper) {
@@ -951,6 +959,7 @@ impl App {
             Gesture::Held(h) => _ = h.drag(m.paper, With { even: keys.shift, alt: keys.alt }, scale, guide.as_ref()),
             Gesture::Push(p) => p.push_to(&self.pusher, &m.sample),
             Gesture::Gradient(p) => p.pull(at, keys.shift),
+            Gesture::Sweep(s) => s.go_on(m.sample),
             Gesture::Guide(g) => {
                 let g = *g;
                 self.drag_guide(&g, m.paper, keys.shift, keys.alt);
@@ -1112,6 +1121,7 @@ impl App {
                 let view = self.canvas.layer_matrix(self.files.ctx.pixels_per_point());
                 self.end_gradient(*p, view.det().abs().sqrt());
             }
+            Gesture::Sweep(s) => self.end_sweep(*s),
             Gesture::Guide(_) => self.release_guide(),
             _ => {}
         }
@@ -1123,6 +1133,7 @@ impl App {
         match gesture {
             Gesture::Held(h) => self.put_shape_back(*h),
             Gesture::Gradient(p) => self.put_gradient_back(*p),
+            Gesture::Sweep(s) => self.canvas.retire_image(&s.image, &s.target.image),
             Gesture::Find(f) => self.undo_finding(*f),
             _ => {}
         }
@@ -1180,7 +1191,7 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         if let Some(t) = ui.ctx().multi_touch().filter(|t| t.num_touches >= 2) {
             // Two fingers move the paper; whatever the first one began is void.
-            if matches!(self.canvas.gesture, Gesture::Paint(_) | Gesture::Push(_)) {
+            if matches!(self.canvas.gesture, Gesture::Paint(_) | Gesture::Push(_) | Gesture::Sweep(_)) {
                 self.canvas.gesture = Gesture::None;
             }
             self.canvas.pan_by(t.translation_delta, ppp);
@@ -1220,7 +1231,8 @@ impl App {
 
 /// Tools that pick a colour while Alt is held.
 fn picks(tool: Tool) -> bool {
-    (tool.paints() && tool != Tool::Smudge) || matches!(tool, Tool::Fill | Tool::Gradient | Tool::Shape)
+    (tool.paints() && tool != Tool::Smudge)
+        || matches!(tool, Tool::Fill | Tool::Gradient | Tool::Shape | Tool::LassoFill)
 }
 
 /// Neighbouring drawings of a layer on the light table, furthest first.
@@ -1486,6 +1498,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         app.redraw_ruled();
         app.redraw_held();
         app.redraw_gradient_gesture();
+        app.redraw_sweep();
     }
     if let Gesture::Push(p) = &mut app.canvas.gesture {
         let gone = p.render(&app.pusher);

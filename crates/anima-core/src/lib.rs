@@ -8,6 +8,7 @@
 //! * [`brush`]   brush presets and the stroke engine
 //! * [`abr`]     Photoshop brushes (`.abr`)
 //! * [`psd`]     Photoshop documents (`.psd`, `.psb`)
+//! * [`varied`]  areas whose colour is not quite the same everywhere
 //! * [`tvpaint`] TVPaint projects (`.tvpp`)
 //! * [`storyboard`] Storyboard Pro projects (`.sbpz`, `.sboard`)
 //! * [`render`]  CPU compositor used for export, fills and thumbnails
@@ -71,6 +72,7 @@ pub mod storyboard;
 pub mod timing;
 pub mod transform;
 pub mod tvpaint;
+pub mod varied;
 
 pub use bake::Baking;
 pub use blend::BlendMode;
