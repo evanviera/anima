@@ -187,7 +187,7 @@ pub struct Film {
     clip: Vec<(Place, Strip)>,
     cache: RefCell<(Weak<Project>, Arc<Cut>)>,
     /// The clip one went to draw on.
-    drawn: Option<u64>,
+    pub drawn: Option<u64>,
     /// Files that were just dropped on the window, and when. Where that was is
     /// known only once the pointer moves again.
     drop: Option<(Vec<std::path::PathBuf>, f64)>,
@@ -379,11 +379,10 @@ impl App {
         Some((s.id, s.start + n as u32))
     }
 
-    /// Shots that are added after the film was cut are not put there by
-    /// themselves.
-    pub fn not_in_film(&mut self) {
-        if !self.project.cuts.is_empty() {
-            self.toast("The film does not have this shot yet. Add it in Edit");
+    /// New shots go into the film by themselves, unless their track is locked.
+    pub fn say_if_not_in_film(&mut self, in_film: bool) {
+        if !in_film {
+            self.toast("The track is locked, so the film does not have this shot yet. Add it in Edit");
         }
     }
 

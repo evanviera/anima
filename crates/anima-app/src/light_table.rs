@@ -77,6 +77,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         ui.checkbox(&mut o.table.tint, "Colour them");
         ui.checkbox(&mut o.table.in_front, "In front of the drawing");
     });
+    let hint = "Also shows how the shot before this one ends and how the next one begins, on layers of the same name";
+    ui.checkbox(&mut o.across, "Across cuts").on_hover_text(hint);
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         for (name, table) in Table::presets() {

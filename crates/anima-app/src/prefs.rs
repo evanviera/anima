@@ -110,6 +110,8 @@ impl Table {
 pub struct Onion {
     pub on: bool,
     pub table: Table,
+    /// Goes on in the shots before and after this one.
+    pub across: bool,
     pub prev_color: [u8; 3],
     pub next_color: [u8; 3],
     /// Set-ups saved by the user.
@@ -121,6 +123,7 @@ impl Default for Onion {
         Onion {
             on: false,
             table: Table::default(),
+            across: true,
             prev_color: [224, 60, 50],
             next_color: [40, 150, 90],
             saved: Vec::new(),

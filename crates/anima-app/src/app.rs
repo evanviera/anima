@@ -436,11 +436,15 @@ impl App {
         self.commit_float();
         self.history.record(label, key, &self.project, self.cursor);
         let before = self.project.has_followers().then(|| self.project.clone());
+        let shot = self.project.shots[self.cursor.shot].clone();
         let r = f(Arc::make_mut(&mut self.project), &mut self.cursor);
         if let Some(before) = before {
             for name in Arc::make_mut(&mut self.project).follow(&before) {
                 self.toast(format!("“{name}” has a timing of its own now"));
             }
+        }
+        if let Some(i) = self.project.shots.iter().position(|s| s.id == shot.id && s.marks.is_some()) {
+            Arc::make_mut(&mut self.project).shot_mut(i).stretch_marks(&shot);
         }
         if !self.project.cuts.is_empty() {
             Arc::make_mut(&mut self.project).follow_shots();
@@ -1252,14 +1256,7 @@ impl App {
             | Cmd::AddLayerDown
             | Cmd::SelectLayers => self.layer_command(cmd),
 
-            Cmd::NewShot => {
-                self.edit("New shot", |p, c| {
-                    p.shots.insert(c.shot + 1, Arc::new(Shot::new(p.free_shot_name())));
-                    *c = Cursor { shot: c.shot + 1, layer: 0, frame: 0 };
-                });
-                self.timeline.reveal_shot = true;
-                self.not_in_film();
-            }
+            Cmd::NewShot => self.new_shot(),
             Cmd::DuplicateShot => self.duplicate_shots(),
             Cmd::DeleteShot => self.delete_shots(),
             Cmd::SplitShot => {

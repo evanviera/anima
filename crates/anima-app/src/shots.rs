@@ -95,19 +95,50 @@ impl App {
         });
     }
 
+    /// A shot of one second after this one, with its layers and its background.
+    pub fn new_shot(&mut self) {
+        let near = self.film.drawn;
+        let (name, carried, in_film) = self.edit("New shot", |p, c| {
+            let at = c.shot + 1;
+            let next = p.shots[c.shot].next(c.layer, p.shot_name_at(at), p.second());
+            let name = next.shot.name.clone();
+            p.shots.insert(at, Arc::new(next.shot));
+            *c = Cursor { shot: at, layer: next.layer, frame: 0 };
+            (name, next.carried, p.add_to_film(at..at + 1, near))
+        });
+        self.timeline.reveal_shot = true;
+        self.timeline.reveal_layer = true;
+        let from = &self.project.shots[self.cursor.shot - 1].name;
+        let what = match &carried[..] {
+            [] => None,
+            [one] => Some(format!("“{one}”")),
+            [one, two] => Some(format!("“{one}” and “{two}”")),
+            all => Some(plural(all.len(), "layer")),
+        };
+        if let Some(what) = what {
+            self.toast(format!("“{name}” starts with {what} from “{from}”"));
+        }
+        self.say_if_not_in_film(in_film);
+    }
+
     /// Copies of all of them come after the last one, and are selected then.
     pub fn duplicate_shots(&mut self) {
         let list = self.picked_shots();
         let (n, end) = (list.len(), list[list.len() - 1] + 1);
         let which = list.iter().position(|i| *i == self.cursor.shot).unwrap_or(0);
-        self.edit(if n > 1 { "Duplicate shots" } else { "Duplicate shot" }, |p, c| {
-            let copies: Vec<Arc<Shot>> = list.iter().map(|i| Arc::new(p.shots[*i].duplicate())).collect();
-            p.shots.splice(end..end, copies);
+        let near = self.film.drawn;
+        let in_film = self.edit(if n > 1 { "Duplicate shots" } else { "Duplicate shot" }, |p, c| {
+            for (i, at) in list.iter().zip(end..) {
+                let mut copy = p.shots[*i].duplicate();
+                copy.name = p.copy_name_at(&copy.name, at);
+                p.shots.insert(at, Arc::new(copy));
+            }
             c.shot = end + which;
+            p.add_to_film(end..end + n, near)
         });
         self.select_shots(&(end..end + n).collect::<Vec<_>>());
         self.timeline.reveal_shot = true;
-        self.not_in_film();
+        self.say_if_not_in_film(in_film);
     }
 
     pub fn delete_shots(&mut self) {

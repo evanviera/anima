@@ -6,7 +6,7 @@ use crate::commands::{Cmd, Place as Belongs};
 use crate::dialogs::Dialog;
 use anima_core::film::{still_len, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
 use anima_core::keyed::{Key, Keyed};
-use anima_core::{doc::new_id, Instance, Layer, Shot};
+use anima_core::{doc::new_id, Shot};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -772,13 +772,13 @@ impl App {
 
     /// An empty shot in the gap at the playhead, or after the clip there.
     pub fn new_shot_here(&mut self) {
-        let (cut, frame, fps) = (self.cut(), self.film.frame, self.project.fps);
+        let (cut, frame) = (self.cut(), self.film.frame);
         let (track, frame) = match self.film.gap {
             Some((at, f)) if at.video => (at.track, f),
             _ => (self.film.targets[0], frame),
         };
         let t = &cut.video[track];
-        let usual = (fps * 2.0).round().max(1.0) as u32;
+        let usual = self.project.second();
         let (start, len, insert) = match (t.at(frame), t.gap(frame)) {
             (Some(s), _) => (s.end(), usual, true),
             (None, Some(g)) if g.end != u32::MAX => (g.start, g.end - g.start, false),
@@ -789,13 +789,12 @@ impl App {
             Source::Shot(id) => self.project.shots.iter().position(|s| s.id == id),
             _ => None,
         });
-        let mut shot = Shot::new(self.project.free_shot_name());
-        shot.layers = vec![Arc::new(Layer::with_instances("Layer 1", 0, vec![Instance::blank(len)]))];
+        let at = before.map_or(self.project.shots.len(), |i| i + 1);
+        let shot = Shot::empty(self.project.shot_name_at(at), len);
         let strip = Strip::of_shot(&shot, start);
         let (id, name) = (strip.id, shot.name.clone());
         self.edit("New shot", |p, c| {
             p.film_mut();
-            let at = before.map_or(p.shots.len(), |i| i + 1);
             p.shots.insert(at, Arc::new(shot));
             if at <= c.shot {
                 c.shot += 1;

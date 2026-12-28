@@ -957,21 +957,23 @@ impl Shot {
         // Sounds carry on where they were; the first half just ends earlier.
         let sounds = self.sounds.iter().map(|s| Sound { start: s.start - frame as i64, ..s.copy() }).collect();
         self.layers = a;
-        self.marks = None;
+        self.last_for(frame);
         // Both halves keep all keys, so that a move that is cut goes on as if
         // it was not.
         let mut camera = self.camera.clone();
         camera.shift(-(frame as i32));
-        Some(Shot {
+        let mut tail = Shot {
             id: new_id(),
-            name: format!("{} (2)", self.name),
+            name: self.name.clone(),
             layers: b,
             marks: None,
             sounds,
             camera,
             look: self.look,
             guide: self.guide,
-        })
+        };
+        tail.last_for(len - frame);
+        Some(tail)
     }
 }
 
@@ -1142,6 +1144,11 @@ impl Project {
         }
         for cut in &mut self.cuts {
             Arc::make_mut(cut).shot_was_split(self.shots[idx].id, frame, tail.id);
+        }
+        if let Some(name) = self.number_like(&tail.name, idx + 1) {
+            tail.name = name;
+        } else {
+            tail.name += " (2)";
         }
         self.shots.insert(idx + 1, Arc::new(tail));
         true
