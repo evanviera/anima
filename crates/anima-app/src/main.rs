@@ -7,6 +7,7 @@ mod app;
 mod appmenu;
 mod around;
 mod audio;
+mod brush_panel;
 mod camera;
 mod canvas;
 mod colors;

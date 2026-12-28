@@ -18,7 +18,6 @@ type Key = [u32; 6];
 pub(super) struct Shelf {
     tip: Tip,
     antialias: bool,
-    noise: bool,
     stamps: Mutex<Stamps>,
 }
 
@@ -57,11 +56,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shelf {
     /// The one for this tip.
-    pub fn of(tip: &Tip, antialias: bool, noise: bool) -> Arc<Shelf> {
+    pub fn of(tip: &Tip, antialias: bool) -> Arc<Shelf> {
         static ALL: Mutex<Vec<Arc<Shelf>>> = Mutex::new(Vec::new());
         let same = |s: &Arc<Shelf>| {
             s.antialias == antialias
-                && s.noise == noise
                 && match (&s.tip, tip) {
                     (Tip::Round { hardness: a }, Tip::Round { hardness: b }) => a.to_bits() == b.to_bits(),
                     (Tip::Sampled(a), Tip::Sampled(b)) => Arc::ptr_eq(a, b),
@@ -71,7 +69,7 @@ impl Shelf {
         let mut all = lock(&ALL);
         let shelf = match all.iter().position(same) {
             Some(i) => all.remove(i),
-            None => Arc::new(Shelf { tip: tip.clone(), antialias, noise, stamps: Mutex::default() }),
+            None => Arc::new(Shelf { tip: tip.clone(), antialias, stamps: Mutex::default() }),
         };
         all.insert(0, shelf.clone());
         all.truncate(SHELVES);
@@ -79,7 +77,7 @@ impl Shelf {
     }
 
     fn make(&self, p: &Placement) -> Arc<Stamp> {
-        Arc::new(stamp(&self.tip, p, self.antialias, self.noise))
+        Arc::new(stamp(&self.tip, p, self.antialias))
     }
 
     fn keeps(p: &Placement, s: &Stamp) -> bool {
@@ -129,20 +127,20 @@ mod tests {
     #[test]
     fn stamps_are_made_only_once() {
         let tip = Tip::Round { hardness: 0.1234 };
-        let shelf = Shelf::of(&tip, true, false);
+        let shelf = Shelf::of(&tip, true);
         let all = shelf.all(&[place(30.0), place(40.0), place(30.0), place(5.0), place(5.0)]);
         assert!(Arc::ptr_eq(&all[0], &all[2]) && !Arc::ptr_eq(&all[0], &all[1]));
         assert!(!Arc::ptr_eq(&all[3], &all[4]), "small ones are not worth it");
-        assert!(Arc::ptr_eq(&Shelf::of(&tip, true, false).get(&place(40.0)), &all[1]), "also for the next stroke");
-        let same = stamp(&tip, &place(40.0), true, false);
+        assert!(Arc::ptr_eq(&Shelf::of(&tip, true).get(&place(40.0)), &all[1]), "also for the next stroke");
+        let same = stamp(&tip, &place(40.0), true);
         assert!(all[1].data == same.data && all[1].rect == same.rect);
-        let other = Shelf::of(&tip, false, false).get(&place(40.0));
+        let other = Shelf::of(&tip, false).get(&place(40.0));
         assert!(!Arc::ptr_eq(&other, &all[1]));
     }
 
     #[test]
     fn a_shelf_does_not_grow_for_ever() {
-        let shelf = Shelf::of(&Tip::Round { hardness: 0.4321 }, true, false);
+        let shelf = Shelf::of(&Tip::Round { hardness: 0.4321 }, true);
         (0..600).for_each(|i| _ = shelf.get(&place(200.0 + i as f32 * 0.125)));
         let known = lock(&shelf.stamps);
         let size: usize = known.new.values().chain(known.old.values()).map(|s| s.data.len()).sum();

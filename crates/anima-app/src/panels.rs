@@ -7,8 +7,7 @@ use crate::keys::in_words;
 use crate::library::{OWN, PREVIEW};
 use crate::select::{self, Edge};
 use crate::transform_tool::Way;
-use crate::{camera, gradients, guides, held, light_table, menus, motion_tool, palettes, picker, rough, theme};
-use anima_core::brush::{Buildup, ColorDynamics, Control, Dynamic, Scatter, Tip};
+use crate::{brush_panel, camera, gradients, guides, light_table, menus, motion_tool, palettes, picker, rough, theme};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, StrokeMode};
 use egui::{vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -435,7 +434,7 @@ pub fn brushes(app: &mut App, ui: &mut Ui) {
     ui.separator();
     if settings {
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
-            brush_settings(app, ui);
+            brush_panel::show(app, ui);
         });
     } else {
         brush_list(app, ui);
@@ -527,7 +526,7 @@ fn brush_list(app: &mut App, ui: &mut Ui) {
         let open = app.library.open_group.take();
         for g in 0..app.library.groups.len() {
             let Some(group) = app.library.groups.get(g) else { break };
-            let (name, imported) = (group.name.clone(), group.imported);
+            let (name, imported, notes) = (group.name.clone(), group.imported, group.notes.join("\n"));
             let list: Vec<Arc<Brush>> = group
                 .brushes
                 .iter()
@@ -553,6 +552,9 @@ fn brush_list(app: &mut App, ui: &mut Ui) {
             });
             if open.as_ref() == Some(&name) {
                 r.header_response.scroll_to_me(Some(egui::Align::TOP));
+            }
+            if !notes.is_empty() {
+                r.header_response.clone().on_hover_text(notes);
             }
             if imported {
                 r.header_response.context_menu(|ui| {
@@ -581,7 +583,8 @@ fn brush_row(app: &mut App, ui: &mut Ui, rect: Rect, b: &Arc<Brush>) {
         let at =
             Rect::from_center_size(rect.center() + vec2(0.0, 6.0), vec2(w, w * PREVIEW.1 as f32 / PREVIEW.0 as f32));
         let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-        p.image(t, at, theme::uv(), theme::TEXT.gamma_multiply(if on { 1.0 } else { 0.8 }));
+        let tint = if b.is_colorful() { Color32::WHITE } else { theme::TEXT };
+        p.image(t, at, theme::uv(), tint.gamma_multiply(if on { 1.0 } else { 0.8 }));
     }
     let clip = p.with_clip_rect(rect.shrink2(vec2(6.0, 0.0)).intersect(p.clip_rect()));
     let color = if on { Color32::WHITE } else { theme::DIM };
@@ -604,175 +607,6 @@ fn brush_row(app: &mut App, ui: &mut Ui, rect: Rect, b: &Arc<Brush>) {
             ui.close();
         }
     });
-}
-
-fn dynamic(ui: &mut Ui, label: &str, d: &mut Dynamic, min_label: &str) {
-    ui.label(label);
-    egui::ComboBox::from_id_salt(label).width(104.0).selected_text(d.control.label()).show_ui(ui, |ui| {
-        for c in Control::ALL {
-            ui.selectable_value(&mut d.control, c, c.label());
-        }
-    });
-    ui.end_row();
-    if d.control == Control::Fade {
-        ui.weak("   over");
-        ui.add(egui::DragValue::new(&mut d.fade).range(1..=9999).suffix(" dabs"));
-        ui.end_row();
-    }
-    if d.control != Control::Off && !min_label.is_empty() {
-        percent(ui, min_label, &mut d.min, 1.0);
-    }
-    percent(ui, "   Jitter", &mut d.jitter, 1.0);
-}
-
-fn percent(ui: &mut Ui, label: &str, v: &mut f32, max: f32) {
-    ui.label(label);
-    let mut shown = *v * 100.0;
-    ui.spacing_mut().slider_width = 70.0;
-    if ui.add(egui::Slider::new(&mut shown, 0.0..=max * 100.0).suffix("%").max_decimals(0)).changed() {
-        *v = shown / 100.0;
-    }
-    ui.end_row();
-}
-
-fn brush_settings(app: &mut App, ui: &mut Ui) {
-    let grid = |id: &str| egui::Grid::new(id.to_owned()).num_columns(2).spacing([8.0, 5.0]);
-    let tool = app.tool;
-    ui.horizontal(|ui| {
-        let b = app.active_brush_mut();
-        let field = egui::TextEdit::singleline(&mut b.name).desired_width(ui.available_width() - 106.0);
-        ui.add(field);
-        if ui.button("Save as preset").clicked() {
-            let b = app.active_brush().clone();
-            let b = app.library.save_preset(&b);
-            if matches!(app.tool, Tool::Brush | Tool::Pencil | Tool::Line) {
-                app.choose_brush(&b);
-            }
-            app.toast(format!("Saved “{}” under {OWN}", b.name));
-        }
-    });
-    match tool {
-        Tool::Pencil => drop(ui.weak("These are the settings of the pencil. It leaves out all that is soft.")),
-        Tool::Eraser => drop(ui.weak("These are the settings of the eraser.")),
-        Tool::Smudge => drop(ui.weak("These are the settings of the smudge tool.")),
-        Tool::Push => drop(ui.weak("These are the settings of the push tool. Only the size and the flow count.")),
-        _ => {}
-    }
-    let b = app.active_brush_mut();
-    ui.add_space(4.0);
-    theme::title(ui, "Tip");
-    grid("tip").show(ui, |ui| {
-        ui.label("Size");
-        let mut size = b.shape.size;
-        ui.spacing_mut().slider_width = 70.0;
-        let s = egui::Slider::new(&mut size, 1.0..=1000.0).logarithmic(true).suffix(" px").max_decimals(0);
-        if ui.add(s).changed() {
-            b.set_size(size);
-        }
-        ui.end_row();
-        if let Tip::Round { hardness } = &mut b.shape.tip {
-            percent(ui, "Hardness", hardness, 1.0);
-        }
-        percent(ui, "Roundness", &mut b.shape.roundness, 1.0);
-        ui.label("Angle");
-        ui.add(egui::DragValue::new(&mut b.shape.angle).range(-180.0..=180.0).suffix("°"));
-        ui.end_row();
-        percent(ui, "Spacing", &mut b.shape.spacing, 3.0);
-        b.shape.spacing = b.shape.spacing.max(0.01);
-    });
-    ui.add_space(6.0);
-    theme::title(ui, "Paint");
-    grid("paint").show(ui, |ui| {
-        percent(ui, "Opacity", &mut b.opacity, 1.0);
-        percent(ui, "Flow", &mut b.flow, 1.0);
-        percent(ui, "Smoothing", &mut b.smoothing, 1.0);
-    });
-    let mut accumulate = b.buildup == Buildup::Accumulate;
-    if ui.checkbox(&mut accumulate, "Build up within a stroke").changed() {
-        b.buildup = if accumulate { Buildup::Accumulate } else { Buildup::Max };
-    }
-    ui.checkbox(&mut b.antialias, "Smooth edges").on_hover_text("Off gives hard pixel edges");
-    if b.picture.is_some() {
-        ui.checkbox(&mut b.own_colors, "Own colours").on_hover_text("Stamp the drawing as it is instead of tinting it");
-    }
-    ui.checkbox(&mut b.airbrush, "Keep spraying while resting");
-    ui.checkbox(&mut b.wet_edges, "Wet edges");
-    ui.checkbox(&mut b.noise, "Noise");
-    ui.add_space(6.0);
-    theme::title(ui, "Draw and hold (all brushes)");
-    held::settings(&mut app.prefs.hold, ui);
-    let b = app.active_brush_mut();
-    ui.add_space(6.0);
-    theme::title(ui, "Size follows");
-    grid("size").show(ui, |ui| dynamic(ui, "Control", &mut b.dynamics.size, "   Smallest"));
-    theme::title(ui, "Opacity follows");
-    grid("opacity").show(ui, |ui| dynamic(ui, "Control ", &mut b.opacity_dynamics, "   Least"));
-    theme::title(ui, "Flow follows");
-    grid("flow").show(ui, |ui| dynamic(ui, "Control  ", &mut b.flow_dynamics, "   Least"));
-    theme::title(ui, "Angle follows");
-    grid("angle").show(ui, |ui| dynamic(ui, "Control   ", &mut b.dynamics.angle, ""));
-    ui.add_space(6.0);
-    let mut on = b.scatter.is_some();
-    if ui.checkbox(&mut on, "Scatter").changed() {
-        b.scatter = on.then_some(Scatter {
-            amount: Dynamic::OFF.with_jitter(0.5),
-            both_axes: true,
-            count: 1,
-            count_dynamics: Dynamic::OFF,
-        });
-    }
-    if let Some(s) = &mut b.scatter {
-        grid("scatter").show(ui, |ui| {
-            percent(ui, "Distance", &mut s.amount.jitter, 10.0);
-            ui.label("Count");
-            ui.add(egui::Slider::new(&mut s.count, 1..=16));
-            ui.end_row();
-        });
-        ui.checkbox(&mut s.both_axes, "Along the stroke, too");
-    }
-    if let Some(t) = &mut b.texture {
-        ui.add_space(6.0);
-        theme::title(ui, "Texture");
-        grid("texture").show(ui, |ui| {
-            percent(ui, "Depth", &mut t.depth, 1.0);
-            percent(ui, "Scale", &mut t.scale, 4.0);
-            t.scale = t.scale.max(0.01);
-        });
-        ui.checkbox(&mut t.invert, "Invert");
-    }
-    if let Some(d) = &mut b.dual {
-        ui.add_space(6.0);
-        theme::title(ui, "Second tip");
-        grid("dual").show(ui, |ui| {
-            ui.label("Size");
-            ui.add(egui::DragValue::new(&mut d.shape.size).range(1.0..=1000.0).suffix(" px"));
-            ui.end_row();
-            percent(ui, "Spacing", &mut d.shape.spacing, 3.0);
-            d.shape.spacing = d.shape.spacing.max(0.01);
-        });
-    }
-    if matches!(tool, Tool::Eraser | Tool::Smudge | Tool::Push) {
-        return;
-    }
-    ui.add_space(6.0);
-    theme::title(ui, "Colour variation");
-    let mut c = b.color.unwrap_or(ColorDynamics { per_tip: true, ..Default::default() });
-    let same = |a: &ColorDynamics, b: &ColorDynamics| {
-        let list = |c: &ColorDynamics| [c.fg_bg.jitter, c.hue, c.saturation, c.brightness];
-        list(a) == list(b) && a.per_tip == b.per_tip
-    };
-    let before = c;
-    grid("color").show(ui, |ui| {
-        percent(ui, "Hue", &mut c.hue, 1.0);
-        percent(ui, "Saturation", &mut c.saturation, 1.0);
-        percent(ui, "Brightness", &mut c.brightness, 1.0);
-        percent(ui, "To background", &mut c.fg_bg.jitter, 1.0);
-    });
-    ui.checkbox(&mut c.per_tip, "Within a stroke")
-        .on_hover_text("Every mark of the tip gets a colour of its own. Off: each stroke has one");
-    if !same(&c, &before) {
-        b.color = Some(c);
-    }
 }
 
 #[cfg(test)]

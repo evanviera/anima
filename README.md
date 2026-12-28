@@ -212,7 +212,7 @@ The transform tool (`V`) has three ways, in Animate as well. **Free** moves, sca
 
 ### Brushes that vary the colour
 
-*Colour variation* in the brush settings scatters hue, saturation and brightness, or mixes in the background colour, with any brush. *Within a stroke* gives every mark of the tip a colour of its own; without it, each stroke has one.
+*Colour variation* in the brush settings scatters hue, saturation and brightness, or makes the colour purer or greyer, with any brush. It can also go over to the background colour: at random, over the length of the stroke, or with the pressure of the pen. *Within a stroke* gives every mark of the tip a colour of its own; without it, each stroke has one. Pick a colour first: black, white and grey have no hue to vary.
 
 ## Perspective guides
 
@@ -527,7 +527,7 @@ WAV, AIFF, FLAC, MP3, OGG and AAC, also from MP4 and MOV files. The file is stor
 
 ### Photoshop brushes (`.abr`)
 
-Sampled and round tips, with size, spacing, angle, scattering, texture, dual brush, transfer and colour dynamics. Imported sets stay in the brush list.
+Sampled and round tips, with size, spacing, angle, scattering, texture, dual brush, transfer, colour dynamics, pose and paint mode. Bristle and erodible tips get a fixed tip of the same shape. Imported sets stay in the brush list; point at the name of one to see what is different from Photoshop. [How each setting compares](docs/photoshop-brushes.md).
 
 ## For developers
 

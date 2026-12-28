@@ -4,12 +4,15 @@
 //! used since Photoshop 7 (versions 6, 7, 9 and 10): sampled tips (`samp`),
 //! texture patterns (`patt`), full preset settings (`desc`) and folders
 //! (`phry`). Presets map onto [`Brush`] with their dynamics, scattering,
-//! texture, dual brush, colour dynamics and transfer settings intact.
+//! texture, dual brush, colour dynamics, pose and transfer settings intact. See
+//! `docs/photoshop-brushes.md` for how each of them compares.
 //!
 //! The parser never trusts sizes in the file. Whatever it cannot read is
 //! skipped and reported in [`Import::skipped`] instead of failing the import.
 
 use crate::adobe::*;
+use crate::blend::BlendMode;
+use crate::brush::stand_in::{bristles, polygon, worn, Bundle};
 use crate::brush::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,6 +37,9 @@ pub struct Import {
     pub brushes: Vec<Brush>,
     /// Human-readable notes about anything that could not be read.
     pub skipped: Vec<String>,
+    /// The same about brushes that are there, but work in another way than in
+    /// Photoshop.
+    pub differs: Vec<String>,
 }
 
 /// `group` names the brushes' library group, normally the file name.
@@ -206,9 +212,9 @@ fn sections(r: &mut Reader, group: &str, out: &mut Import) -> Res<()> {
     let folder = folders.map(|f| folder_names(&f, group)).unwrap_or_default();
     for (i, item) in presets.iter().flat_map(|p| p.list("Brsh")).enumerate() {
         let Value::Obj(d) = item else { continue };
-        let name = d.text("Nm  ").filter(|n| !n.is_empty()).unwrap_or("Brush").to_string();
+        let name = plain(d.text("Nm  ").filter(|n| !n.is_empty()).unwrap_or("Brush")).to_string();
         let group = folder.get(i).map_or(group, |g| g.as_str());
-        match preset(d, &name, group, &by_id, &patterns, &mut out.skipped) {
+        match preset(d, &name, group, &by_id, &patterns, &mut out.differs) {
             Ok(b) => out.brushes.push(b),
             Err(e) => out.skipped.push(format!("“{name}”: {e}")),
         }
@@ -230,7 +236,7 @@ fn pattern(r: &mut Reader) -> Res<Pattern> {
     }
     let mode = r.u32()?;
     r.take(4)?; // size, repeated below
-    let name = r.unicode()?;
+    let name = plain(&r.unicode()?).to_string();
     let id = r.pascal()?;
     let mut palette = None;
     if mode == 2 {
@@ -283,6 +289,14 @@ fn pattern(r: &mut Reader) -> Res<Pattern> {
     Ok(Pattern { id, name, w, h, data })
 }
 
+/// Names that Photoshop translates look like `$$$/Presets/.../Grain=Fine Grain`.
+fn plain(name: &str) -> &str {
+    match name.strip_prefix("$$$").and_then(|n| n.split_once('=')) {
+        Some((_, name)) => name,
+        None => name,
+    }
+}
+
 /// Folder path for each preset, in preset order.
 fn folder_names(d: &Desc, group: &str) -> Vec<String> {
     let mut path: Vec<&str> = Vec::new();
@@ -290,7 +304,7 @@ fn folder_names(d: &Desc, group: &str) -> Vec<String> {
     for item in d.list("hierarchy") {
         let Value::Obj(o) = item else { continue };
         match o.class.as_str() {
-            "Grup" => path.push(o.text("Nm  ").unwrap_or("Folder")),
+            "Grup" => path.push(plain(o.text("Nm  ").unwrap_or("Folder"))),
             "groupEnd" => {
                 path.pop();
             }
@@ -314,32 +328,108 @@ fn dynamic(d: Option<&Desc>) -> Dynamic {
 /// Blend mode names appear as four-character codes or as long names.
 fn mask_blend(name: &str) -> MaskBlend {
     match name {
-        "Sbtr" | "blendSubtraction" => MaskBlend::Subtract,
-        "Drkn" => MaskBlend::Darken,
-        "Ovrl" => MaskBlend::Overlay,
-        "CDdg" => MaskBlend::ColorDodge,
-        "CBrn" => MaskBlend::ColorBurn,
-        "linearBurn" => MaskBlend::LinearBurn,
-        "hardMix" => MaskBlend::HardMix,
-        "linearHeight" => MaskBlend::LinearHeight,
-        "Hght" | "height" => MaskBlend::Height,
+        "linearHeight" => return MaskBlend::PsLinearHeight,
+        "Hght" | "height" => return MaskBlend::PsHeight,
+        _ => {}
+    }
+    match paint_mode(name) {
+        Some(BlendMode::Subtract) => MaskBlend::Subtract,
+        Some(BlendMode::Darken) => MaskBlend::Darken,
+        Some(BlendMode::Overlay) => MaskBlend::Overlay,
+        Some(BlendMode::ColorDodge) => MaskBlend::ColorDodge,
+        Some(BlendMode::ColorBurn) => MaskBlend::ColorBurn,
+        Some(BlendMode::LinearBurn) => MaskBlend::LinearBurn,
+        Some(BlendMode::HardMix) => MaskBlend::HardMix,
         _ => MaskBlend::Multiply,
     }
 }
 
-fn shape(d: &Desc, tips: &HashMap<&str, &Arc<TipBitmap>>) -> Res<(Shape, bool)> {
-    let mut exact = true;
+/// The paint mode in the options bar. None for one that there is not here.
+fn paint_mode(name: &str) -> Option<BlendMode> {
+    Some(match name {
+        "" | "Nrml" => BlendMode::Normal,
+        "Mltp" => BlendMode::Multiply,
+        "Scrn" => BlendMode::Screen,
+        "Ovrl" => BlendMode::Overlay,
+        "Drkn" => BlendMode::Darken,
+        "Lghn" => BlendMode::Lighten,
+        "CDdg" => BlendMode::ColorDodge,
+        "CBrn" => BlendMode::ColorBurn,
+        "HrdL" => BlendMode::HardLight,
+        "SftL" => BlendMode::SoftLight,
+        "Dfrn" => BlendMode::Difference,
+        "Xclu" => BlendMode::Exclusion,
+        "linearDodge" => BlendMode::Add,
+        "Sbtr" | "blendSubtraction" => BlendMode::Subtract,
+        "linearBurn" => BlendMode::LinearBurn,
+        "vividLight" => BlendMode::VividLight,
+        "linearLight" => BlendMode::LinearLight,
+        "pinLight" => BlendMode::PinLight,
+        "hardMix" => BlendMode::HardMix,
+        "blendDivide" => BlendMode::Divide,
+        "darkerColor" => BlendMode::DarkerColor,
+        "lighterColor" => BlendMode::LighterColor,
+        "H   " => BlendMode::Hue,
+        "Strt" => BlendMode::Saturation,
+        "Clr " => BlendMode::Color,
+        "Lmns" => BlendMode::Luminosity,
+        // Some files have the codes that layers use.
+        _ => return crate::psd::blend_mode(name.as_bytes().try_into().ok()?).filter(|m| *m != BlendMode::PassThrough),
+    })
+}
+
+/// How Photoshop's simulated tips are replaced.
+struct StandIn {
+    what: &'static str,
+    /// They get wider when pressed on, also without shape dynamics.
+    size: Dynamic,
+}
+
+fn shape(d: &Desc, tips: &HashMap<&str, &Arc<TipBitmap>>) -> Res<(Shape, Option<StandIn>)> {
+    let mut stand_in = None;
+    let mut flat = 1.0;
     let size = d.num("Dmtr").unwrap_or(10.0).clamp(0.5, 5000.0);
+    let form = d.num("Shp ").unwrap_or(0.0) as i32;
+    let sampled = |t: TipBitmap| Tip::Sampled(Arc::new(t));
     let tip = match d.class.as_str() {
         "sampledBrush" => {
             let id = d.text("sampledData").unwrap_or_default();
             Tip::Sampled((*tips.get(id).ok_or(DataError("its brush tip is missing from the file"))?).clone())
         }
         "computedBrush" => Tip::Round { hardness: d.percent("Hrdn", 1.0).clamp(0.0, 1.0) },
-        // Simulated bristle and erodible tips: use a round stand-in.
-        "dBrush" | "dTips" => {
-            exact = false;
+        // Bristles: point, blunt, curve, angle and fan, first round, then flat.
+        "dBrush" => {
+            stand_in = Some(StandIn {
+                what: "the simulated bristles are a fixed tip here",
+                size: Dynamic::pressure(if form % 5 == 0 { 0.2 } else { 0.5 }),
+            });
+            let bundle = match form {
+                4 | 9 => Bundle::Fan,
+                0..=3 => Bundle::Round,
+                _ => Bundle::Flat,
+            };
+            // These are the only ones that are not stored as percent.
+            let part = |key: &str, default: f32| d.num(key).unwrap_or(default).clamp(0.0, 1.0);
+            sampled(bristles(bundle, part("Dnst", 0.3), part("thickness", 0.1)))
+        }
+        "dTips" if d.num("dtipsType") == Some(1.0) => {
+            stand_in = Some(StandIn { what: "the airbrush tip does not follow the tilt here", size: Dynamic::OFF });
             Tip::Round { hardness: d.percent("dtipsHardness", 0.8).clamp(0.0, 1.0) }
+        }
+        // Chalks and pencils: point, flat, round, square, triangle or as worn.
+        "dTips" => {
+            let size = if form == 0 { Dynamic::pressure(0.3) } else { Dynamic::OFF };
+            stand_in = Some(StandIn { what: "the tip does not wear off here", size });
+            let grid = d.num("dtipsGridSize").unwrap_or(0.0) as usize;
+            match (worn(grid, d.bytes("dtipsErodibleTipHeightMap")), form) {
+                (Some(t), _) => sampled(t),
+                (None, 3) => sampled(polygon(4)),
+                (None, 4) => sampled(polygon(3)),
+                (None, _) => {
+                    flat = if form == 1 { 0.3 } else { 1.0 };
+                    Tip::Round { hardness: d.percent("dtipsHardness", 0.8).clamp(0.0, 1.0) }
+                }
+            }
         }
         _ => return Err(DataError("unknown tip type")),
     };
@@ -348,12 +438,25 @@ fn shape(d: &Desc, tips: &HashMap<&str, &Arc<TipBitmap>>) -> Res<(Shape, bool)> 
         tip,
         size,
         angle: d.num("Angl").unwrap_or(0.0),
-        roundness: d.percent("Rndn", 1.0).clamp(0.01, 1.0),
+        roundness: d.percent("Rndn", flat).clamp(0.01, 1.0),
         spacing: step(if spacing_on { d.percent("Spcn", 0.25) } else { 0.0 }),
         flip_x: d.flag("flipX"),
         flip_y: d.flag("flipY"),
     };
-    Ok((s, exact))
+    Ok((s, stand_in))
+}
+
+/// The pen as it is to be held, from the panel "Brush Pose".
+fn pose(d: &Desc) -> Pose {
+    let tilt = |key: &str| (d.num(key).unwrap_or(0.0) / 100.0).clamp(-1.0, 1.0);
+    Pose {
+        pressure: d.percent("brushPosePressure", 1.0).clamp(0.0, 1.0),
+        tilt: (tilt("brushPoseTiltX"), tilt("brushPoseTiltY")),
+        rotation: d.num("brushPoseAngle").unwrap_or(0.0).to_radians(),
+        override_pressure: d.flag("overridePosePressure"),
+        override_tilt: (d.flag("overridePoseTiltX"), d.flag("overridePoseTiltY")),
+        override_rotation: d.flag("overridePoseAngle"),
+    }
 }
 
 fn scatter(d: &Desc) -> Option<Scatter> {
@@ -373,13 +476,15 @@ fn preset(
     patterns: &HashMap<String, Arc<Pattern>>,
     notes: &mut Vec<String>,
 ) -> Res<Brush> {
-    let (tip, exact) = shape(d.obj("Brsh").ok_or(DataError("it has no tip"))?, tips)?;
-    if !exact {
-        notes.push(format!("“{name}”: simulated bristle/erodible tip replaced by a round one"));
-    }
+    let (tip, stand_in) = shape(d.obj("Brsh").ok_or(DataError("it has no tip"))?, tips)?;
     let mut b = Brush::new(name, group, tip);
+    if let Some(s) = stand_in {
+        notes.push(format!("“{name}”: {}", s.what));
+        b.dynamics.size = s.size;
+    }
 
-    if d.flag("useTipDynamics") {
+    let tip_dynamics = d.flag("useTipDynamics");
+    if tip_dynamics {
         let mut size = dynamic(d.obj("szVr"));
         size.min = d.percent("minimumDiameter", size.min).clamp(0.0, 1.0);
         let mut roundness = dynamic(d.obj("roundnessDynamics"));
@@ -391,6 +496,9 @@ fn preset(
             flip_x: d.flag("flipX"),
             flip_y: d.flag("flipY"),
         };
+        if d.flag("brushProjection") {
+            notes.push(format!("“{name}”: the tip is not foreshortened when the pen leans"));
+        }
     }
     b.scatter = scatter(d);
 
@@ -420,7 +528,12 @@ fn preset(
         match dual.obj("Brsh").ok_or(DataError("no tip")).and_then(|s| shape(s, tips)) {
             Ok((mut s, _)) => {
                 s.spacing = step(dual.percent("Spcn", s.spacing));
-                b.dual = Some(DualBrush { shape: s, scatter: scatter(dual), mode: mask_blend(dual.choice("BlnM")) });
+                b.dual = Some(DualBrush {
+                    shape: s,
+                    scatter: scatter(dual),
+                    mode: mask_blend(dual.choice("BlnM")),
+                    flip: dual.flag("Flip"),
+                });
             }
             Err(e) => notes.push(format!("“{name}”: dual brush: {e}")),
         }
@@ -443,23 +556,36 @@ fn preset(
     b.noise = d.flag("Nose");
     b.wet_edges = d.flag("Wtdg");
     b.airbrush = d.flag("Rpt ");
+    b.pose = d.flag("useBrushPose").then(|| pose(d));
 
     if let Some(t) = d.obj("toolOptions") {
         b.opacity = t.percent("Opct", 1.0).clamp(0.01, 1.0);
         b.flow = t.percent("flow", 1.0).clamp(0.01, 1.0);
-        if t.flag("smoothing") {
+        match t.get("smoothing") {
             // Stored as 0..=255.
-            b.smoothing = (t.num("smoothingValue").unwrap_or(25.0) / 255.0).clamp(0.0, 1.0);
+            Some(Value::Bool(true)) => b.smoothing = (t.num("smoothingValue").unwrap_or(25.0) / 255.0).clamp(0.0, 1.0),
+            Some(Value::Bool(false)) => b.smoothing = 0.0,
+            _ => {}
         }
-        for (key, slot) in [("szVr", 0), ("opVr", 1)] {
-            // The "always use pressure" buttons of the options bar.
-            let on = t.flag(["usePressureOverridesSize", "usePressureOverridesOpacity"][slot]);
-            let dynm = if on {
-                Dynamic::pressure(dynamic(t.obj(key)).min)
-            } else {
-                continue;
-            };
-            *[&mut b.dynamics.size, &mut b.opacity_dynamics][slot] = dynm;
+        match paint_mode(t.choice("Md  ")) {
+            Some(m) => b.blend = m,
+            None => notes.push(format!("“{name}”: its paint mode is not known here, so it paints normally")),
+        }
+        match t.class.as_str() {
+            "MixB" => notes.push(format!("“{name}”: a mixer brush, which paints without mixing here")),
+            "SmTl" => notes.push(format!("“{name}”: a smudge brush, which paints here")),
+            "PcTl" => b.antialias = false,
+            _ => {}
+        }
+        // The "always use pressure" buttons of the options bar. They take over
+        // from the control that is set, and leave the rest of it as it is.
+        if t.flag("usePressureOverridesSize") {
+            let min = if tip_dynamics { b.dynamics.size.min } else { dynamic(t.obj("szVr")).min };
+            b.dynamics.size = Dynamic { control: Control::Pressure, min, ..b.dynamics.size };
+        }
+        if t.flag("usePressureOverridesOpacity") {
+            let min = if d.flag("usePaintDynamics") { b.opacity_dynamics.min } else { dynamic(t.obj("opVr")).min };
+            b.opacity_dynamics = Dynamic { control: Control::Pressure, min, ..b.opacity_dynamics };
         }
     }
     Ok(finish(b))
@@ -578,6 +704,103 @@ mod tests {
         assert!(b.wet_edges && b.scatter.is_some());
         let Tip::Sampled(t) = &b.shape.tip else { panic!("not sampled") };
         assert_eq!((t.width(), t.height(), t.data()), (4, 2, &[255, 0, 0, 255, 10, 20, 30, 40][..]));
+    }
+
+    fn dynamics(w: &mut W, key: &str, control: u32, jitter: f64, min: f64) {
+        w.key(key).b(b"Objc").head("brVr", 4).key("bVTy").b(b"long").u32(control).key("fStp").b(b"long").u32(40);
+        w.unit("jitter", b"#Prc", jitter).unit("Mnm ", b"#Prc", min);
+    }
+
+    fn choice(w: &mut W, key: &str, v: &str) {
+        w.key(key).b(b"enum").key("BlnM").key(v);
+    }
+
+    /// One preset with a tip of its own and `n` more settings.
+    fn one(tip: &W, n: u32, more: &W) -> Import {
+        let mut desc = W::default();
+        desc.u32(16).head("null", 1).key("Brsh").b(b"VlLs").u32(1).b(b"Objc");
+        desc.head("brushPreset", 2 + n).text("Nm  ", "One").key("Brsh").b(b"Objc").b(&tip.0).b(&more.0);
+        let mut f = W::default();
+        f.u16(6).u16(2).section(b"desc", &desc);
+        import(&f.0, "Pack").unwrap()
+    }
+
+    fn round_tip() -> W {
+        let mut t = W::default();
+        t.head("computedBrush", 2).unit("Dmtr", b"#Pxl", 30.0).unit("Hrdn", b"#Prc", 50.0);
+        t
+    }
+
+    #[test]
+    fn colour_dynamics() {
+        for per_tip in [None, Some(true), Some(false)] {
+            let mut d = W::default();
+            d.flag("useColorDynamics", true);
+            dynamics(&mut d, "clVr", 1, 30.0, 0.0);
+            d.unit("H   ", b"#Prc", 12.0).unit("Strt", b"#Prc", 34.0).unit("Brgh", b"#Prc", 56.0);
+            d.unit("purity", b"#Prc", -20.0);
+            per_tip.iter().for_each(|on| _ = d.flag("colorDynamicsPerTip", *on));
+            let out = one(&round_tip(), 6 + per_tip.is_some() as u32, &d);
+            let c = out.brushes[0].color.unwrap();
+            assert_eq!((c.fg_bg.control, c.fg_bg.fade), (Control::Fade, 40));
+            let got = [c.fg_bg.jitter, c.hue, c.saturation, c.brightness, c.purity];
+            assert!(got.iter().zip([0.3, 0.12, 0.34, 0.56, -0.2]).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}");
+            // Before there was a choice it was always for each mark.
+            assert_eq!(c.per_tip, per_tip.unwrap_or(true));
+        }
+    }
+
+    #[test]
+    fn options_and_pose() {
+        let mut d = W::default();
+        d.flag("useTipDynamics", true).unit("minimumDiameter", b"#Prc", 20.0);
+        dynamics(&mut d, "szVr", 0, 15.0, 0.0);
+        d.flag("useBrushPose", true).flag("overridePosePressure", true).unit("brushPosePressure", b"#Prc", 9.0);
+        d.key("brushPoseTiltX").b(b"long").b(&(-54i32).to_be_bytes());
+        d.key("toolOptions").b(b"Objc").head("PbTl", 3);
+        choice(&mut d, "Md  ", "Mltp");
+        d.flag("smoothing", false).flag("usePressureOverridesSize", true);
+        let b = one(&round_tip(), 8, &d).brushes.remove(0);
+        assert_eq!((b.blend, b.smoothing), (BlendMode::Multiply, 0.0));
+        let size = b.dynamics.size;
+        assert_eq!(size.control, Control::Pressure);
+        assert!((size.min - 0.2).abs() < 1e-6 && (size.jitter - 0.15).abs() < 1e-6, "the rest stays: {size:?}");
+        let p = b.pose.unwrap();
+        assert!(p.override_pressure && !p.override_rotation && p.override_tilt == (false, false));
+        assert!((p.pressure - 0.09).abs() < 1e-6 && (p.tilt.0 + 0.54).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blend_modes_go_by_several_names() {
+        let names = ["$$$/Presets/Patterns/Patterns_pat/FineGrain=Fine Grain", "1 = one", "$$$"].map(plain);
+        assert_eq!(names, ["Fine Grain", "1 = one", "$$$"]);
+        for (name, mode) in [("Sbtr", MaskBlend::Subtract), ("blendSubtraction", MaskBlend::Subtract)] {
+            assert_eq!(mask_blend(name), mode);
+        }
+        assert_eq!((mask_blend("idiv"), mask_blend("CBrn")), (MaskBlend::ColorBurn, MaskBlend::ColorBurn));
+        assert_eq!((mask_blend("linearHeight"), mask_blend("Hght")), (MaskBlend::PsLinearHeight, MaskBlend::PsHeight));
+        assert_eq!((paint_mode("linearDodge"), paint_mode("lddg")), (Some(BlendMode::Add), Some(BlendMode::Add)));
+        assert_eq!((paint_mode("Dslv"), paint_mode("pass"), paint_mode("")), (None, None, Some(BlendMode::Normal)));
+    }
+
+    #[test]
+    fn simulated_tips_get_a_stand_in() {
+        let mut t = W::default();
+        t.head("dBrush", 4).unit("Dmtr", b"#Pxl", 25.0).key("Shp ").b(b"long").u32(6);
+        t.unit("Dnst", b"#Prc", 0.31).unit("thickness", b"#Prc", 0.01);
+        let out = one(&t, 0, &W::default());
+        assert!(matches!(out.brushes[0].shape.tip, Tip::Sampled(_)));
+        assert_eq!((out.differs.len(), out.skipped.len()), (1, 0));
+        assert_eq!(out.brushes[0].dynamics.size.control, Control::Pressure);
+
+        let mut t = W::default();
+        t.head("dTips", 5).unit("Dmtr", b"#Pxl", 25.0).key("Shp ").b(b"long").u32(3);
+        t.key("dtipsType").b(b"long").u32(0).key("dtipsGridSize").b(b"long").u32(2);
+        t.key("dtipsErodibleTipHeightMap").b(b"tdta").u32(16);
+        (0..4).for_each(|_| _ = t.b(&1f32.to_le_bytes()));
+        let out = one(&t, 0, &W::default());
+        let Tip::Sampled(tip) = &out.brushes[0].shape.tip else { panic!("not from its heights") };
+        assert!(tip.data().iter().all(|v| *v == 255), "a whole square");
     }
 
     #[test]

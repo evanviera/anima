@@ -7,6 +7,7 @@
 
 use super::shelf::Shelf;
 use super::stamp::{sample_picture, Placement, Stamp};
+use super::stroke::blended;
 use super::{Brush, StrokeMode, StrokeParams, Tip};
 use crate::geom::IRect;
 use crate::image::{tile_rect, tiles_in, Image, Px, Tile, TileKey, TILE, TILE_LEN};
@@ -217,7 +218,7 @@ impl Direct {
     /// stays on the finger from one dab to the next.
     pub fn smudge(&mut self, base: &Image, brush: &Brush, params: &StrokeParams, place: &Placement, strength: f32) {
         let (at, local) = place.split();
-        let stamp = Shelf::of(&brush.shape.tip, brush.antialias, false).get(&local);
+        let stamp = Shelf::of(&brush.shape.tip, brush.antialias).get(&local);
         // The same area around the middle for all dabs of the stroke.
         let half = reach(brush);
         let area = IRect::new(-half, -half, half, half);
@@ -281,7 +282,10 @@ impl Direct {
                     };
                     if a > 0.0 {
                         let rgb = [s[0] / s[3], s[1] / s[3], s[2] / s[3]];
-                        *d = params.paint_f(*d, rgb, a, mode);
+                        *d = match blended(brush.blend, mode, *d, rgb, a) {
+                            Some(p) => p,
+                            None => params.paint_f(*d, rgb, a, mode),
+                        };
                     }
                 }
             }
