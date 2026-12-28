@@ -2,7 +2,7 @@
 
 use super::{short, Tool};
 use crate::app::App;
-use crate::commands::Cmd;
+use crate::commands::{Cmd, Place as Belongs};
 use crate::dialogs::Dialog;
 use anima_core::film::{still_len, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
 use anima_core::keyed::{Key, Keyed};
@@ -286,7 +286,7 @@ impl App {
                     self.close_source();
                 }
             }
-            _ => return cmd.place() == crate::commands::Place::Draw,
+            _ => return matches!(cmd.place(), Belongs::Draw | Belongs::Animate | Belongs::Paint),
         }
         true
     }

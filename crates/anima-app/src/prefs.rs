@@ -163,6 +163,22 @@ impl Default for Fill {
     }
 }
 
+/// How the wand finds what to select.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wand {
+    pub tolerance: f32,
+    pub contiguous: bool,
+    pub all_layers: bool,
+    pub smooth: bool,
+}
+
+impl Default for Wand {
+    fn default() -> Self {
+        Wand { tolerance: 0.15, contiguous: true, all_layers: false, smooth: true }
+    }
+}
+
 /// Tools that can leave out soft edges, as the pencil always does.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -230,6 +246,7 @@ pub struct Prefs {
     pub onion: Onion,
     pub flip: Flip,
     pub fill: Fill,
+    pub wand: Wand,
     pub gradient: crate::gradients::GradientPrefs,
     pub hard: Hard,
     pub rough: Rough,
@@ -264,6 +281,7 @@ pub struct Prefs {
     pub guides: crate::guides::GuidePrefs,
     pub hold: crate::held::HoldPrefs,
     pub record: crate::record::RecordPrefs,
+    pub dock: crate::dock::DockPrefs,
 }
 
 /// How dark it is outside of the frame until somebody changes that.
@@ -284,6 +302,7 @@ impl Default for Prefs {
             onion: Onion::default(),
             flip: Flip::default(),
             fill: Fill::default(),
+            wand: Default::default(),
             gradient: Default::default(),
             hard: Hard::default(),
             rough: Rough::default(),
@@ -307,6 +326,7 @@ impl Default for Prefs {
             guides: Default::default(),
             hold: Default::default(),
             record: Default::default(),
+            dock: Default::default(),
         }
     }
 }

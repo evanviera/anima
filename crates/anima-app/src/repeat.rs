@@ -1,8 +1,10 @@
 //! Changes to the pixels of drawings that can be done again on another one:
 //! strokes, shapes, fills, transforms and clearing.
 
+use crate::adjust::Retouch;
 use crate::app::{App, Target, Tool};
 use crate::prefs;
+use crate::select::fill_mode;
 use crate::timing::plural;
 use anima_core::brush::Path;
 use anima_core::color::to_u8;
@@ -13,7 +15,7 @@ use anima_core::image::{tile_rect, TILE};
 use anima_core::push::{seen_from, Push, Shove};
 use anima_core::recolor::Recolor;
 use anima_core::regions::{self, Areas, Request};
-use anima_core::transform::{paste, transform};
+use anima_core::transform::{paste, Bend, Change};
 use anima_core::{motion, render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -47,13 +49,20 @@ pub enum Action {
     },
     Transform {
         matrix: Affine,
+        bend: Option<Bend>,
         mask: Option<Arc<Mask>>,
+    },
+    /// One colour all over, or all over the selection.
+    FillAll {
+        back: bool,
     },
     Clear,
     /// Takes the rough lines away.
     ClearRough,
     /// Gives colours other ones.
     Recolor(Arc<Recolor>),
+    /// An adjustment or a filter.
+    Retouch(Arc<Retouch>),
     /// Pushes paint along, on the layer that was the current one.
     Push(Vec<Shove>),
 }
@@ -127,14 +136,15 @@ fn outline(points: &[(f32, f32)]) -> Path {
     Path::line(out)
 }
 
-struct Fill {
-    project: Arc<Project>,
-    shot: usize,
-    layer: usize,
-    options: prefs::Fill,
-    params: StrokeParams,
+/// Finds areas on a layer and paints them.
+pub struct Fill {
+    pub project: Arc<Project>,
+    pub shot: usize,
+    pub layer: usize,
+    pub options: prefs::Fill,
+    pub params: StrokeParams,
     /// Layers count as if they did not move.
-    at_home: bool,
+    pub at_home: bool,
 }
 
 impl Fill {
@@ -152,7 +162,7 @@ impl Fill {
     }
 
     /// The area around a pixel.
-    fn find(&self, frame: u32, image: &Image, x: i32, y: i32) -> Option<Mask> {
+    pub fn find(&self, frame: u32, image: &Image, x: i32, y: i32) -> Option<Mask> {
         let (p, f) = (&self.project, &self.options);
         let shot = &p.shots[self.shot];
         let (back, stage) = self.stage(frame)?;
@@ -292,38 +302,38 @@ impl App {
             }
             Action::Gradient { from, to, erase, inside } => {
                 let params = self.stroke_params(Tool::Gradient, *erase, seed);
-                let (shot, layer, at_home) = (self.cursor.shot, self.cursor.layer, self.canvas.at_home);
                 // It goes on in one piece, whatever the fill tool does.
                 let options = prefs::Fill { contiguous: true, ..self.prefs.fill.clone() };
-                let fill = Fill { project: self.project.clone(), shot, layer, options, params, at_home };
+                let fill = Fill::new(self, options, params);
                 let (g, inside) = (self.prefs.gradient.between(*from, *to), inside.clone());
                 ("Gradient", Box::new(move |at, i| fill.blend(at.1, i, &g, inside.as_ref())))
             }
             Action::Fill { x, y, erase } => {
                 let mut params = self.stroke_params(Tool::Brush, *erase, seed);
                 if !erase {
-                    params.mode = match self.prefs.fill.behind {
-                        _ if self.layer().alpha_lock => StrokeMode::Recolor,
-                        true => StrokeMode::Behind,
-                        false => StrokeMode::Color,
-                    };
+                    params.mode = fill_mode(self.prefs.fill.behind, self.layer().alpha_lock);
                 }
-                let (shot, layer) = (self.cursor.shot, self.cursor.layer);
-                let options = self.prefs.fill.clone();
-                let at_home = self.canvas.at_home;
-                let fill = Fill { project: self.project.clone(), shot, layer, options, params, at_home };
+                let fill = Fill::new(self, self.prefs.fill.clone(), params);
                 let (x, y) = (*x, *y);
                 ("Fill", Box::new(move |at, i| fill.run(at.1, i, x, y)))
             }
-            Action::Transform { matrix, mask } => {
+            Action::Transform { matrix, bend, mask } => {
                 let masks = self.masks(self.selection.is_none().then(|| mask.clone()).flatten());
                 let current = self.cursor.layer;
                 let ways: Vec<_> =
-                    (0..self.shot().layers.len()).map(|i| self.seen_from_layer(matrix, current, i)).collect();
+                    (0..self.shot().layers.len()).map(|i| self.change_on(matrix, bend, current, i)).collect();
                 let go = move |at: Spot, i: &Arc<Image>| {
                     Some(transform_drawing(i, masks.on(at.0).as_deref(), &ways[at.0], sheet))
                 };
                 ("Transform", Box::new(go))
+            }
+            Action::FillAll { back } => {
+                let mut params = self.stroke_params(Tool::Brush, false, seed);
+                let lock = self.layer().alpha_lock;
+                params.mode = if lock { StrokeMode::Recolor } else { StrokeMode::Color };
+                params.color = if *back { self.prefs.bg } else { self.prefs.fg };
+                let all = Mask::full(self.selectable());
+                ("Fill", Box::new(move |_, i| Some(paint_mask(i, &all, &params))))
             }
             Action::Clear => {
                 let masks = self.masks(None);
@@ -340,6 +350,7 @@ impl App {
                 let how = how.clone();
                 ("Replace colours", Box::new(move |at, i| how.image(i, masks.on(at.0).as_deref())))
             }
+            Action::Retouch(how) => how.work(self),
             Action::Push(list) => {
                 let (masks, current) = (self.masks(None), self.cursor.layer);
                 let there = |i| self.between(current, i).map_or_else(|| list.clone(), |m| seen_from(list, &m));
@@ -381,7 +392,11 @@ impl App {
         // there already goes for all selected layers.
         let paints = matches!(
             *action,
-            Action::Stroke { .. } | Action::Shape { .. } | Action::Fill { .. } | Action::Gradient { .. }
+            Action::Stroke { .. }
+                | Action::Shape { .. }
+                | Action::Fill { .. }
+                | Action::FillAll { .. }
+                | Action::Gradient { .. }
         );
         if self.timeline.range.is_none() && (paints || !self.several()) {
             let Some(target) = self.paint_target(false) else { return };
@@ -405,7 +420,8 @@ impl App {
             list.extend(self.seen_on(i).into_iter().flatten().map(|d| (i, d)));
         }
         let n = list.len();
-        match self.change_drawings(label, list, paints, work) {
+        let by_frame = paints || matches!(&*action, Action::Retouch(r) if r.by_frame());
+        match self.change_drawings(label, list, by_frame, work) {
             0 => self.toast("That changes nothing here"),
             _ => self.toast(format!("{label} on {}", plural(n, "drawing"))),
         }
@@ -452,13 +468,13 @@ pub fn stroke_label(mode: StrokeMode) -> &'static str {
 }
 
 /// Moves a whole drawing, or the part of it inside `mask`.
-pub fn transform_drawing(image: &Arc<Image>, mask: Option<&Mask>, m: &Affine, clip: IRect) -> Image {
+pub fn transform_drawing(image: &Arc<Image>, mask: Option<&Mask>, how: &Change, clip: IRect) -> Image {
     match mask {
         Some(mask) => {
             let (lifted, rest) = mask.cut(image);
-            paste(&rest, &transform(&lifted, m, clip))
+            paste(&rest, &how.apply(&lifted, clip))
         }
-        None => transform(image, m, clip),
+        None => how.apply(image, clip),
     }
 }
 

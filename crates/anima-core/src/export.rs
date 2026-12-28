@@ -327,17 +327,39 @@ pub fn read_pixels(path: &Path) -> Result<Vec<Px>, String> {
 pub fn import_picture(path: &Path, canvas: IRect, sheet: IRect) -> Result<Image, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let pic = decode(&std::fs::read(path).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
-    let (cw, ch) = (sheet.width() as u32, sheet.height() as u32);
-    let pic = if pic.width() > cw || pic.height() > ch {
-        pic.resize(cw, ch, image::imageops::FilterType::CatmullRom)
-    } else {
-        pic
-    };
-    let rgba = pic.to_rgba8();
-    let (w, h) = (rgba.width() as i32, rgba.height() as i32);
+    let pic = fitted(pic, sheet.width() as u32, sheet.height() as u32).to_rgba8();
+    let px: Vec<Px> = pic.pixels().map(|p| crate::color::premultiply(p.0)).collect();
+    Ok(centred(pic.width() as i32, pic.height() as i32, &px, canvas))
+}
+
+/// Smaller if it is larger than this.
+fn fitted(pic: image::DynamicImage, w: u32, h: u32) -> image::DynamicImage {
+    match pic.width() > w || pic.height() > h {
+        true => pic.resize(w, h, image::imageops::FilterType::CatmullRom),
+        false => pic,
+    }
+}
+
+fn centred(w: i32, h: i32, px: &[Px], canvas: IRect) -> Image {
     let (x, y) = ((canvas.width() - w) / 2, (canvas.height() - h) / 2);
-    let px: Vec<Px> = rgba.pixels().map(|p| crate::color::premultiply(p.0)).collect();
-    Ok(Image::from_pixels(IRect::new(x, y, x + w, y + h), &px))
+    Image::from_pixels(IRect::new(x, y, x + w, y + h), px)
+}
+
+/// Pixels from elsewhere as a drawing, placed like [`import_picture`] does it.
+pub fn place_picture(w: usize, h: usize, px: Vec<Px>, canvas: IRect, sheet: IRect) -> Image {
+    let Some(pic) = image::RgbaImage::from_raw(w as u32, h as u32, px.into_flattened()) else { return Image::new() };
+    let pic = fitted(pic.into(), sheet.width() as u32, sheet.height() as u32).to_rgba8();
+    let px: Vec<Px> = pic.pixels().map(|p| p.0).collect();
+    centred(pic.width() as i32, pic.height() as i32, &px, canvas)
+}
+
+/// A picture as rows of pixels, not larger than `most` on either side.
+pub fn read_picture(path: &Path, most: u32) -> Result<(usize, usize, Vec<Px>), String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let pic = decode(&std::fs::read(path).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
+    let pic = fitted(pic, most, most).to_rgba8();
+    let px = pic.pixels().map(|p| crate::color::premultiply(p.0)).collect();
+    Ok((pic.width() as usize, pic.height() as usize, px))
 }
 
 /// Imports pictures as one layer, one drawing per file, in natural order.
@@ -382,6 +404,16 @@ mod tests {
     fn programs_are_found_outside_the_path() {
         assert_eq!(find_program(&["anima-no-such-program", "/nowhere/ffmpeg"]), None);
         assert_eq!(find_program(&["/nowhere/ffmpeg", "/usr/bin/true"]), Some("/usr/bin/true"));
+    }
+
+    #[test]
+    fn pasted_pictures_lie_in_the_middle_and_fit() {
+        let (canvas, sheet) = (IRect::from_size(100, 60), IRect::new(-50, -30, 150, 90));
+        let red = |n: usize| vec![[255, 0, 0, 255]; n];
+        let small = place_picture(20, 10, red(200), canvas, sheet);
+        assert_eq!(small.content_bounds(), IRect::new(40, 25, 60, 35));
+        let large = place_picture(400, 120, red(48_000), canvas, sheet);
+        assert_eq!(large.content_bounds(), IRect::new(-50, 0, 150, 60));
     }
 
     #[test]

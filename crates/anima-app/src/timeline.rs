@@ -1,6 +1,7 @@
 //! Shots, layers and drawings over time.
 
 use crate::app::App;
+use crate::canvas::Combine;
 use crate::commands::{self, Cmd};
 use crate::glide::{self, closer, Step, View};
 use crate::keys::in_words;
@@ -128,7 +129,8 @@ impl App {
     /// Layers with a row of their own, from top to bottom.
     pub fn timeline_rows(&self) -> Vec<usize> {
         let s = self.shot();
-        (0..s.layers.len()).rev().filter(|i| s.unfolded(*i)).collect()
+        let around = |i: usize| std::iter::successors(s.parent(i), |i| s.parent(*i));
+        (0..s.layers.len()).rev().filter(|i| around(*i).all(|f| self.is_folder_open(&s.layers[f]))).collect()
     }
 
     pub fn rename_layer(&mut self, idx: usize) {
@@ -1560,9 +1562,13 @@ fn layer_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
         });
     }
     ui.add_space(3.0);
-    let new = commands::icon(app, ui, Cmd::NewLayer, Icon::Plus, 21.0).on_hover_text("Right-click for presets");
-    presets::hint(ui, new.rect);
-    new.context_menu(|ui| presets::menu(app, ui));
+    if app.painting {
+        commands::icon(app, ui, Cmd::NewLayer, Icon::Plus, 21.0);
+    } else {
+        let new = commands::icon(app, ui, Cmd::NewLayer, Icon::Plus, 21.0).on_hover_text("Right-click for presets");
+        presets::hint(ui, new.rect);
+        new.context_menu(|ui| presets::menu(app, ui));
+    }
     commands::icon(app, ui, Cmd::NewFolder, Icon::Folder, 21.0);
     commands::icon(app, ui, Cmd::DeleteLayer, Icon::Trash, 21.0);
 }
@@ -1592,17 +1598,64 @@ fn blend_list(app: &mut App, ui: &mut Ui, idx: usize) {
 }
 
 fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
-    let p = ui.painter_at(area);
-    p.rect_filled(area, 0.0, theme::PANEL);
+    ui.painter_at(area).rect_filled(area, 0.0, theme::PANEL);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    ui.set_clip_rect(area.intersect(ui.clip_rect()));
+    if layer_rows(app, &mut ui, area, &g.rows, area.top() - g.scroll.y) {
+        sounds::headers(app, &mut ui, g, area);
+        sounds::film_headers(app, &mut ui, g, area);
+    }
+}
+
+/// The layers as a panel of their own, for painting.
+pub fn layer_list(app: &mut App, ui: &mut Ui) {
+    let area = ui.available_rect_before_wrap();
+    let bar = area.with_max_y(area.top() + RULER);
+    layer_bar(app, ui, bar);
+    ui.painter().hline(area.x_range(), bar.bottom(), Stroke::new(1.0, theme::LINE));
+    let list = area.with_min_y(bar.bottom() + 1.0);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(list));
+    let mut scroll = egui::ScrollArea::vertical().id_salt("layers").auto_shrink([false, false]);
+    if std::mem::take(&mut app.timeline.reveal_layer) {
+        let row = app.timeline_rows().iter().position(|r| *r == app.cursor.layer);
+        let from = app.dock.scroll;
+        if let Some(y) = row.map(|r| r as f32 * ROW).filter(|y| *y < from || y + ROW > from + list.height()) {
+            let to = if y < from { y } else { y + ROW - list.height() };
+            scroll = scroll.vertical_scroll_offset(to.max(0.0));
+        }
+    }
+    let shown = scroll.show(&mut ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let rows = app.timeline_rows();
+        // Below them there is a little room to drop things.
+        let size = vec2(ui.available_width(), rows.len() as f32 * ROW + 10.0);
+        let (all, below) = ui.allocate_exact_size(size, Sense::click());
+        if matches!(app.timeline.drag, Some(Drag::Layers)) {
+            let y = ui.input(|i| i.pointer.latest_pos()).map_or(list.center().y, |p| p.y);
+            let by = (list.top() + 12.0 - y).max(0.0) - (y - list.bottom() + 12.0).max(0.0);
+            if by != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, by.clamp(-8.0, 8.0)));
+                ui.ctx().request_repaint();
+            }
+        }
+        below.context_menu(|ui| {
+            commands::item(app, ui, Cmd::NewLayer);
+            commands::item(app, ui, Cmd::NewFolder);
+        });
+        layer_rows(app, ui, all.intersect(ui.clip_rect()), &rows, all.top());
+    });
+    app.dock.scroll = shown.state.clamped_offset().y;
+}
+
+/// The rows with the names of the layers, the first of them at `top`. False if
+/// the stack was changed, as what is known about it is out of date then.
+fn layer_rows(app: &mut App, ui: &mut Ui, area: Rect, rows: &[usize], top: f32) -> bool {
     let shot = app.project.shots[app.cursor.shot].clone();
     let picked = app.picked();
     let mods = ui.input(|i| i.modifiers);
-    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    ui.set_clip_rect(area.intersect(ui.clip_rect()));
-    let ui = &mut ui;
 
-    for (row, &idx) in g.rows.iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(area.left(), g.y(row)), vec2(area.width(), ROW));
+    for (row, &idx) in rows.iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(area.left(), top + row as f32 * ROW), vec2(area.width(), ROW));
         if !rect.intersects(area) {
             continue;
         }
@@ -1628,20 +1681,21 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
         }
         r.context_menu(|ui| layer_menu(app, ui, idx));
         if app.shot().layers.len() != shot.layers.len() {
-            return; // the menu changed the stack; the rest is out of date
+            return false;
         }
     }
+    reorder(app, ui, area, rows, top, &shot);
+    true
+}
 
-    sounds::headers(app, ui, g, area);
-    sounds::film_headers(app, ui, g, area);
-
-    // Reordering.
+/// Dragging layers to another place.
+fn reorder(app: &mut App, ui: &mut Ui, area: Rect, rows: &[usize], top: f32, shot: &Shot) {
     let Some(Drag::Layers) = app.timeline.drag else { return };
     let Some(pos) = ui.input(|i| i.pointer.latest_pos()) else { return };
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    let slot = ((pos.y - area.top() + g.scroll.y) / ROW).round().clamp(0.0, g.rows.len() as f32) as usize;
+    let slot = ((pos.y - top) / ROW).round().clamp(0.0, rows.len() as f32) as usize;
     // The gap below row `slot - 1`, counted from the bottom of the stack.
-    let gap = match g.rows.get(slot) {
+    let gap = match rows.get(slot) {
         Some(below) => below + 1,
         None => 0,
     };
@@ -1652,16 +1706,16 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
     let (min, max) = shot.gap_depths(gap);
     let want = ((pos.x - area.left() - 30.0) / 12.0).round().max(0.0) as u8;
     let depth = want.clamp(min, max);
-    let y = area.top() + slot as f32 * ROW - g.scroll.y;
+    let y = top + slot as f32 * ROW;
     let x = area.left() + 24.0 + depth as f32 * 12.0;
     ui.painter().line_segment([pos2(x, y), pos2(area.right(), y)], Stroke::new(2.0, theme::ACCENT));
     ui.painter().circle_stroke(pos2(x, y), 3.0, Stroke::new(2.0, theme::ACCENT));
     if ui.input(|i| i.pointer.any_released()) {
         app.timeline.drag = None;
-        let mut moved = (*shot).clone();
+        let mut moved = shot.clone();
         moved.move_layers(&list, gap, depth);
         let order = |s: &Shot| s.layers.iter().map(|l| (l.id, l.depth)).collect::<Vec<_>>();
-        if order(&moved) != order(&shot) {
+        if order(&moved) != order(shot) {
             let id = shot.layers[app.cursor.layer].id;
             app.edit_shot("Move layer", |s, c| {
                 s.move_layers(&list, gap, depth);
@@ -1723,7 +1777,7 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
         Icon::Fill.paint(&p, square(x + 7.0, 15.0), theme::ACCENT);
         x += 18.0;
     }
-    if l.timing != Timing::Free {
+    if l.timing != Timing::Free && !app.painting {
         let icon = if l.timing == Timing::Locked { Icon::Clock } else { Icon::Link };
         let tip = app.timing_note(idx).unwrap_or_default();
         if button(ui, square(x + 8.0, 18.0), "timing", icon, true, None, &tip) {
@@ -1732,11 +1786,13 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
         x += 20.0;
     }
     if l.folder {
-        let icon = if l.open { Icon::FolderOpen } else { Icon::Folder };
+        let icon = if app.is_folder_open(l) { Icon::FolderOpen } else { Icon::Folder };
         if button(ui, square(x + 9.0, 20.0), "fold", icon, false, Some(theme::TEXT), "Open / close folder") {
-            app.tweak_layer(idx, |l| l.open = !l.open);
+            app.fold(idx);
         }
         x += 23.0;
+    } else if app.painting {
+        x = layer_picture(app, ui, rect, x, idx, l);
     }
 
     let mut right = rect.right() - 13.0;
@@ -1747,12 +1803,14 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
     }
     right -= 20.0;
     if !l.folder {
-        let tip = "Keep this layer on the light table while drawing on others";
-        if button(ui, square(right, 19.0), "light", Icon::Light, l.light_table, None, tip) {
-            let on = !l.light_table;
-            app.along_with(idx).into_iter().for_each(|i| app.tweak_layer(i, |l| l.light_table = on));
+        if !app.painting {
+            let tip = "Keep this layer on the light table while drawing on others";
+            if button(ui, square(right, 19.0), "light", Icon::Light, l.light_table, None, tip) {
+                let on = !l.light_table;
+                app.along_with(idx).into_iter().for_each(|i| app.tweak_layer(i, |l| l.light_table = on));
+            }
+            right -= 20.0;
         }
-        right -= 20.0;
         if button(ui, square(right, 19.0), "alpha", Icon::Alpha, l.alpha_lock, None, "Lock transparency") {
             let (list, on) = (app.along_with(idx), !l.alpha_lock);
             app.edit_shot("Lock transparency", |s, _| list.iter().for_each(|i| s.layer_mut(*i).alpha_lock = on));
@@ -1779,7 +1837,7 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
         note.push(l.blend.label().to_owned());
     }
     // Its group, unless that is the one of the folder.
-    let group = groups::of(&app.project, app.cursor.shot, idx).filter(|g| g.2);
+    let group = groups::of(&app.project, app.cursor.shot, idx).filter(|g| g.2 && !app.painting);
     let font = FontId::proportional(12.0);
     if note.is_empty() && group.is_none() {
         clip.text(name.left_center(), Align2::LEFT_CENTER, &l.name, font, color);
@@ -1798,8 +1856,77 @@ fn header(app: &mut App, ui: &mut Ui, rect: Rect, idx: usize, l: &Layer, r: &Res
     }
 }
 
+/// A small picture of what the layer has at this frame, and of how many
+/// drawings that is one. Returns where the rest of the row begins.
+fn layer_picture(app: &mut App, ui: &mut Ui, rect: Rect, x: f32, idx: usize, l: &Layer) -> f32 {
+    let canvas = app.project.canvas();
+    let h = ROW - 9.0;
+    let w = (h * canvas.width() as f32 / canvas.height().max(1) as f32).clamp(16.0, 46.0);
+    let card = Rect::from_min_size(pos2(x, rect.center().y - h / 2.0 - 0.5), vec2(w, h));
+    let paper = app.project.background.map_or(theme::SUNKEN, |[r, g, b]| Color32::from_rgb(r, g, b));
+    let dim = if app.cursor.layer < app.shot().layers.len() && l.visible { 1.0 } else { 0.4 };
+    let p = ui.painter().clone();
+    p.rect_filled(card, 1.0, paper.gamma_multiply(dim));
+    if let Some(i) = l.resolve(app.cursor.frame) {
+        if let Some((t, _)) = app.thumbs.drawing(&l.instances[i].image, canvas) {
+            p.image(t, card, theme::uv(), Color32::WHITE.gamma_multiply(dim));
+        }
+    }
+    p.rect_stroke(card, 1.0, Stroke::new(1.0, theme::LINE), StrokeKind::Outside);
+    let mods = ui.input(|i| i.modifiers);
+    if mods.command {
+        // As in Photoshop: what is painted becomes the selection.
+        let r = ui.interact(card, Id::unique(("paint of", l.id)), Sense::click());
+        let how = match (mods.shift, mods.alt) {
+            (true, _) => Combine::Add,
+            (_, true) => Combine::Subtract,
+            _ => Combine::Replace,
+        };
+        if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Select what is painted").clicked() {
+            app.select_paint(idx, how);
+        }
+    }
+    let n = l.instances.len();
+    if n > 1 {
+        let text = p.layout_no_wrap(n.to_string(), FontId::proportional(9.5), Color32::WHITE);
+        let size = text.size() + vec2(6.0, 0.0);
+        let chip = Rect::from_min_size(card.max - size + vec2(3.0, 2.0), size);
+        p.rect_filled(chip, 3.0, theme::ACCENT_DIM);
+        p.galley(chip.min + vec2(3.0, 0.0), text, Color32::WHITE);
+        let tip = format!("{n} drawings over time. You paint on the one you see; the others are in Animate.");
+        ui.interact(chip, Id::unique(("count", l.id)), Sense::hover()).on_hover_text(tip);
+    }
+    card.right() + 8.0
+}
+
+/// The same for painting, where there is no time.
+fn paint_layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
+    let folder = app.shot().layers[idx].folder;
+    for c in [Cmd::RenameLayer, Cmd::DuplicateLayer, Cmd::DeleteLayer] {
+        commands::item(app, ui, c);
+    }
+    ui.separator();
+    for c in [Cmd::NewLayer, Cmd::NewFolder, Cmd::GroupLayer] {
+        commands::item(app, ui, c);
+    }
+    if folder && ui.button("Remove folder, keep layers").clicked() {
+        app.edit_shot("Ungroup", |s, _| s.ungroup(idx));
+        ui.close();
+        return;
+    }
+    ui.separator();
+    for c in [Cmd::MergeDown, Cmd::ClipLayer, Cmd::SoloLayer] {
+        commands::item(app, ui, c);
+    }
+    ui.separator();
+    look_menus(app, ui, idx);
+}
+
 fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
     app.make_current(idx);
+    if app.painting {
+        return paint_layer_menu(app, ui, idx);
+    }
     let folder = app.shot().layers[idx].folder;
     if ui.button("Rename").clicked() {
         app.rename_layer(idx);
@@ -1835,6 +1962,10 @@ fn layer_menu(app: &mut App, ui: &mut Ui, idx: usize) {
         ui.separator();
     }
     ui.menu_button("Group", |ui| groups::menu(app, ui, idx));
+    look_menus(app, ui, idx);
+}
+
+fn look_menus(app: &mut App, ui: &mut Ui, idx: usize) {
     ui.menu_button("Blend mode", |ui| blend_list(app, ui, idx));
     ui.menu_button("Colour label", |ui| {
         for (i, (name, color)) in theme::TAG_NAMES.iter().zip(theme::TAGS).enumerate() {

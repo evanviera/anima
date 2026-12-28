@@ -402,7 +402,7 @@ fn between<T>(list: &[T], i: usize, x: f32, at: impl Fn(&T) -> f32) -> f32 {
     x.clamp(low, high.max(low))
 }
 
-fn curves(ui: &mut Ui, rect: Rect, curves: &[Curve; 4]) -> Option<[Curve; 4]> {
+pub fn curves(ui: &mut Ui, rect: Rect, curves: &[Curve; 4]) -> Option<[Curve; 4]> {
     let id = ui.scope_id().with("curves");
     let mut channel: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0);
     let colors = [
@@ -485,7 +485,7 @@ fn curves(ui: &mut Ui, rect: Rect, curves: &[Curve; 4]) -> Option<[Curve; 4]> {
     (new != *curves).then_some(new)
 }
 
-fn gradient(app: &App, ui: &mut Ui, rect: Rect, stops: &Gradient) -> Option<Gradient> {
+pub fn gradient(app: &App, ui: &mut Ui, rect: Rect, stops: &Gradient) -> Option<Gradient> {
     let id = ui.scope_id().with("gradient");
     let strip = Rect::from_min_size(rect.min + vec2(5.0, 2.0), vec2(rect.width() - 12.0, 16.0));
     let color = |c: [f32; 3]| {

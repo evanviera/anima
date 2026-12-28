@@ -11,6 +11,8 @@ mod library;
 mod looks;
 mod values;
 
+pub use values::{curves, gradient};
+
 use crate::app::App;
 use crate::canvas::View;
 use crate::commands::{Cmd, Place};
@@ -415,7 +417,7 @@ impl App {
     /// Tab does not come with the other keys. Whether the nodes have a use for
     /// it: without a group to go to, it does what it does elsewhere.
     pub fn node_tab(&mut self, ctx: &egui::Context, m: egui::Modifiers) -> bool {
-        let here = self.nodes.open && self.nodes.hovered;
+        let here = self.nodes.open && self.nodes.hovered && !self.painting;
         let cmd = Keymap::get(ctx).find_in(Place::Nodes, Key::Tab, m).filter(|_| here);
         let (Some(Cmd::Node(act)), Some(l)) = (cmd, self.graph()) else { return false };
         let group = |n: &Node| n.kind == Kind::Group && self.nodes.selected.contains(&n.id);
@@ -427,7 +429,8 @@ impl App {
     }
 
     pub fn node_keys(&mut self, ctx: &egui::Context) {
-        if !self.nodes.open || !self.nodes.hovered || self.graph().is_none() || ctx.egui_wants_keyboard_input() {
+        let here = self.nodes.open && self.nodes.hovered && !self.painting;
+        if !here || self.graph().is_none() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(self.nodes.area.center());

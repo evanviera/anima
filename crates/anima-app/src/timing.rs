@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::commands::{self, Cmd};
 use crate::dialogs::{buttons, Dialog, Outcome};
+use crate::drawings::PasteTo;
 use crate::prefs::Structure;
 use crate::theme;
 use anima_core::timing::{Amount, Cycle};
@@ -80,7 +81,10 @@ impl App {
     pub fn timing_command(&mut self, cmd: Cmd) {
         let layer = self.cursor.layer;
         match cmd {
-            Cmd::PasteOver => self.paste(true),
+            Cmd::PasteOver => {
+                let ctx = self.files.ctx.clone();
+                self.ask_to_paste(PasteTo::Drawing { over: true }, &ctx);
+            }
             Cmd::CutToLayer | Cmd::CopyToLayer => self.to_new_layer(cmd == Cmd::CutToLayer),
             Cmd::SelectDrawings => {
                 self.select_time(0..u32::MAX);

@@ -1,12 +1,14 @@
 //! Menu bar, tool options, tool strip, colours and brushes.
 
-use crate::app::{App, Form, Tool};
+use crate::app::{App, Form, Mode, Tool};
 use crate::commands::{self, Cmd};
 use crate::dialogs::After;
 use crate::keys::in_words;
 use crate::library::{OWN, PREVIEW};
+use crate::select::{self, Edge};
+use crate::transform_tool::Way;
 use crate::{camera, gradients, guides, held, light_table, menus, motion_tool, palettes, picker, rough, theme};
-use anima_core::brush::{Buildup, Control, Dynamic, Scatter, Tip};
+use anima_core::brush::{Buildup, ColorDynamics, Control, Dynamic, Scatter, Tip};
 use anima_core::color::{hsv_to_rgb, to_u8};
 use anima_core::{Brush, StrokeMode};
 use egui::{vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -22,28 +24,31 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// The switch between drawing and editing.
+/// The switch between animating, painting and editing.
 fn modes(app: &mut App, ui: &mut Ui) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
-        for (name, on, tip) in
-            [("Edit", true, "Cut the film together from the shots"), ("Draw", false, "Draw and animate the shots")]
-        {
-            let (r, b) = ui.allocate_exact_size(vec2(64.0, 22.0), Sense::click());
-            let is = app.film.on == on;
+        for mode in Mode::ALL.into_iter().rev() {
+            let (r, b) = ui.allocate_exact_size(vec2(66.0, 22.0), Sense::click());
+            let is = app.now() == mode;
             let fill = match (is, b.hovered()) {
                 (true, _) => theme::ACCENT,
                 (_, true) => theme::HOVER,
                 _ => theme::RAISED,
             };
             let corner = |on: bool| if on { 5 } else { 0 };
-            let (west, east) = (corner(!on), corner(on));
+            let (west, east) = (corner(mode == Mode::Animate), corner(mode == Mode::Edit));
             let round = egui::CornerRadius { nw: west, sw: west, ne: east, se: east };
             ui.painter().rect_filled(r, round, fill);
             let color = if is { Color32::BLACK } else { theme::TEXT };
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(12.5), color);
-            if b.on_hover_text(Cmd::EditMode.explain(tip, ui.ctx())).clicked() {
-                app.set_editing(on);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, mode.label(), FontId::proportional(12.5), color);
+            let tip = match mode {
+                Mode::Animate => "Draw and animate the shots",
+                Mode::Paint => "Paint on all layers of the shot, with a large canvas and no timeline",
+                Mode::Edit => "Cut the film together from the shots",
+            };
+            if b.on_hover_text(Cmd::Go(mode).explain(tip, ui.ctx())).clicked() {
+                app.go(mode);
             }
         }
         if let Some(news) = app.updates.news() {
@@ -72,18 +77,21 @@ pub fn recent_menu(app: &mut App, ui: &mut Ui) {
 
 pub fn tool_strip(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(5, 6));
-    let (columns, size) = tool_sizes(ui.available_height() - 12.0);
+    let mode = app.now();
+    let tools: Vec<_> = Tool::ALL.into_iter().filter(|t| mode.has(t.0)).collect();
+    let (columns, size) = tool_sizes(ui.available_height() - 12.0, tools.len());
     let width = 10.0 + columns as f32 * (size + 3.0) - 3.0;
     egui::Panel::left("tools").resizable(false).exact_size(width).frame(frame).show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-        for tools in Tool::ALL.chunks(columns) {
+        for tools in tools.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.set_height(size);
                 for (tool, icon) in tools {
                     commands::icon(app, ui, Cmd::Use(*tool), *icon, size);
                 }
             });
-            if columns == 1 && matches!(tools[0].0, Tool::Picker | Tool::Lasso) {
+            let last = if mode.has(Tool::Wand) { Tool::Wand } else { Tool::Lasso };
+            if columns == 1 && (tools[0].0 == Tool::Picker || tools[0].0 == last) {
                 ui.add_space(5.0);
             }
         }
@@ -93,9 +101,9 @@ pub fn tool_strip(app: &mut App, ui: &mut Ui) {
 }
 
 /// In how many columns the tools have room in this height, and how large.
-fn tool_sizes(height: f32) -> (usize, f32) {
+fn tool_sizes(height: f32, tools: usize) -> (usize, f32) {
     let size = |columns: usize| {
-        let rows = Tool::ALL.len().div_ceil(columns) + 1;
+        let rows = tools.div_ceil(columns) + 1;
         ((height - 18.0) / rows as f32 - 3.0).floor().min(32.0)
     };
     match (size(1), size(2)) {
@@ -168,15 +176,29 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
                 Tool::Fill => fill_options(app, ui),
                 Tool::Gradient => gradients::options(app, ui),
                 Tool::Transform => transform_options(app, ui),
-                Tool::Rect | Tool::Lasso => {
+                Tool::Rect | Tool::Lasso | Tool::Wand => {
+                    if app.tool == Tool::Wand {
+                        select::wand_options(app, ui);
+                    }
                     for c in [Cmd::SelectAll, Cmd::Deselect, Cmd::InvertSelection] {
                         if ui.add_enabled(app.can(c), egui::Button::new(c.label())).clicked() {
                             app.run(c, ui.ctx());
                         }
                     }
+                    if app.painting {
+                        ui.add_space(4.0);
+                        for c in [Edge::Feather, Edge::Grow, Edge::Shrink].map(Cmd::Selected) {
+                            if ui.add_enabled(app.can(c), egui::Button::new(c.label())).clicked() {
+                                app.run(c, ui.ctx());
+                            }
+                        }
+                    }
                     ui.add_space(8.0);
                     let key = Cmd::Use(Tool::Transform).key_or_name(ui.ctx());
-                    ui.weak(in_words("Shift adds, Alt subtracts.") + &format!(" {key} moves what is selected."));
+                    ui.weak(match app.tool {
+                        Tool::Wand => in_words("Drag after the click to find more. Shift adds, Alt subtracts."),
+                        _ => in_words("Shift adds, Alt subtracts.") + &format!(" {key} moves what is selected."),
+                    });
                 }
                 Tool::Picker => {
                     let tip = "Click to pick a colour from the picture. Hold Alt to do this from any painting tool.";
@@ -343,7 +365,14 @@ fn fill_options(app: &mut App, ui: &mut Ui) {
 }
 
 fn transform_options(app: &mut App, ui: &mut Ui) {
-    if let Some((mut w, mut h, mut deg)) = app.float_numbers() {
+    let way = app.transform_way;
+    for (w, name, tip) in Way::ALL {
+        if ui.selectable_label(way == w, name).on_hover_text(in_words(tip)).clicked() {
+            app.set_transform_way(w);
+        }
+    }
+    ui.add_space(6.0);
+    if let Some((mut w, mut h, mut deg)) = app.float_numbers().filter(|_| way == Way::Free) {
         let before = (w, h, deg);
         for (label, v, unit) in [("W", &mut w, "%"), ("H", &mut h, "%"), ("Angle", &mut deg, "°")] {
             ui.label(egui::RichText::new(label).color(theme::DIM));
@@ -373,7 +402,11 @@ fn transform_options(app: &mut App, ui: &mut Ui) {
     if ui.add_enabled(on, egui::Button::new("Cancel")).on_hover_text("Esc").clicked() {
         app.cancel_float();
     }
-    ui.weak(in_words("Shift keeps proportions, Alt scales from the middle. Selected drawings are changed together."));
+    ui.weak(in_words(match way {
+        Way::Free => "Shift keeps proportions, Alt scales from the middle. Selected drawings are changed together.",
+        Way::Distort => "Drag a corner or a side. Shift goes straight, Alt moves both sides evenly, as in perspective.",
+        Way::Warp => "Drag anywhere on it, or a point at the edge.",
+    }));
 }
 
 // ---- Colour and brushes ----------------------------------------------------------
@@ -385,26 +418,31 @@ pub fn side_panel(app: &mut App, ui: &mut Ui) {
         |ui| {
             color_picker(app, ui);
             ui.add_space(6.0);
-            let id = egui::Id::unique("brush-tab");
-            let mut settings = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut settings, false, "Brushes");
-                ui.selectable_value(&mut settings, true, "Brush settings");
-            });
-            ui.data_mut(|d| d.insert_temp(id, settings));
-            ui.separator();
-            if settings {
-                egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
-                    brush_settings(app, ui);
-                });
-            } else {
-                brush_list(app, ui);
-            }
+            brushes(app, ui);
         },
     );
 }
 
-fn color_picker(app: &mut App, ui: &mut Ui) {
+/// The list of brushes, and on another page what the current one is like.
+pub fn brushes(app: &mut App, ui: &mut Ui) {
+    let id = egui::Id::unique("brush-tab");
+    let mut settings = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut settings, false, "Brushes");
+        ui.selectable_value(&mut settings, true, "Brush settings");
+    });
+    ui.data_mut(|d| d.insert_temp(id, settings));
+    ui.separator();
+    if settings {
+        egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
+            brush_settings(app, ui);
+        });
+    } else {
+        brush_list(app, ui);
+    }
+}
+
+pub fn color_picker(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width();
     if picker::show(&mut app.prefs.picker, &mut app.hsv, ui) {
         app.prefs.fg = hsv_to_rgb(app.hsv);
@@ -713,15 +751,27 @@ fn brush_settings(app: &mut App, ui: &mut Ui) {
             d.shape.spacing = d.shape.spacing.max(0.01);
         });
     }
-    if let Some(c) = &mut b.color {
-        ui.add_space(6.0);
-        theme::title(ui, "Colour variation");
-        grid("color").show(ui, |ui| {
-            percent(ui, "To background", &mut c.fg_bg.jitter, 1.0);
-            percent(ui, "Hue", &mut c.hue, 1.0);
-            percent(ui, "Saturation", &mut c.saturation, 1.0);
-            percent(ui, "Brightness", &mut c.brightness, 1.0);
-        });
+    if matches!(tool, Tool::Eraser | Tool::Smudge | Tool::Push) {
+        return;
+    }
+    ui.add_space(6.0);
+    theme::title(ui, "Colour variation");
+    let mut c = b.color.unwrap_or(ColorDynamics { per_tip: true, ..Default::default() });
+    let same = |a: &ColorDynamics, b: &ColorDynamics| {
+        let list = |c: &ColorDynamics| [c.fg_bg.jitter, c.hue, c.saturation, c.brightness];
+        list(a) == list(b) && a.per_tip == b.per_tip
+    };
+    let before = c;
+    grid("color").show(ui, |ui| {
+        percent(ui, "Hue", &mut c.hue, 1.0);
+        percent(ui, "Saturation", &mut c.saturation, 1.0);
+        percent(ui, "Brightness", &mut c.brightness, 1.0);
+        percent(ui, "To background", &mut c.fg_bg.jitter, 1.0);
+    });
+    ui.checkbox(&mut c.per_tip, "Within a stroke")
+        .on_hover_text("Every mark of the tip gets a colour of its own. Off: each stroke has one");
+    if !same(&c, &before) {
+        b.color = Some(c);
     }
 }
 
@@ -730,10 +780,11 @@ mod tests {
     #[test]
     fn the_tools_fit_into_any_window() {
         use super::*;
-        assert_eq!(tool_sizes(700.0), (1, 32.0));
+        let all = Tool::ALL.iter().filter(|t| Mode::Animate.has(t.0)).count();
+        assert_eq!(tool_sizes(700.0, all), (1, 32.0));
         for height in 218..900 {
-            let (columns, size) = tool_sizes(height as f32);
-            let rows = Tool::ALL.len().div_ceil(columns) as f32 + 1.0;
+            let (columns, size) = tool_sizes(height as f32, all);
+            let rows = all.div_ceil(columns) as f32 + 1.0;
             assert!(rows * (size + 3.0) + 18.0 <= height as f32, "{height}: {columns} columns of {size}");
         }
     }

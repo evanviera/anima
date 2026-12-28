@@ -4,11 +4,11 @@ use crate::app::{App, Prepare, Target, Tool};
 use crate::repeat::{transform_drawing, Action};
 use crate::theme;
 use anima_core::geom::Affine;
-use anima_core::transform::{paste, transform};
+use anima_core::transform::{paste, Bend, Change, Point, Shape as Form, ENDS};
 use anima_core::{IRect, Image, Mask};
 use egui::{pos2, vec2, Color32, CursorIcon, Pos2, Rect, Shape, Stroke, Vec2};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,7 +47,59 @@ impl Piece {
     fn matrix(&self, m: &Affine) -> Affine {
         self.ways.map_or(*m, |(there, back)| there.then(m).then(&back))
     }
+
+    fn change(&self, m: &Affine, bend: &Option<Bend>) -> Change {
+        let (there, then) = self.ways.map_or((Affine::IDENTITY, *m), |(there, back)| (there, m.then(&back)));
+        Change { there, bend: bend.clone(), then }
+    }
 }
+
+/// What the handles of the box do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Way {
+    /// Move, scale and turn it.
+    #[default]
+    Free,
+    /// Pull each corner on its own.
+    Distort,
+    /// Bend it like a sheet of rubber.
+    Warp,
+}
+
+impl Way {
+    pub const ALL: [(Way, &'static str, &'static str); 3] = [
+        (Way::Free, "Free", "Move, scale and turn it"),
+        (Way::Distort, "Distort", "Pull each corner on its own. Hold Ctrl with Free for the same"),
+        (Way::Warp, "Warp", "Bend it like a sheet of rubber: drag anywhere on it"),
+    ];
+}
+
+/// What was taken hold of while transforming.
+#[derive(Clone)]
+pub struct Hold {
+    how: How,
+    /// Where, on the layer.
+    at: Point,
+    /// The shape it had then.
+    shape: Form,
+}
+
+#[derive(Clone, Copy)]
+enum How {
+    /// The box as a whole.
+    Whole(Grab),
+    /// Corners of the shape, one or two.
+    Corners([bool; 4]),
+    /// A point of the sheet.
+    Pin(usize),
+    /// Anywhere on it.
+    Skin(f32, f32),
+    Nothing,
+}
+
+/// The points of a sheet that can be seen. The four in the middle go along when
+/// it is dragged there.
+const PINS: [usize; 12] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4];
 
 /// Lifted pixels, from all selected layers. They move together.
 pub struct Float {
@@ -56,6 +108,8 @@ pub struct Float {
     /// From bottom to top.
     pieces: Vec<Piece>,
     rig: Rig,
+    /// What happens to it before it goes where the box is.
+    bend: Option<Bend>,
     clip: IRect,
     /// False until something was moved: applying then does nothing.
     pub touched: bool,
@@ -288,21 +342,212 @@ fn middle(r: &IRect) -> (f32, f32) {
     ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
 }
 
+/// Corners of the shape that go with one of the [`HANDLES`].
+fn corners_of(h: (f32, f32)) -> [bool; 4] {
+    [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .map(|c: (f32, f32)| (h.0 == 0.0 || h.0 == c.0) && (h.1 == 0.0 || h.1 == c.1))
+}
+
 impl Float {
-    pub fn grab(&self, screen: Pos2, at: (f32, f32), view: &Affine) -> Grab {
-        self.rig.grab(screen, at, view)
+    /// The shape of the box as it is now.
+    fn shape(&self, way: Way) -> Form {
+        let now = self.bend.as_ref().map_or_else(|| Form::plain(&self.rig.bounds), |b| b.to.clone());
+        match way {
+            Way::Warp => Form::Sheet(now.sheet()),
+            _ => now,
+        }
     }
 
-    pub fn cursor(&self, p: Pos2, view: &Affine) -> CursorIcon {
-        self.rig.cursor(p, view)
+    pub fn is_bent(&self) -> bool {
+        self.bend.is_some()
     }
 
-    pub fn paint(&self, painter: &egui::Painter, view: &Affine) {
-        self.rig.paint(painter, view);
+    /// The box goes around what is there now.
+    fn frame_again(&mut self) {
+        let Some(b) = &self.bend else { return };
+        let mut rig = Rig::new(b.to.bounds());
+        rig.place = Placement { pos: self.rig.matrix().apply(rig.pivot.0, rig.pivot.1), ..self.rig.place };
+        self.rig = rig;
     }
 
-    pub fn drag(&mut self, g: &Grab, at: (f32, f32), shift: bool, alt: bool) {
-        self.set(self.rig.dragged(g, at, shift, alt));
+    /// The handles of a shape on screen, and which corners they move.
+    fn ends(&self, view: &Affine) -> [(Pos2, [bool; 4]); 8] {
+        let (c, m) = (self.shape(Way::Distort).corners(), self.rig.matrix().then(view));
+        HANDLES.map(|h| {
+            let which = corners_of(h);
+            let n = which.iter().filter(|w| **w).count() as f32;
+            let sum = c.iter().zip(which).filter(|c| c.1).fold((0.0, 0.0), |s, (p, _)| (s.0 + p.0, s.1 + p.1));
+            let p = m.apply(sum.0 / n, sum.1 / n);
+            (pos2(p.0, p.1), which)
+        })
+    }
+
+    fn how(&self, screen: Pos2, view: &Affine, way: Way) -> How {
+        let near = |p: Pos2, by: f32| p.distance(screen) < by;
+        let back = self.rig.matrix().then(view).invert().map(|m| m.apply(screen.x, screen.y));
+        let shape = self.shape(way);
+        let on = back.and_then(|p| shape.find(p));
+        match way {
+            Way::Free => How::Nothing,
+            Way::Distort => {
+                let reach = if on.is_some() { 9.0 } else { 12.0 };
+                let end = self.ends(view).into_iter().filter(|e| near(e.0, reach));
+                let end = end.min_by(|a, b| a.0.distance(screen).total_cmp(&b.0.distance(screen)));
+                end.map_or(How::Nothing, |e| How::Corners(e.1))
+            }
+            Way::Warp => {
+                let (Form::Sheet(p), m) = (&shape, self.rig.matrix().then(view)) else { return How::Nothing };
+                let place = |i: usize| {
+                    let p = m.apply(p[i].0, p[i].1);
+                    pos2(p.0, p.1)
+                };
+                let pin = PINS.into_iter().filter(|i| near(place(*i), 9.0));
+                match pin.min_by(|a, b| place(*a).distance(screen).total_cmp(&place(*b).distance(screen))) {
+                    Some(i) => How::Pin(i),
+                    None => on.map_or(How::Nothing, |(u, v)| How::Skin(u, v)),
+                }
+            }
+        }
+    }
+
+    /// Whether a corner or a side can be pulled away here.
+    pub fn has_end_at(&self, screen: Pos2, view: &Affine) -> bool {
+        matches!(self.how(screen, view, Way::Distort), How::Corners(_))
+    }
+
+    pub fn grab(&self, screen: Pos2, at: Point, view: &Affine, way: Way) -> Hold {
+        let shape = self.shape(way);
+        let whole = || How::Whole(self.rig.grab(screen, at, view));
+        let how = match self.how(screen, view, way) {
+            // The handles of the box are not there, but it can still be moved
+            // and turned.
+            How::Nothing if way == Way::Distort => {
+                let part = if self.is_on_shape(screen, view) { Part::Move } else { Part::Rotate };
+                How::Whole(Grab { part, start: self.rig.place, at, off: (0.0, 0.0) })
+            }
+            How::Nothing if way == Way::Free => whole(),
+            how => how,
+        };
+        Hold { how, at, shape }
+    }
+
+    fn is_on_shape(&self, screen: Pos2, view: &Affine) -> bool {
+        let back = self.rig.matrix().then(view).invert().map(|m| m.apply(screen.x, screen.y));
+        back.is_some_and(|p| self.shape(Way::Distort).find(p).is_some())
+    }
+
+    pub fn cursor(&self, p: Pos2, view: &Affine, way: Way) -> CursorIcon {
+        match (self.how(p, view, way), way) {
+            (How::Whole(_), _) | (How::Nothing, Way::Free) => self.rig.cursor(p, view),
+            (How::Nothing, Way::Distort) if self.is_on_shape(p, view) => CursorIcon::Move,
+            (How::Nothing, Way::Distort) => CursorIcon::Alias,
+            (How::Nothing, Way::Warp) => CursorIcon::Default,
+            (How::Skin(..), _) => CursorIcon::Grab,
+            (How::Corners(_) | How::Pin(_), _) => CursorIcon::Crosshair,
+        }
+    }
+
+    pub fn paint(&self, painter: &egui::Painter, view: &Affine, way: Way) {
+        if way == Way::Free {
+            return self.rig.paint(painter, view);
+        }
+        let m = self.rig.matrix().then(view);
+        let on = |p: Point| {
+            let p = m.apply(p.0, p.1);
+            pos2(p.0, p.1)
+        };
+        let lines = |points: Vec<Pos2>, wide: f32, color: Color32| {
+            painter.add(Shape::line(points.clone(), Stroke::new(wide + 1.0, Color32::from_black_alpha(90))));
+            painter.add(Shape::line(points, Stroke::new(wide, color)));
+        };
+        let square = |at: Pos2| {
+            let r = Rect::from_center_size(at, Vec2::splat(8.0));
+            painter.rect(r, 1.5, Color32::WHITE, Stroke::new(1.0, theme::ACCENT_DIM), egui::StrokeKind::Outside);
+        };
+        let shape = self.shape(way);
+        let Form::Sheet(p) = &shape else {
+            let mut c = shape.corners().map(on).to_vec();
+            c.push(c[0]);
+            lines(c, 1.0, theme::ACCENT);
+            return self.ends(view).iter().for_each(|e| square(e.0));
+        };
+        for i in 0..4 {
+            let t = i as f32 / 3.0;
+            let color = if i % 3 == 0 { theme::ACCENT } else { theme::ACCENT.gamma_multiply(0.55) };
+            let along = |f: &dyn Fn(f32) -> Point| (0..=32).map(|k| on(f(k as f32 / 32.0))).collect::<Vec<_>>();
+            lines(along(&|k| shape.at(k, t)), 1.0, color);
+            lines(along(&|k| shape.at(t, k)), 1.0, color);
+        }
+        for i in PINS.into_iter().filter(|i| !ENDS.contains(i)) {
+            let (x, y) = (i % 4, i / 4);
+            // The corner that it belongs to.
+            let end = (y / 2 * 3) * 4 + x / 2 * 3;
+            painter.line_segment([on(p[end]), on(p[i])], Stroke::new(1.0, Color32::from_white_alpha(150)));
+            painter.circle(on(p[i]), 4.0, Color32::WHITE, Stroke::new(1.0, theme::ACCENT_DIM));
+        }
+        ENDS.iter().for_each(|i| square(on(p[*i])));
+    }
+
+    pub fn drag(&mut self, h: &Hold, at: Point, shift: bool, alt: bool) {
+        if let How::Whole(g) = &h.how {
+            return self.set(self.rig.dragged(g, at, shift, alt));
+        }
+        let Some(back) = self.rig.matrix().invert() else { return };
+        let (a, b) = (back.apply(h.at.0, h.at.1), back.apply(at.0, at.1));
+        let mut d = (b.0 - a.0, b.1 - a.1);
+        if shift {
+            // Straight along one side.
+            match d.0.abs() > d.1.abs() {
+                true => d.1 = 0.0,
+                false => d.0 = 0.0,
+            }
+        }
+        let add = |p: Point, k: f32| (p.0 + d.0 * k, p.1 + d.1 * k);
+        let new = match (h.how, &h.shape) {
+            (How::Corners(which), shape) => {
+                let mut c = shape.corners();
+                (0..4).filter(|i| which[*i]).for_each(|i| c[i] = add(c[i], 1.0));
+                if let (true, Some(i)) =
+                    (alt && which.iter().filter(|w| **w).count() == 1, which.iter().position(|w| *w))
+                {
+                    // Even on both sides, as something that is looked at from
+                    // the middle.
+                    let (side, other) =
+                        if d.0.abs() > d.1.abs() { ([1, 0, 3, 2], (-d.0, d.1)) } else { ([3, 2, 1, 0], (d.0, -d.1)) };
+                    let j = side[i];
+                    c[j] = (c[j].0 + other.0, c[j].1 + other.1);
+                }
+                shape.with_corners(c)
+            }
+            (How::Pin(i), Form::Sheet(p)) => {
+                let mut p = *p;
+                p[i] = add(p[i], 1.0);
+                if ENDS.contains(&i) {
+                    // What is right next to a corner goes along.
+                    let (x, y) = if i % 4 == 0 { (i + 1, 1) } else { (i - 1, -1) };
+                    let down: isize = if i < 4 { 4 } else { -4 };
+                    let next = [x as isize, i as isize + down, i as isize + down + y];
+                    next.iter().for_each(|n| p[*n as usize] = add(p[*n as usize], 1.0));
+                }
+                Some(Form::Sheet(p))
+            }
+            (How::Skin(u, v), Form::Sheet(p)) => {
+                // Each point as much as it counts here, so that this place
+                // ends up right under the pen.
+                let one = |t: f32| [(1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3)];
+                let (a, b) = (one(u.clamp(0.0, 1.0)), one(v.clamp(0.0, 1.0)));
+                let count = |i: usize| a[i % 4] * b[i / 4];
+                let all: f32 = (0..16).map(|i| count(i).powi(2)).sum();
+                Some(Form::Sheet(std::array::from_fn(|i| add(p[i], count(i) / all))))
+            }
+            _ => None,
+        };
+        let Some(to) = new else { return };
+        let from = self.bend.as_ref().map_or(self.rig.bounds, |b| b.from);
+        if self.bend.as_ref().is_none_or(|b| b.to != to) && (d != (0.0, 0.0) || self.bend.is_some()) {
+            self.bend = Some(Bend { from, to });
+            (self.touched, self.loose) = (true, true);
+        }
     }
 
     fn set(&mut self, place: Placement) {
@@ -314,15 +559,25 @@ impl Float {
     }
 
     /// Works out what the drawings look like now.
-    pub fn settle(&mut self) {
+    /// Returns the tiles that are not needed any more.
+    pub fn settle(&mut self) -> Vec<u64> {
         if !std::mem::take(&mut self.loose) {
-            return;
+            return Vec::new();
         }
-        let (m, clip) = (self.rig.matrix(), self.clip);
+        let old = |p: &Piece| p.composed.tiles().map(|(_, t)| t.id()).collect::<Vec<_>>();
+        let old: Vec<u64> = self.pieces.iter().flat_map(old).collect();
+        let (m, clip, bend) = (self.rig.matrix(), self.clip, &self.bend);
         self.pieces.par_iter_mut().for_each(|p| {
-            p.preview = Arc::new(transform(&p.lifted, &p.matrix(&m), clip));
+            p.preview = Arc::new(p.change(&m, bend).apply(&p.lifted, clip));
             p.composed = Arc::new(paste(&p.rest, &p.preview));
         });
+        let kept: HashSet<u64> = self
+            .pieces
+            .iter()
+            .flat_map(|p| [&p.composed, &p.target.image])
+            .flat_map(|i| i.tiles().map(|(_, t)| t.id()))
+            .collect();
+        old.into_iter().filter(|t| !kept.contains(t)).collect()
     }
 
     /// Which layers look different while this is going on, and how.
@@ -333,7 +588,8 @@ impl Float {
     /// For a layer with a piece that is not in place: the rest of the drawing,
     /// what was lifted, and where it belongs.
     pub fn loose_on(&self, layer: usize) -> Option<(&Arc<Image>, &Arc<Image>, Affine)> {
-        let piece = self.pieces.iter().find(|p| self.loose && p.target.layer == layer)?;
+        // The graphics card only knows how to move things.
+        let piece = self.pieces.iter().find(|p| self.loose && self.bend.is_none() && p.target.layer == layer)?;
         Some((&piece.rest, &piece.lifted, piece.matrix(&self.rig.matrix())))
     }
 
@@ -380,6 +636,7 @@ impl App {
             of,
             pieces,
             rig: Rig::new(bounds),
+            bend: None,
             clip: self.project.sheet(),
             touched: pasted,
             loose: pasted,
@@ -477,6 +734,7 @@ impl App {
     pub fn commit_float(&mut self) {
         let Some(mut f) = self.canvas.float.take().filter(|f| f.touched) else { return };
         f.settle();
+        self.transform_way = Way::Free;
         let (matrix, reach) = (f.rig.matrix(), if f.pasted { Reach::One } else { self.reach() });
         if reach == Reach::One {
             self.edit_shot(if f.pasted { "Paste" } else { "Transform" }, |s, _| {
@@ -495,7 +753,7 @@ impl App {
                 .collect();
             let keep = self.timeline.range.clone();
             let (masks, clip, current) = (self.masks(f.selection.clone()), f.clip, self.cursor.layer);
-            let ways: Vec<Affine> = chosen.iter().map(|(i, _)| self.seen_from_layer(&matrix, current, *i)).collect();
+            let ways: Vec<_> = chosen.iter().map(|(i, _)| self.change_on(&matrix, &f.bend, current, *i)).collect();
             self.edit_shot("Transform drawings", |s, _| {
                 // Drawings that are used twice stay the same drawing.
                 for ((i, r), way) in chosen.into_iter().zip(ways) {
@@ -512,14 +770,18 @@ impl App {
             self.timeline.range = keep;
         }
         if !f.pasted {
-            self.last_action = Some(Arc::new(Action::Transform { matrix, mask: f.selection }));
+            self.last_action = Some(Arc::new(Action::Transform { matrix, bend: f.bend, mask: f.selection }));
             self.selection = None;
         }
     }
 
     /// Puts lifted pixels back. False if there were none.
     pub fn cancel_float(&mut self) -> bool {
-        self.canvas.float.take().is_some_and(|f| f.touched)
+        let touched = self.canvas.float.take().is_some_and(|f| f.touched);
+        if touched {
+            self.transform_way = Way::Free;
+        }
+        touched
     }
 
     /// Deletes the lifted pixels.
@@ -527,6 +789,21 @@ impl App {
         if let Some(f) = self.canvas.float.take() {
             if !f.pasted {
                 self.edit_shot(label, |s, _| f.pieces.iter().for_each(|p| p.target.put(s, p.rest.clone())));
+            }
+        }
+    }
+
+    /// Lets the handles do something else.
+    pub fn set_transform_way(&mut self, way: Way) {
+        self.transform_way = way;
+        if let Some(f) = &mut self.canvas.float {
+            match way {
+                Way::Free => f.frame_again(),
+                Way::Distort => {}
+                Way::Warp => {
+                    let sheet = f.shape(way);
+                    f.bend.iter_mut().for_each(|b| b.to = sheet.clone());
+                }
             }
         }
     }
@@ -578,6 +855,7 @@ mod tests {
             of: Vec::new(),
             pieces: vec![piece(0), piece(2)],
             rig: Rig::new(r),
+            bend: None,
             clip: IRect::from_size(400, 400),
             touched: false,
             loose: false,
@@ -586,12 +864,63 @@ mod tests {
         }
     }
 
+    fn part(h: &Hold) -> Option<Part> {
+        match h.how {
+            How::Whole(g) => Some(g.part),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_corner_can_be_pulled_away_alone() {
+        let mut f = float();
+        let view = Affine::IDENTITY;
+        let g = f.grab(pos2(140.0, 120.0), (140.0, 120.0), &view, Way::Distort);
+        assert!(matches!(g.how, How::Corners([false, false, true, false])));
+        assert!(f.has_end_at(pos2(140.0, 120.0), &view) && !f.has_end_at(pos2(120.0, 111.0), &view));
+        f.drag(&g, (180.0, 160.0), false, false);
+        f.settle();
+        assert_eq!(f.shape(Way::Distort).corners(), [(100.0, 100.0), (140.0, 100.0), (180.0, 160.0), (100.0, 120.0)]);
+        assert!(f.pieces[0].preview.get(170, 150)[3] == 255 && f.pieces[0].preview.get(110, 118)[3] > 200);
+        // Not past the others.
+        f.drag(&g, (90.0, 90.0), false, false);
+        assert_eq!(f.shape(Way::Distort).corners()[2], (180.0, 160.0));
+        // Then the box is around all of it, and nothing moves.
+        let before = f.pieces[0].preview.clone();
+        f.frame_again();
+        assert_eq!((f.rig.bounds, f.rig.place.scale), (IRect::new(100, 100, 180, 160), (1.0, 1.0)));
+        let g = f.grab(pos2(140.0, 125.0), (140.0, 125.0), &view, Way::Free);
+        f.drag(&g, (150.0, 125.0), false, false);
+        f.settle();
+        assert_eq!(f.pieces[0].preview.get(180, 150), before.get(170, 150));
+    }
+
+    #[test]
+    fn a_sheet_comes_along_with_the_pen() {
+        let mut f = float();
+        let view = Affine::IDENTITY;
+        let g = f.grab(pos2(120.0, 110.0), (120.0, 110.0), &view, Way::Warp);
+        assert!(matches!(g.how, How::Skin(..)));
+        f.drag(&g, (120.0, 125.0), false, false);
+        let on = f.shape(Way::Warp).at(0.5, 0.5);
+        assert!((on.0 - 120.0).abs() < 1e-2 && (on.1 - 125.0).abs() < 1e-2, "{on:?}");
+        // A corner takes its neighbours along.
+        let c = f.shape(Way::Warp).corners()[0];
+        let g = f.grab(pos2(c.0, c.1), c, &view, Way::Warp);
+        assert!(matches!(g.how, How::Pin(0)));
+        let Form::Sheet(old) = g.shape.clone() else { panic!() };
+        f.drag(&g, (c.0 - 20.0, c.1), false, false);
+        let Form::Sheet(new) = f.shape(Way::Warp) else { panic!() };
+        let moved: Vec<usize> = (0..16).filter(|i| (new[*i].0 - old[*i].0).abs() > 1.0).collect();
+        assert_eq!(moved, [0, 1, 4, 5]);
+    }
+
     #[test]
     fn scaling_keeps_the_opposite_corner() {
         let mut f = float();
         let view = Affine::IDENTITY;
-        let g = f.grab(pos2(140.0, 120.0), (140.0, 120.0), &view);
-        assert!(g.part == Part::Scale(1.0, 1.0));
+        let g = f.grab(pos2(140.0, 120.0), (140.0, 120.0), &view, Way::Free);
+        assert!(part(&g) == Some(Part::Scale(1.0, 1.0)));
         f.drag(&g, (180.0, 160.0), false, false);
         f.settle();
         assert_eq!(f.rig.place.scale, (2.0, 3.0));
@@ -609,15 +938,15 @@ mod tests {
     fn moving_and_rotating() {
         let mut f = float();
         let view = Affine::IDENTITY;
-        let g = f.grab(pos2(110.0, 110.0), (110.0, 110.0), &view);
-        assert!(g.part == Part::Move);
+        let g = f.grab(pos2(110.0, 110.0), (110.0, 110.0), &view, Way::Free);
+        assert!(part(&g) == Some(Part::Move));
         f.drag(&g, (115.3, 90.0), false, false);
         f.settle();
         for (layer, image) in f.live() {
             assert_eq!(image.content_bounds(), IRect::new(105, 80, 145, 100), "{layer}");
         }
-        let g = f.grab(pos2(225.0, 90.0), (225.0, 90.0), &view);
-        assert!(g.part == Part::Rotate);
+        let g = f.grab(pos2(225.0, 90.0), (225.0, 90.0), &view, Way::Free);
+        assert!(part(&g) == Some(Part::Rotate));
         f.drag(&g, (125.0, 190.0), true, false);
         f.settle();
         assert_eq!(f.pieces[1].composed.content_bounds(), IRect::new(115, 70, 135, 110));

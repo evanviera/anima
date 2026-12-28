@@ -45,6 +45,26 @@ fn key_signs(ctx: &egui::Context) {
     ctx.add_font(FontInsert::new("Key signs", egui::FontData::from_owned(data), families));
 }
 
+/// Around the pointer: the colour that would be picked, and below it the one
+/// from before.
+pub fn color_ring(p: &egui::Painter, at: egui::Pos2, new: [u8; 3], old: [f32; 3]) {
+    let half = |from: f32| -> Vec<egui::Pos2> {
+        let turn = |i: usize| egui::Vec2::angled(from + i as f32 / 40.0 * std::f32::consts::PI);
+        (0..=40).map(|i| at + turn(i) * 34.0).collect()
+    };
+    let old = old.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+    p.circle_stroke(at, 34.0, egui::Stroke::new(17.0, Color32::from_gray(128)));
+    for (from, c) in [(std::f32::consts::PI, new), (0.0, old)] {
+        p.add(egui::Shape::line(half(from), egui::Stroke::new(12.0, Color32::from_rgb(c[0], c[1], c[2]))));
+    }
+}
+
+/// A point on the canvas that can be moved: seen on anything.
+pub fn handle(p: &egui::Painter, at: egui::Pos2) {
+    p.circle(at, 5.0, Color32::from_black_alpha(90), egui::Stroke::new(3.0, Color32::from_black_alpha(150)));
+    p.circle_stroke(at, 5.0, egui::Stroke::new(1.5, Color32::WHITE));
+}
+
 pub fn apply(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     key_signs(ctx);
@@ -123,6 +143,7 @@ pub enum Icon {
     Picker,
     Rect,
     Lasso,
+    Wand,
     Move,
     Pegs,
     Hand,
@@ -180,6 +201,12 @@ pub enum Icon {
     Triangle,
     Push,
     Guide,
+    Palette,
+    Layers,
+    Picture,
+    /// Out of the way, and back again.
+    Away,
+    Back,
 }
 
 impl Icon {
@@ -224,6 +251,11 @@ impl Icon {
             Icon::Graph => "M 4.5 18.5 C 13 18.5 11 5.5 19.5 5.5 O 3.5 18.5 1.6 O 20.5 5.5 1.6",
             Icon::Triangle => "O 12 12 9.5 M 12 5.5 L 17.6 15.3 L 6.4 15.3 Z",
             Icon::Push => "M 3 17 C 7 17 7.5 9 12 9 C 16.5 9 17 17 21 17 M 12 21 L 12 14 M 9.3 16.4 L 12 13.6 L 14.7 16.4 M 3 21 L 6 21 M 18 21 L 21 21 M 12 5.5 L 12 3.5",
+            Icon::Palette => "M 12 3.5 C 6.5 3.5 3 7.5 3 12 C 3 16.5 7 20.5 11.5 20.5 C 14 20.5 13.6 18.6 13 17.4 C 12.2 15.8 13.2 14.5 15 14.5 L 17.5 14.5 C 20 14.5 21 13 21 11 C 21 6.5 17 3.5 12 3.5 O 7.5 11 1.1 O 11 7.5 1.1 O 15.8 8.6 1.1",
+            Icon::Layers => "M 12 4 L 21 9 L 12 14 L 3 9 Z M 4.5 13 L 12 17.2 L 19.5 13 M 4.5 16.6 L 12 20.8 L 19.5 16.6",
+            Icon::Picture => "M 3 5 L 21 5 L 21 19 L 3 19 Z M 3 16.5 L 9 10.5 L 14 15.5 L 16.5 13 L 21 17 O 16 9 1.4",
+            Icon::Away => "M 6 6 L 12 12 L 6 18 M 12.5 6 L 18.5 12 L 12.5 18",
+            Icon::Back => "M 18 6 L 12 12 L 18 18 M 11.5 6 L 5.5 12 L 11.5 18",
             Icon::Guide => "M 2.5 7 L 21.5 7 M 12 11 L 12 20.5 M 2.5 7 L 12 11 L 21.5 7 M 2.5 7 L 12 20.5 L 21.5 7",
             Icon::Line => "M 5 19 L 19 5 O 5 19 1.6 O 19 5 1.6",
             Icon::Fill => "M 10 3 L 19 12 L 11 20 C 10.5 20.5 9.5 20.5 9 20 L 3.5 14.5 C 3 14 3 13 3.5 12.5 L 11.5 4.5 M 4 13 L 18 13 M 20.5 15.5 C 22 18 22.2 20.5 20.5 20.5 C 18.8 20.5 19 18 20.5 15.5",
@@ -231,6 +263,7 @@ impl Icon {
             Icon::Picker => "M 14 6 L 18 10 M 12 6.5 L 17.5 12 M 15 7 L 17 5 C 18.5 3.5 20.5 5.5 19 7 L 17 9 M 13.5 8 L 5.5 16 L 4.5 19.5 L 8 18.5 L 16 10.5",
             Icon::Rect => "M 4 8 L 4 4 L 8 4 M 11 4 L 13 4 M 16 4 L 20 4 L 20 8 M 20 11 L 20 13 M 20 16 L 20 20 L 16 20 M 13 20 L 11 20 M 8 20 L 4 20 L 4 16 M 4 13 L 4 11",
             Icon::Lasso => "M 8 16 C 0 13 3 5 12 5 C 21 5 23 13 15 15.5 C 12 16.5 9 16 7.5 15 C 5.5 13.5 9 12 9.5 14.5 C 10 17 8 19 5.5 20.5",
+            Icon::Wand => "M 4 20 L 13 11 M 16 3 L 16 6 M 16 11 L 16 14 M 10.5 8.5 L 13.5 8.5 M 18.5 8.5 L 21.5 8.5 M 12 4.5 L 14 6.5 M 20 4.5 L 18 6.5 M 20 12.5 L 18 10.5",
             Icon::Move => "M 12 3 L 12 21 M 3 12 L 21 12 M 9.5 5.5 L 12 3 L 14.5 5.5 M 9.5 18.5 L 12 21 L 14.5 18.5 M 5.5 9.5 L 3 12 L 5.5 14.5 M 18.5 9.5 L 21 12 L 18.5 14.5",
             Icon::Hand => "M 8 12 L 8 5.5 C 8 4 10 4 10 5.5 L 10 11 M 10 5 C 10 3 12 3 12 4.5 L 12 11 M 12 5.5 C 12 4 14 4 14 5.5 L 14 11.5 M 14 7.5 C 14 6 16 6 16 7.5 L 16 15 C 16 19 14 21 11.5 21 C 8.5 21 7.5 19.5 4.5 14.5 C 3.8 13 5.5 12 6.5 13.2 L 8 15",
             Icon::Eye => "M 2.5 12 C 6 5.5 18 5.5 21.5 12 C 18 18.5 6 18.5 2.5 12 O 12 12 3",

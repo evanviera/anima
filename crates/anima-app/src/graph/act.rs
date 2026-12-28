@@ -2,7 +2,7 @@
 //! Those who know Blender will find everything on the keys they are used to.
 
 use super::{unit, Plot, Spot, DRAG};
-use crate::app::App;
+use crate::app::{App, Mode};
 use crate::commands::{Cmd, Place};
 use crate::keys::Keymap;
 use crate::theme;
@@ -170,7 +170,7 @@ impl App {
         }
         let busy = self.graph.free.is_some() || self.graph.ask.is_some();
         let here = self.graph.hovered || busy;
-        if !self.graph.open || !here || self.film.on || ctx.egui_wants_keyboard_input() {
+        if !self.graph.open || !here || self.now() != Mode::Animate || ctx.egui_wants_keyboard_input() {
             return;
         }
         let events = ctx.input(|i| i.events.clone());

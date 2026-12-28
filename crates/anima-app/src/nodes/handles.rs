@@ -54,7 +54,7 @@ fn points(n: &Node, frame: i32) -> Vec<Point> {
 impl App {
     /// The selected node, if it has points.
     fn pointed(&self) -> Option<&Node> {
-        if !self.nodes.open || self.player.is_some() {
+        if !self.nodes.open || self.painting || self.player.is_some() {
             return None;
         }
         let [one] = self.nodes.selected[..] else { return None };

@@ -4,6 +4,7 @@
 
 use crate::app::App;
 use anima_core::geom::Affine;
+use anima_core::transform::{Bend, Change};
 use anima_core::{motion, IRect, Layer, Mask};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -52,11 +53,12 @@ impl App {
 
     /// Something that is done to one layer, for another one: it looks the same
     /// on screen.
-    pub fn seen_from_layer(&self, m: &Affine, of: usize, on: usize) -> Affine {
-        match (self.between(on, of), self.between(of, on)) {
-            (Some(there), Some(back)) => there.then(m).then(&back),
-            _ => *m,
-        }
+    pub fn change_on(&self, m: &Affine, bend: &Option<Bend>, of: usize, on: usize) -> Change {
+        let (there, then) = match (self.between(on, of), self.between(of, on)) {
+            (Some(there), Some(back)) => (there, m.then(&back)),
+            _ => (Affine::IDENTITY, *m),
+        };
+        Change { there, bend: bend.clone(), then }
     }
 
     /// The selection for a list of drawings on several layers. `mask` replaces
