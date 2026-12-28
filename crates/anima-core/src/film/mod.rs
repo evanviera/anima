@@ -28,6 +28,7 @@ use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::keyed::Keyed;
 use crate::sound;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What a strip shows or plays.
@@ -641,10 +642,7 @@ impl Project {
     pub fn add_media(&mut self, source: Source) -> Source {
         let source = match source {
             Source::Shot(_) | Source::Title(_) => return source,
-            Source::Sound(s) => {
-                let same = self.clips().into_iter().find(|c| c.name == s.name && c.file() == s.file());
-                Source::Sound(same.cloned().unwrap_or(s))
-            }
+            Source::Sound(s) => Source::Sound(self.known_clip(s)),
             Source::Picture(f) => {
                 let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
                 let same = film.chain(&self.media).find_map(|s| match s {
@@ -654,27 +652,73 @@ impl Project {
                 Source::Picture(same.unwrap_or(f))
             }
             Source::Movie(m) => {
-                let old = |s: &Source| matches!(s, Source::Movie(o) if o.path == m.path && o.id != m.id);
-                for s in self.media.iter_mut().filter(|s| old(s)) {
-                    *s = Source::Movie(m.clone());
-                }
-                for cut in &mut self.cuts {
-                    if cut.strips().any(|(_, s)| old(&s.source)) {
-                        let cut = Arc::make_mut(cut);
-                        for t in cut.video.iter_mut().chain(&mut cut.audio) {
-                            for s in t.strips.iter_mut().filter(|s| old(&s.source)) {
-                                Arc::make_mut(s).source = Source::Movie(m.clone());
-                            }
-                        }
-                    }
-                }
-                Source::Movie(m)
+                let old: Vec<_> = self.movies().into_iter().filter(|o| o.path == m.path).cloned().collect();
+                let new = Source::Movie(m);
+                old.into_iter().for_each(|o| self.replace_media(&Source::Movie(o), &new));
+                new
             }
         };
         if !self.media.contains(&source) {
             self.media.push(source.clone());
         }
         source
+    }
+
+    /// The sound of the project that is the same as this one, if there is one. A
+    /// file that was read again takes the place of the old one everywhere, and
+    /// also of a copy of it that is part of the project.
+    pub fn known_clip(&mut self, new: Arc<sound::Clip>) -> Arc<sound::Clip> {
+        let clips = self.clips();
+        if clips.iter().any(|c| c.id == new.id) {
+            return new;
+        }
+        let Some(path) = new.path() else {
+            let same = clips.into_iter().find(|c| c.name == new.name && c.inside() == new.inside());
+            return same.cloned().unwrap_or(new);
+        };
+        let same = |c: &&&Arc<sound::Clip>| c.path() == Some(path) || (c.name == new.name && c.is_copy_of(path));
+        let old: Vec<_> = clips.iter().filter(same).map(|c| Source::Sound((*c).clone())).collect();
+        let to = Source::Sound(new.clone());
+        old.iter().for_each(|o| self.replace_media(o, &to));
+        new
+    }
+
+    /// Sounds and movies whose file is not where it was. Looks on the disk.
+    pub fn missing_files(&self) -> Vec<PathBuf> {
+        let sounds = self.clips().into_iter().filter_map(|c| c.path());
+        let all = sounds.chain(self.movies().into_iter().map(|m| &*m.path));
+        let mut gone: Vec<PathBuf> = all.filter(|p| !p.is_file()).map(Path::to_owned).collect();
+        gone.sort();
+        gone.dedup();
+        gone
+    }
+
+    /// Puts a sound, picture or movie in the place of another one, wherever
+    /// that is used.
+    pub fn replace_media(&mut self, old: &Source, new: &Source) {
+        if old == new {
+            return;
+        }
+        if let (Source::Sound(a), Source::Sound(b)) = (old, new) {
+            let swap = |list: &mut Vec<sound::Sound>| {
+                list.iter_mut().filter(|s| s.clip.id == a.id).for_each(|s| s.clip = b.clone());
+            };
+            swap(&mut self.sounds);
+            for shot in self.shots.iter_mut().filter(|s| s.sounds.iter().any(|s| s.clip.id == a.id)) {
+                swap(&mut Arc::make_mut(shot).sounds);
+            }
+        }
+        for cut in self.cuts.iter_mut().filter(|c| c.strips().any(|(_, s)| s.source == *old)) {
+            let cut = Arc::make_mut(cut);
+            for t in cut.video.iter_mut().chain(&mut cut.audio) {
+                for s in t.strips.iter_mut().filter(|s| s.source == *old) {
+                    Arc::make_mut(s).source = new.clone();
+                }
+            }
+        }
+        self.media.iter_mut().filter(|m| *m == old).for_each(|m| *m = new.clone());
+        let mut seen = false;
+        self.media.retain(|m| m != new || !std::mem::replace(&mut seen, true));
     }
 
     /// All sound files of the project, each of them once.

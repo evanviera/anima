@@ -260,6 +260,11 @@ fn clip(p: &Project, cut: &Cut, s: &Strip) -> Value {
     if let Source::Title(t) = &s.source {
         v["text"] = json!(t.text);
     }
+    if let Source::Sound(c) = &s.source {
+        if let (Some(path), Some(_)) = (c.path(), c.lost()) {
+            v["file_not_found"] = json!(path);
+        }
+    }
     let first = s.source_frame(0);
     if first > 0 && !s.whole {
         v["source_start"] = json!(first + 1);

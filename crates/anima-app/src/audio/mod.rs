@@ -213,7 +213,7 @@ impl Speaker {
 
 /// Reads clips in the background, so that they are ready to be heard and seen.
 pub fn prepare(clips: Vec<Arc<Clip>>, ctx: &egui::Context) {
-    for clip in clips.into_iter().filter(|c| c.ready().is_none()) {
+    for clip in clips.into_iter().filter(|c| c.ready().is_none() && c.lost().is_none()) {
         let ctx = ctx.clone();
         workers().spawn(move || {
             clip.audio();

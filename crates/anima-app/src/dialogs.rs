@@ -374,14 +374,22 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
             let progress = Arc::new(Progress::default());
             let shown = (format != Format::Frame).then(|| progress.clone());
             app.files.task("Exporting".into(), shown, move || {
+                let none = |()| Vec::new();
                 let r = match format {
-                    Format::Png => export::export_sequence(&project, range, background, &path, &name, &progress),
                     Format::Mp4 | Format::Mov => export::export_movie(&project, range, &path, &progress),
-                    Format::Gif => export::export_gif(&project, range, &path, &progress),
-                    Format::Frame => export::export_frame(&project, still, background, &path),
+                    Format::Png => {
+                        export::export_sequence(&project, range, background, &path, &name, &progress).map(none)
+                    }
+                    Format::Gif => export::export_gif(&project, range, &path, &progress).map(none),
+                    Format::Frame => export::export_frame(&project, still, background, &path).map(none),
                 };
                 Box::new(move |app| match r {
-                    Ok(()) => app.toast(format!("Exported to {}", path.display())),
+                    Ok(notes) => {
+                        app.toast(format!("Exported to {}", path.display()));
+                        if !notes.is_empty() {
+                            app.dialog = Some(Dialog::Notes { title: "Something is missing".into(), lines: notes });
+                        }
+                    }
                     Err(e) => app.error(e),
                 })
             });

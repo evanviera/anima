@@ -172,6 +172,14 @@ impl Source {
         }
     }
 
+    /// Where a file is, if it is one of its own.
+    fn path(&self, file: &str) -> Option<PathBuf> {
+        match self {
+            Source::Folder { root, .. } => Some(root.join(file)),
+            Source::Packed { .. } => None,
+        }
+    }
+
     /// Sound files of the project, from its folder on.
     fn sounds(&self) -> Vec<String> {
         let mut out: Vec<String> = match self {
@@ -710,7 +718,12 @@ fn sound(board: &Board, source: &Source, project: &mut Project, notes: &mut Note
     }
     let read = Mutex::new(BTreeMap::new());
     let done = source.read(&files, &|i, data| {
-        let clip = data.map(|d| Clip::new(short(&files[i]), d)).filter(|c| c.audio().seconds() > 0.0);
+        // Only what is packed has to become part of the project.
+        let clip = data.map(|d| match source.path(&files[i]) {
+            Some(path) => Clip::at(&path),
+            None => Clip::new(short(&files[i]), d),
+        });
+        let clip = clip.filter(|c| c.audio().seconds() > 0.0);
         read.lock().unwrap_or_else(|e| e.into_inner()).insert(i, clip);
     });
     // Drawings are worth having without the sounds.

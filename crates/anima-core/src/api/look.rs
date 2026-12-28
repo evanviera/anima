@@ -158,7 +158,13 @@ pub fn shot(p: &Project, a: GetShot) -> Result<Value, String> {
         out["plays_to"] = json!(b + 1);
     }
     if !s.sounds.is_empty() {
-        let sound = |s: &crate::sound::Sound| json!({ "name": s.clip.name, "start": s.start + 1, "muted": s.muted });
+        let sound = |s: &crate::sound::Sound| {
+            let mut out = json!({ "name": s.clip.name, "start": s.start + 1, "muted": s.muted });
+            if let (Some(path), Some(_)) = (s.clip.path(), s.clip.lost()) {
+                out["file_not_found"] = json!(path);
+            }
+            out
+        };
         out["sounds"] = s.sounds.iter().map(sound).collect();
     }
     if !s.camera.is_untouched() {

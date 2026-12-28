@@ -457,7 +457,7 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Punch in:** take the tool and draw a frame on the picture. The clip zooms to it; with a frame for the start and one for the end it becomes a slow push. This belongs to the clip and leaves the camera of the shot alone.
 
-**Movies** stay where they are on your disk and need [ffmpeg](https://ffmpeg.org). Sounds, stills and voice recordings are stored in the project.
+**Movies and sounds** stay where they are on your disk. Movies need [ffmpeg](https://ffmpeg.org). Stills and voice recordings are stored in the project.
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
@@ -478,6 +478,7 @@ Anima is made for 4K drawings on many layers. It adapts to how much memory your 
 
 - **Drawings are kept packed.** Only what you worked with last is unpacked, up to a quarter of the memory. A shot with 757 drawings in 4K on 44 layers takes 0.7 GB instead of 3.7 GB.
 - **Playback gets smooth after the first round.** Finished frames stay on the graphics card until something in them changes. Heavy shots can be slower the first time through.
+- **Files are small.** Drawings are packed more tightly in a saved project, without any loss, and what looks the same is only stored once.
 - **Autosave only writes what is new**, so it does not get slower as the project grows.
 - **Layers that cannot be seen cost nothing:** hidden ones, and those covered by solid paint.
 
@@ -535,7 +536,9 @@ From Anima, TVPaint, Storyboard Pro and Blender. See [Your keys](#your-keys).
 
 ### Sound
 
-WAV, AIFF, FLAC, MP3, OGG and AAC, also from MP4 and MOV files. The file is stored in the project.
+WAV, AIFF, FLAC, MP3, OGG and AAC, also from MP4 and MOV files. The file stays where it is on your disk, and the project remembers its place. You can move the whole folder of a project, with its sounds next to it or below it. If a sound or a movie is not found, Anima says so; right-click it and choose *Find the file…*, which finds others in the same folder as well.
+
+Voice recordings are part of the project, and so are sounds that were added before version 0.11. *Move out to a file…* in the menu of such a sound makes it a file of its own and the project smaller.
 
 ### Photoshop brushes (`.abr`)
 

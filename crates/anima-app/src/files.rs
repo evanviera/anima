@@ -327,11 +327,12 @@ impl App {
             return self.open_converted(path, others);
         }
         self.files.task(format!("Opening {}", stem(&path)), None, move || {
-            let r = file::load(&path);
+            let r = file::load(&path).map(|p| (p.missing_files(), p));
             Box::new(move |app| match r {
-                Ok(p) => {
+                Ok((missing, p)) => {
                     app.prefs.add_recent(&path);
                     app.show_project(p, Some(path));
+                    app.show_missing(&missing);
                     app.open_paths(others);
                 }
                 Err(e) => {
@@ -827,10 +828,11 @@ impl App {
 
     pub fn open_recovered(&mut self, path: PathBuf) {
         self.files.task("Recovering".into(), None, move || {
-            let r = file::load(&path);
+            let r = file::load(&path).map(|p| (p.missing_files(), p));
             Box::new(move |app| match r {
-                Ok(p) => {
+                Ok((missing, p)) => {
                     app.show_project(p, None);
+                    app.show_missing(&missing);
                     // Unsaved until the user saves it somewhere.
                     app.needs_saving();
                     app.files.recovered = Some(path);

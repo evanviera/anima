@@ -3,12 +3,15 @@
 //! A 4K drawing full of paint is 33 MB, and a shot has hundreds of them, but
 //! only a few are looked at in any moment. So the pixels of all others are kept
 //! packed, which is also how they are in a file: opening a project does not
-//! unpack it, and saving one does not pack again what has not changed.
+//! unpack it, and saving one does not pack again what has not changed. New
+//! ones are packed quickly at first and get small when they are saved, see
+//! [`pack`].
 //!
 //! [`Tile::px`] unpacks what is asked for. When more than a set amount of
 //! memory is in use for unpacked tiles, a thread puts away the ones that were
 //! not used for the longest time.
 
+use super::pack::{self, RAW};
 use super::{tile_rect, Px, TILE_LEN, TILE_US};
 use crate::geom::IRect;
 use std::cell::RefCell;
@@ -16,8 +19,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
-/// Bytes of an unpacked tile.
-const RAW: usize = TILE_LEN * 4;
 /// Pixels along the edge of a cell of a [`Digest`], and cells along a tile.
 pub const CELL: usize = 8;
 pub const SMALL: usize = TILE_US / CELL;
@@ -133,10 +134,20 @@ impl Tile {
         Self { id: next_id(), look, digest: OnceLock::new(), store: None }
     }
 
-    /// From what [`Tile::packed`] has made. None if it is damaged.
+    /// From what [`Tile::packed`] or [`Tile::small`] has made. None if it is
+    /// damaged.
     pub fn unpack(bytes: &[u8]) -> Option<Self> {
-        let look = scratch(bytes, Look::of)?;
-        let store = matches!(look, Look::Opaque | Look::Mixed).then(|| Store::new(None, Some(bytes.into())));
+        Self::from_packed(bytes.into())
+    }
+
+    /// From a file older than version 11.
+    pub fn unpack_old(bytes: &[u8]) -> Option<Self> {
+        Self::from_packed(pack::old(bytes))
+    }
+
+    fn from_packed(packed: Arc<[u8]>) -> Option<Self> {
+        let look = scratch(&packed, Look::of)?;
+        let store = matches!(look, Look::Opaque | Look::Mixed).then(|| Store::new(None, Some(packed)));
         Some(Self { id: next_id(), look, digest: OnceLock::new(), store })
     }
 
@@ -210,12 +221,14 @@ impl Tile {
         }
     }
 
-    /// The pixels as they are in a file.
+    /// The pixels as they are in memory, which takes hardly any time.
     pub fn packed(&self) -> Arc<[u8]> {
-        match &self.store {
-            Some(s) => s.packed(),
-            None => pack(&vec![self.plain(); TILE_LEN]),
-        }
+        self.store.as_ref().map_or_else(|| pack::solid(self.plain()), |s| s.packed())
+    }
+
+    /// The pixels as they are in a file. Takes a moment the first time.
+    pub fn small(&self) -> Arc<[u8]> {
+        self.store.as_ref().map_or_else(|| pack::solid(self.plain()), |s| s.small())
     }
 
     pub fn same_pixels(&self, o: &Tile) -> bool {
@@ -232,17 +245,13 @@ impl Tile {
     }
 }
 
-fn pack(px: &[Px]) -> Arc<[u8]> {
-    lz4_flex::block::compress(px.as_flattened()).into()
-}
-
 /// Unpacks into memory that is used again and again. None if it is damaged.
 fn scratch<T>(packed: &[u8], f: impl FnOnce(&[Px]) -> T) -> Option<T> {
     thread_local!(static ROOM: RefCell<Vec<Px>> = const { RefCell::new(Vec::new()) });
     ROOM.with_borrow_mut(|px| {
         px.resize(TILE_LEN, [0; 4]);
-        let n = lz4_flex::block::decompress_into(packed, px.as_flattened_mut()).ok()?;
-        (n == RAW).then(|| f(px))
+        pack::unpack(packed, px)?;
+        Some(f(px))
     })
 }
 
@@ -282,8 +291,8 @@ impl Store {
         }
         let mut px = vec![[0; 4]; TILE_LEN];
         let packed = kept.packed.as_ref().expect("a tile always has its pixels");
-        let n = lz4_flex::block::decompress_into(packed, px.as_flattened_mut());
-        debug_assert_eq!(n.ok(), Some(RAW), "it was fine before");
+        let fine = pack::unpack(packed, &mut px);
+        debug_assert!(fine.is_some(), "it was fine before");
         let raw = Pixels(Arc::new(px));
         kept.raw = Some(raw.clone());
         drop(kept);
@@ -300,8 +309,25 @@ impl Store {
             kept.raw.clone().expect("a tile always has its pixels")
         };
         // Nobody has to wait for the pixels meanwhile.
-        let packed = pack(&raw);
+        let packed = pack::quick(&raw);
         self.kept().packed.get_or_insert(packed).clone()
+    }
+
+    fn small(&self) -> Arc<[u8]> {
+        let (raw, packed) = {
+            let kept = self.kept();
+            (kept.raw.clone(), kept.packed.clone())
+        };
+        let small = match (raw, packed) {
+            (_, Some(p)) if pack::is_small(&p) => return p,
+            (Some(raw), _) => pack::small(&raw),
+            (None, p) => {
+                let p = p.expect("a tile always has its pixels");
+                scratch(&p, pack::small).expect("it was fine before")
+            }
+        };
+        self.kept().packed = Some(small.clone());
+        small
     }
 
     fn put_away(&self) {
@@ -443,6 +469,22 @@ mod tests {
         assert!(back.same_pixels(&t) && back.id() != t.id());
         assert!(Tile::unpack(&packed[..packed.len() / 2]).is_none());
         assert_eq!(Tile::unpack(&Tile::solid([1, 2, 3, 4]).packed()).unwrap().look(), Look::Solid([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_saved_tile_stays_small() {
+        let px: Vec<Px> = (0..TILE_LEN).map(|i| [(i % 128) as u8, (i / 128) as u8, 9, 255]).collect();
+        let t = Tile::new(px.clone());
+        t.store.as_ref().unwrap().put_away();
+        let (quick, small) = (t.packed(), t.small());
+        assert!(small.len() < quick.len() / 2);
+        assert!(Arc::ptr_eq(&t.packed(), &small) && Arc::ptr_eq(&t.small(), &small), "packed once, kept once");
+        assert!(t.with(|p| p == px) && t.px()[..] == px[..]);
+        t.store.as_ref().unwrap().put_away();
+        assert!(Arc::ptr_eq(&t.small(), &small));
+        assert!(Tile::unpack(&small).unwrap().same_pixels(&t));
+        let old = lz4_flex::block::compress(px.as_flattened());
+        assert!(Tile::unpack_old(&old).unwrap().same_pixels(&t));
     }
 
     #[test]

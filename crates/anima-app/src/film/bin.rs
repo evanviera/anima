@@ -276,12 +276,15 @@ fn sound_row(app: &mut App, ui: &mut Ui, s: &Source, all: &[Source]) {
         super::timeline::wave(&p, area, area, &|x| x as f64 * per, audio, &|_| 1.0, 0.8);
         let len = timecode((audio.seconds() * app.project.fps as f64).ceil() as u32, app.project.fps);
         p.text(r.right_top() + vec2(-4.0, 2.0), Align2::RIGHT_TOP, len, FontId::proportional(10.0), theme::DIM);
+    } else if c.lost().is_some() {
+        p.text(r.min + vec2(5.0, 18.0), Align2::LEFT_TOP, "Not found", FontId::proportional(10.0), theme::DANGER);
     }
     let text = p.with_clip_rect(r.with_max_x(r.right() - 46.0));
     text.text(r.min + vec2(5.0, 2.0), Align2::LEFT_TOP, &c.name, FontId::proportional(11.0), theme::TEXT);
     if on {
         p.rect_stroke(r, 3.0, Stroke::new(1.5, theme::ACCENT), StrokeKind::Inside);
     }
+    let b = b.on_hover_text(crate::sounds::place_of(c));
     handle(app, ui, &b, s, all);
 }
 
@@ -327,13 +330,7 @@ fn menu(app: &mut App, ui: &mut Ui, s: &Source) {
         }
         return;
     }
-    if let Source::Movie(m) = s {
-        if m.progress() == Progress::Failed && ui.button("Try to read it again").clicked() {
-            m.retry();
-            app.prepare_film();
-            ui.close();
-        }
-    }
+    app.file_items(ui, s);
     let free =
         !app.project.cuts.iter().any(|c| c.strips().any(|(_, o)| o.source == *s)) && app.project.media.contains(s);
     let button = ui.add_enabled(free, egui::Button::new("Remove from the project"));

@@ -1,18 +1,23 @@
 //! The `.anima` project file.
 //!
 //! ```text
-//! magic(8) | manifest offset u64 | manifest length u64 | tile blobs... | manifest JSON
+//! magic(8) | start offset u64 | start length u64 | tiles, sounds, pictures... | manifest | start
 //! ```
 //!
-//! Tiles are stored once each (duplicated drawings cost nothing on disk) and
-//! LZ4-compressed, so saving a feature-sized shot takes well under a second.
-//! Saving goes to a temporary file that is renamed into place: a crash never
-//! damages the previous version.
+//! The start is a line of JSON with the version and where the manifest is, which
+//! is JSON as well, but packed. Before version 11 the start was the manifest.
+//!
+//! Every tile is stored once: duplicated drawings cost nothing on disk, and
+//! neither do parts of a drawing that look the same as in another one. Tiles are
+//! packed to be small when a project is saved, which is only work for those
+//! that have changed. Saving goes to a temporary file that is renamed into
+//! place: a crash never damages the previous version.
 
 use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value, OLD_OUTLINE};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
+use crate::export::has_ffmpeg;
 use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
 use crate::guide::{self, Guide};
 use crate::image::{Image, Tile};
@@ -23,9 +28,10 @@ use crate::timing::Timing;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{BufWriter, Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub const EXTENSION: &str = "anima";
 const MAGIC: &[u8; 8] = b"ANIMA\x01\r\n";
@@ -34,9 +40,14 @@ const HEADER: u64 = 24;
 /// groups and looks. 4: the edited film. 5: layers that move. 6: motion that goes
 /// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
 /// by curves. 8: guides for drawing. 9: more nodes for looks, groups of nodes, and
-/// a look for the whole film. 10: outlines that follow a shape. Files that do not use
-/// these are still written in the oldest version that can hold them.
-const VERSION: u32 = 10;
+/// a look for the whole film. 10: outlines that follow a shape. 11: everything is
+/// packed better, and sounds stay where they are.
+const VERSION: u32 = 11;
+/// The first one with a manifest that is packed, and marks in front of tiles
+/// that say how they are.
+const SMALL: u32 = 11;
+/// The manifest of a film with a million drawings is not as large as that.
+const MAX_MANIFEST: u64 = 1 << 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -54,8 +65,18 @@ fn damaged(what: impl std::fmt::Display) -> FileError {
     FileError::Damaged(what.to_string())
 }
 
+/// Older versions of the program read as much of a newer file, and can say so.
+#[derive(Serialize, Deserialize)]
+struct Start {
+    version: u32,
+    /// (offset, length) of the manifest. Older files have it right here.
+    #[serde(default)]
+    manifest: (u64, u64),
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default)]
     version: u32,
     name: String,
     width: u32,
@@ -70,6 +91,12 @@ struct Manifest {
     /// Sound files: (name, offset, length)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     clips: Vec<(String, u64, u64)>,
+    /// Where those are that are not part of the file, by their place in the list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    clip_paths: BTreeMap<u32, String>,
+    /// The folder the project was saved in, to find what has moved with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sounds: Vec<SoundDto>,
     /// Absent if they are the usual ones and nothing makes use of them.
@@ -99,7 +126,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
-/// Movies are not part of the file, only where they are and their sound.
+/// Movies are not part of the file, only where they are.
 #[derive(Serialize, Deserialize)]
 struct MovieDto {
     name: String,
@@ -111,6 +138,10 @@ struct MovieDto {
     alpha: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     unsaid: bool,
+    /// It has sound, which is read from the movie as well.
+    #[serde(default, skip_serializing_if = "is_default")]
+    heard: bool,
+    /// Its sound among the clips, from when that was a part of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sound: Option<u32>,
 }
@@ -304,21 +335,6 @@ struct CurveDto {
 
 fn is_usual<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
-}
-
-/// Whether a project has something that only came with version 6.
-fn needs_new_curves(p: &Project) -> bool {
-    fn odd<T: Between>(k: &Keyed<T>) -> bool {
-        k.keys().iter().any(|k| k.ease.is_new())
-    }
-    let layers = p.shots.iter().flat_map(|s| &s.layers);
-    let strips = p.cuts.iter().flat_map(|c| c.video.iter().chain(&c.audio)).flat_map(|t| &t.strips);
-    layers.flat_map(|l| Channel::ALL.map(|c| l.motion.curve(c))).any(|c| {
-        let new = |k: &motion::Key| k.ease.is_new() || k.grip != Grip::Joined;
-        !is_usual(&(c.before, c.after)) || c.keys().iter().any(new)
-    }) || p.shots.iter().any(|s| s.camera.whole().is_some_and(odd))
-        || p.looks.iter().chain(&p.node_groups).any(|l| l.has_new_easing())
-        || strips.into_iter().any(|s| odd(&s.view) || odd(&s.opacity) || odd(&s.volume))
 }
 
 type Handle = Option<(f32, f32)>;
@@ -798,7 +814,8 @@ pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     let file = std::fs::File::create(&tmp).map_err(FileError::from);
-    let result = file.and_then(|f| write(project, f, &mut Written::default()));
+    let folder = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_owned));
+    let result = file.and_then(|f| write(project, f, &mut Written::default(), folder.as_deref(), true));
     let result = result.and_then(|_| Ok(std::fs::rename(&tmp, path)?));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -820,7 +837,8 @@ struct Written {
 /// A file that is written over and over, such as the one for recovery. Only
 /// what is new gets added to it, at its end, so that this takes next to no time
 /// for a project of any size. Whatever happens meanwhile, it holds either the
-/// old project or the new one.
+/// old project or the new one. It is not as small as it could be, because it is
+/// written while somebody draws.
 pub struct Journal {
     path: PathBuf,
     written: Written,
@@ -838,12 +856,14 @@ impl Journal {
         // More than half of it may be old, but not of a big file.
         let tidy = w.end < w.used * 2 + (64 << 20);
         let result = match file.ok().filter(same).filter(|_| tidy) {
-            Some(f) => write(project, f, w),
+            Some(f) => write(project, f, w, None, false),
             None => {
                 *w = Written::default();
                 let mut tmp = self.path.clone().into_os_string();
                 tmp.push(".tmp");
-                let all = std::fs::File::create(&tmp).map_err(FileError::from).and_then(|f| write(project, f, w));
+                let all = std::fs::File::create(&tmp)
+                    .map_err(FileError::from)
+                    .and_then(|f| write(project, f, w, None, false));
                 all.and_then(|_| Ok(std::fs::rename(&tmp, &self.path)?)).inspect_err(|_| {
                     let _ = std::fs::remove_file(&tmp);
                 })
@@ -857,8 +877,35 @@ impl Journal {
     }
 }
 
-/// Adds what is new to the end of `file`, and then makes that the project.
-fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), FileError> {
+/// Where things get small. Half of the computer is left to whoever draws.
+static PACKERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
+    rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("pack {i}")).build().ok()
+});
+
+fn packing<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    match &*PACKERS {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Finds things that are the same without comparing each with all.
+fn hash(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+/// Adds what is new to the end of `file`, which is in `folder`, and then makes
+/// that the project. It takes longer the first time if it is to be `small`.
+fn write(
+    project: &Project,
+    file: std::fs::File,
+    w: &mut Written,
+    folder: Option<&Path>,
+    small: bool,
+) -> Result<(), FileError> {
     let mut images: Vec<Vec<(i32, i32, u32)>> = Vec::new();
     let mut image_index: HashMap<u64, u32> = HashMap::new();
     let mut tile_index: HashMap<u64, u32> = HashMap::new();
@@ -884,7 +931,6 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
         || project.shots.iter().flat_map(|s| &s.layers).any(|l| l.group.is_some())
         || !project.looks.is_empty()
         || !project.node_groups.is_empty();
-    let newest = groups || project.shots.iter().any(|s| s.camera != Camera::default());
     let mut out = |l: &Arc<Look>| look_out(l, project, &mut files.pictures);
     let looks: Vec<LookDto> = project.looks.iter().map(&mut out).collect();
     let place = |look: Option<u64>| project.looks.iter().position(|l| Some(l.id) == look).map(|i| i as u32);
@@ -957,7 +1003,8 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
             seconds: m.seconds,
             alpha: m.alpha,
             unsaid: m.unsaid,
-            sound: m.sound.as_ref().map(|c| files.clip(c)),
+            heard: m.sound.is_some(),
+            sound: m.sound.as_ref().filter(|c| !c.is_of_movie()).map(|c| files.clip(c)),
         })
         .collect();
     let Files { clips, pictures, .. } = files;
@@ -969,15 +1016,43 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
     }
     f.seek(SeekFrom::Start(w.end))?;
     let new: Vec<&Arc<Tile>> = tiles.iter().filter(|t| !w.tiles.contains_key(&t.id())).collect();
+    // Tiles are often the same without anybody knowing, above all in imported
+    // drawings, where each one brings everything that stands still.
+    let mut same: HashMap<u64, Vec<(Arc<[u8]>, u64)>> = HashMap::new();
     for chunk in new.chunks(512) {
-        let packed: Vec<Arc<[u8]>> = chunk.par_iter().map(|t| t.packed()).collect();
-        for (t, p) in chunk.iter().zip(packed) {
-            f.write_all(&p)?;
-            w.tiles.insert(t.id(), (w.end, p.len() as u32));
-            w.end += p.len() as u64;
+        let pack = |t: &&Arc<Tile>| {
+            let p = if small { t.small() } else { t.packed() };
+            (hash(&p), p)
+        };
+        let all = || chunk.par_iter().map(pack).collect();
+        let packed: Vec<(u64, Arc<[u8]>)> = if small { packing(all) } else { all() };
+        for (t, (hash, p)) in chunk.iter().zip(packed) {
+            let len = p.len() as u32;
+            let known = same.entry(hash).or_default();
+            let at = match known.iter().find(|k| k.0 == p) {
+                Some(k) => k.1,
+                None => {
+                    f.write_all(&p)?;
+                    known.push((p, w.end));
+                    w.end += len as u64;
+                    w.end - len as u64
+                }
+            };
+            w.tiles.insert(t.id(), (at, len));
         }
     }
-    let blobs: Vec<(u64, u32)> = tiles.iter().map(|t| w.tiles[&t.id()]).collect();
+    drop(same);
+    let mut blobs: Vec<(u64, u32)> = Vec::new();
+    let mut places: HashMap<u64, u32> = HashMap::new();
+    let blob = |t: &Arc<Tile>| {
+        let (at, len) = w.tiles[&t.id()];
+        *places.entry(at).or_insert_with(|| {
+            blobs.push((at, len));
+            blobs.len() as u32 - 1
+        })
+    };
+    let blob: Vec<u32> = tiles.iter().map(blob).collect();
+    images.iter_mut().flatten().for_each(|t| t.2 = blob[t.2 as usize]);
     let end = &mut w.end;
     let mut store = |known: &mut HashMap<u64, u64>, id: u64, name: &str, bytes: &[u8]| -> std::io::Result<_> {
         let len = bytes.len() as u64;
@@ -989,26 +1064,17 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
         *end += len;
         Ok((name.to_owned(), *end - len, len))
     };
-    let clips = clips.iter().map(|c| store(&mut w.clips, c.id, &c.name, c.file()));
+    let path = |(i, c): (usize, &&Clip)| Some((i as u32, c.path()?.to_string_lossy().into_owned()));
+    let clip_paths = clips.iter().enumerate().filter_map(path).collect();
+    let clips = clips.iter().map(|c| match c.inside() {
+        Some(bytes) => store(&mut w.clips, c.id, &c.name, bytes),
+        None => Ok((c.name.clone(), 0, 0)),
+    });
     let clips: Vec<_> = clips.collect::<Result<_, _>>()?;
     let pictures = pictures.iter().map(|p| store(&mut w.pictures, p.id, &p.name, &p.bytes));
     let pictures: Vec<_> = pictures.collect::<Result<_, _>>()?;
-    let colored = shots.iter().flat_map(|s| &s.layers).any(|l| l.coloring.is_some());
-    let moving = shots.iter().flat_map(|s| &s.layers).any(|l| l.motion.is_some());
     let manifest = Manifest {
-        version: match (newest, colored || !clips.is_empty()) {
-            _ if project.looks.iter().chain(&project.node_groups).any(|l| l.has_new_outline()) => 10,
-            _ if !project.node_groups.is_empty() || project.film_look.is_some() => 9,
-            _ if project.looks.iter().any(|l| l.has_new_nodes()) => 9,
-            _ if project.shots.iter().any(|s| s.guide.is_some()) => 8,
-            _ if project.shots.iter().any(|s| s.camera.whole().is_none()) => 7,
-            _ if needs_new_curves(project) => 6,
-            _ if moving => 5,
-            _ if !cuts.is_empty() || !media.is_empty() => 4,
-            (true, _) => 3,
-            (_, true) => 2,
-            _ => 1,
-        },
+        version: VERSION,
         name: project.name.clone(),
         width: project.width,
         height: project.height,
@@ -1018,6 +1084,8 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
         images,
         blobs,
         clips,
+        clip_paths,
+        folder: folder.map(|f| f.to_string_lossy().into_owned()),
         sounds,
         groups: groups.then(|| {
             let of = |g: &Group| GroupDto { name: g.name.clone(), tag: g.tag, depth: g.depth };
@@ -1033,18 +1101,23 @@ fn write(project: &Project, file: std::fs::File, w: &mut Written) -> Result<(), 
         cut: project.cut as u32,
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
-    f.write_all(&json)?;
+    let packed = zstd::bulk::compress(&json, 3)?;
+    f.write_all(&packed)?;
+    let start = Start { version: VERSION, manifest: (w.end, packed.len() as u64) };
+    w.end += packed.len() as u64;
+    let start = serde_json::to_vec(&start).map_err(std::io::Error::other)?;
+    f.write_all(&start)?;
     // Only once all of that is there for sure does the start point to it.
     f.flush()?;
     f.get_ref().sync_data()?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(MAGIC)?;
     f.write_all(&w.end.to_le_bytes())?;
-    f.write_all(&(json.len() as u64).to_le_bytes())?;
+    f.write_all(&(start.len() as u64).to_le_bytes())?;
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    w.end += json.len() as u64;
+    w.end += start.len() as u64;
     let media = manifest.clips.iter().chain(&manifest.pictures).map(|m| m.2);
-    w.used = manifest.blobs.iter().map(|b| b.1 as u64).chain(media).sum::<u64>() + json.len() as u64;
+    w.used = manifest.blobs.iter().map(|b| b.1 as u64).chain(media).sum::<u64>() + packed.len() as u64;
     Ok(())
 }
 
@@ -1052,7 +1125,34 @@ pub fn load(path: &Path) -> Result<Project, FileError> {
     parse(&std::fs::read(path)?, path.parent())
 }
 
-/// `folder` is where movies are looked for that are not where they were.
+/// Where a file is that was at `path` when the project was saved in the folder
+/// `then`. If it is not there any more, it may have moved together with the
+/// project, or it is right beside it.
+fn find(path: &str, then: Option<&str>, now: Option<&Path>) -> PathBuf {
+    let old = PathBuf::from(path);
+    let Some(now) = now.filter(|_| !old.is_file()) else { return old };
+    // The path may be one of another system.
+    let parts = |p: &str| -> Vec<String> { p.split(['/', '\\']).map(str::to_owned).collect() };
+    let all = parts(path);
+    let Some(name) = all.last().filter(|n| !n.is_empty() && *n != "..") else { return old };
+    // As far away from the project as it was, be that below it or in a folder
+    // next to its own.
+    let moved = then.map(parts).and_then(|then| {
+        let common = all.iter().zip(&then).take_while(|(a, b)| a == b).count();
+        let base = now.ancestors().nth(then.len() - common).filter(|_| common > 1)?;
+        Some(base.join(all[common..].iter().collect::<PathBuf>()))
+    });
+    moved.into_iter().chain([now.join(name)]).find(|p| p.is_file()).unwrap_or(old)
+}
+
+/// None if it is damaged or longer than `most`.
+fn inflate(packed: &[u8], most: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::new(packed).ok()?.take(most + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= most).then_some(out)
+}
+
+/// `folder` is where files are looked for that are not where they were.
 fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
     if data.len() < HEADER as usize || &data[..8] != MAGIC {
         return Err(FileError::NotAProject);
@@ -1063,15 +1163,18 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
         end.map(|e| &data[at as usize..e as usize]).ok_or_else(|| damaged("it is cut short"))
     };
     let json = slice(int(8), int(16))?;
-    #[derive(Deserialize)]
-    struct Probe {
-        version: u32,
+    let start: Start = serde_json::from_slice(json).map_err(damaged)?;
+    if start.version > VERSION {
+        return Err(FileError::TooNew(start.version));
     }
-    let probe: Probe = serde_json::from_slice(json).map_err(damaged)?;
-    if probe.version > VERSION {
-        return Err(FileError::TooNew(probe.version));
-    }
-    let m: Manifest = serde_json::from_slice(json).map_err(damaged)?;
+    let small = start.version >= SMALL;
+    let m: Manifest = if small {
+        let packed = slice(start.manifest.0, start.manifest.1)?;
+        let json = inflate(packed, MAX_MANIFEST).ok_or_else(|| damaged("the list of contents is broken"))?;
+        serde_json::from_slice(&json).map_err(damaged)?
+    } else {
+        serde_json::from_slice(json).map_err(damaged)?
+    };
     if !(1..=Project::MAX_SIZE).contains(&m.width) || !(1..=Project::MAX_SIZE).contains(&m.height) {
         return Err(damaged("bad canvas size"));
     }
@@ -1080,8 +1183,9 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
         .blobs
         .par_iter()
         .map(|(at, len)| {
-            let t = Tile::unpack(slice(*at, *len as u64)?).ok_or_else(|| damaged("incomplete tile"))?;
-            Ok(Arc::new(t))
+            let bytes = slice(*at, *len as u64)?;
+            let t = if small { Tile::unpack(bytes) } else { Tile::unpack_old(bytes) };
+            Ok(Arc::new(t.ok_or_else(|| damaged("incomplete tile"))?))
         })
         .collect::<Result<Vec<_>, FileError>>()?;
     let mut images = Vec::with_capacity(m.images.len());
@@ -1097,8 +1201,22 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
     let mut project = Project::new(m.name, m.width, m.height, m.fps);
     project.background = m.background;
     let mut clips = Vec::new();
-    for (name, at, len) in m.clips {
-        clips.push(Arc::new(Clip::new(name, slice(at, len)?.to_vec())));
+    let find = |path: &str| find(path, m.folder.as_deref(), folder);
+    for (i, (name, at, len)) in m.clips.into_iter().enumerate() {
+        clips.push(Arc::new(match m.clip_paths.get(&(i as u32)) {
+            Some(path) => {
+                let mut clip = Clip::at(&find(path));
+                clip.name = name;
+                clip
+            }
+            None => {
+                let clip = Clip::new(name, slice(at, len)?.to_vec());
+                // Older versions made all sounds a part of the project. If the
+                // file is right beside it, that one will do.
+                let near = folder.filter(|_| Path::new(&clip.name).file_name().is_some_and(|n| *n == *clip.name));
+                near.map(|f| f.join(&clip.name)).filter(|n| clip.is_copy_of(n)).map_or(clip, |n| Clip::at(&n))
+            }
+        }));
     }
     let sounds = |list: Vec<SoundDto>| -> Result<Vec<Sound>, FileError> {
         let read = |s: SoundDto| {
@@ -1197,16 +1315,17 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
         shots.push(Arc::new(shot));
     }
     let movie = |d: MovieDto| {
-        // The path may be one of another system.
-        let name = d.path.rsplit(['/', '\\']).next().unwrap_or_default();
-        let path = PathBuf::from(&d.path);
-        let near = folder.map(|f| f.join(name)).filter(|n| !path.is_file() && n.is_file());
         let sane = |v: f64, d: f64, most: f64| if v.is_finite() && v > 0.0 { v.min(most) } else { d };
         let size = (d.size.0.min(Project::MAX_SIZE), d.size.1.min(Project::MAX_SIZE));
-        let mut m =
-            Movie::new(d.name, near.unwrap_or(path), size, sane(d.fps, 24.0, 1000.0), sane(d.seconds, 1.0, 1e6));
+        let mut m = Movie::new(d.name, find(&d.path), size, sane(d.fps, 24.0, 1000.0), sane(d.seconds, 1.0, 1e6));
         (m.alpha, m.unsaid) = (d.alpha, d.unsaid);
         m.sound = d.sound.and_then(|i| clips.get(i as usize)).cloned();
+        // Older versions kept the sound. It can go once it can be had from the
+        // movie.
+        let there = || m.path.is_file() && has_ffmpeg();
+        if (m.sound.is_none() && d.heard) || (m.sound.is_some() && there()) {
+            m.sound = Some(Arc::new(Clip::of_movie(&m.path)));
+        }
         Arc::new(m)
     };
     let movies = m.movies.into_iter().map(movie).collect();
@@ -1300,13 +1419,6 @@ mod tests {
     #[test]
     fn sound_marks_and_colouring_are_kept() {
         let (mut p, path) = (project(), temp("v2"));
-        save(&p, &path).unwrap();
-        let version = |path: &Path| {
-            let data = std::fs::read(path).unwrap();
-            let at = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
-            serde_json::from_slice::<serde_json::Value>(&data[at..]).unwrap()["version"].as_u64()
-        };
-        assert_eq!(version(&path), Some(1), "older versions of the program can still open it");
         let clip = Arc::new(Clip::new("voice.wav", vec![1, 2, 3, 4, 5]));
         p.sounds = vec![Sound { volume: 0.5, ..Sound::new(clip.clone(), -7) }];
         let shot = p.shot_mut(0);
@@ -1314,11 +1426,10 @@ mod tests {
         shot.layer_mut(0).instances[2].mark = Mark::Breakdown;
         shot.insert_coloring(0, "Colour");
         save(&p, &path).unwrap();
-        assert_eq!(version(&path), Some(2));
         let q = load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let (a, b) = (&q.sounds[0], &q.shots[0].sounds[0]);
-        assert_eq!((a.start, a.volume, a.muted, a.clip.file()), (-7, 0.5, false, &[1u8, 2, 3, 4, 5][..]));
+        assert_eq!((a.start, a.volume, a.muted, a.clip.inside()), (-7, 0.5, false, Some(&[1u8, 2, 3, 4, 5][..])));
         assert_eq!((b.start, b.muted, b.clip.name.as_str()), (12, true, "voice.wav"));
         assert!(Arc::ptr_eq(&a.clip, &b.clip), "stored once");
         let l = &q.shots[0].layers;
@@ -1336,7 +1447,6 @@ mod tests {
         shot.duplicate_structure(0, Timing::Locked, true);
         let lines = Timing::Follows(shot.layers[0].id);
         shot.duplicate_structure(0, lines, false);
-        assert_eq!(version(&p, "timing"), 1, "older versions show the same picture");
         let path = temp("timing");
         save(&p, &path).unwrap();
         let q = load(&path).unwrap();
@@ -1347,12 +1457,11 @@ mod tests {
         assert!(l[0].same_timing(&l[1]) && q.has_followers());
     }
 
-    /// The version a project is written in.
-    fn version(p: &Project, name: &str) -> u64 {
-        let data = bytes(p, name);
-        let at = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
-        serde_json::from_slice::<serde_json::Value>(&data[at..]).unwrap()["version"].as_u64().unwrap()
+    fn start(file: &[u8]) -> Start {
+        let int = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+        serde_json::from_slice(&file[int(8)..int(8) + int(16)]).unwrap()
     }
+
     fn bytes(p: &Project, name: &str) -> Vec<u8> {
         let path = temp(name);
         save(p, &path).unwrap();
@@ -1361,10 +1470,180 @@ mod tests {
         data
     }
 
+    /// What a file says it has.
+    fn manifest(file: &[u8]) -> String {
+        let (at, len) = start(file).manifest;
+        String::from_utf8(inflate(&file[at as usize..(at + len) as usize], MAX_MANIFEST).unwrap()).unwrap()
+    }
+
+    /// The same file, but it says this.
+    fn with_manifest(file: &[u8], json: &[u8]) -> Vec<u8> {
+        let at = start(file).manifest.0;
+        let packed = zstd::bulk::compress(json, 1).unwrap();
+        let start = Start { version: VERSION, manifest: (at, packed.len() as u64) };
+        let start = serde_json::to_vec(&start).unwrap();
+        let mut out = [&file[..at as usize], &packed, &start].concat();
+        out[8..16].copy_from_slice(&(at + packed.len() as u64).to_le_bytes());
+        out[16..24].copy_from_slice(&(start.len() as u64).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn files_of_older_versions_can_be_opened() {
+        // Made by version 0.10.0 of the program.
+        let old = include_bytes!("../tests/data/old.anima");
+        let p = parse(old).unwrap();
+        assert_eq!((p.name.as_str(), p.width, p.height, p.sounds[0].start), ("Old", 300, 200, -7));
+        let l = &p.shots[0].layers[0].instances;
+        assert!(Arc::ptr_eq(&l[0].image, &l[2].image) && l[1].image.is_blank());
+        let r = IRect::new(-20, 0, 280, 190);
+        let px = |i: usize| match i as i32 % r.width() {
+            x @ 0..150 => [(x / 2) as u8, 9, 40, 200],
+            _ => [1, 2, 3, 255],
+        };
+        let px: Vec<Px> = (0..r.area()).map(px).collect();
+        assert!(l[0].image.read_rect(r) == px);
+        assert_eq!(p.sounds[0].clip.inside(), Some(&[1, 2, 3, 4, 5][..]));
+        // Once it is saved it is smaller, and the same.
+        let new = bytes(&p, "old");
+        assert!(new.len() < old.len() / 2, "{} of {}", new.len(), old.len());
+        let q = parse(&new).unwrap();
+        assert!(q.shots[0].layers[0].instances[0].image.read_rect(r) == px);
+        assert_eq!(q.sounds[0].clip.inside(), Some(&[1, 2, 3, 4, 5][..]));
+    }
+
+    #[test]
+    fn older_versions_can_tell_that_they_are_too_old() {
+        /// All that they look at first.
+        #[derive(Deserialize)]
+        struct Probe {
+            version: u32,
+        }
+        let file = bytes(&project(), "probe");
+        let int = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+        assert_eq!(&file[..8], MAGIC);
+        let probe: Probe = serde_json::from_slice(&file[int(8)..int(8) + int(16)]).unwrap();
+        assert_eq!(probe.version, 11);
+        // And so can this one.
+        let mut newer = file.clone();
+        let json = br#"{"version":12}"#;
+        newer.extend(json);
+        newer[8..16].copy_from_slice(&(file.len() as u64).to_le_bytes());
+        newer[16..24].copy_from_slice(&(json.len() as u64).to_le_bytes());
+        assert!(matches!(parse(&newer), Err(FileError::TooNew(12))));
+    }
+
+    #[test]
+    fn what_looks_the_same_is_stored_once() {
+        let r = IRect::new(0, 0, 512, 512);
+        // As if each drawing had been imported on its own.
+        let drawing = |n: i32| {
+            let px = |i: i32| match (i % 512, i / 512) {
+                (x, y) if x < 128 && y < 128 => [(x * (n + 3)) as u8, (y * (n + 5)) as u8, 0, 255],
+                (x, y) if x < 384 => [(x * x / 50 + y * 7) as u8, (y * y / 30 + x) as u8, 9, 255],
+                _ => [50, 60, 70, 255],
+            };
+            Arc::new(Image::from_pixels(r, &(0..512 * 512).map(px).collect::<Vec<_>>()))
+        };
+        let mut p = Project::new("p", 512, 512, 24.0);
+        let l = p.shot_mut(0).layer_mut(0);
+        l.instances = vec![Instance::new(drawing(0), 1)];
+        let one = bytes(&p, "one");
+        let l = p.shot_mut(0).layer_mut(0);
+        l.instances = (0..10).map(|n| Instance::new(drawing(n), 1)).collect();
+        for small in [true, false] {
+            let path = temp("same");
+            match small {
+                true => save(&p, &path).unwrap(),
+                false => Journal::new(path.clone()).save(&p).unwrap(),
+            }
+            let file = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let q = parse(&file).unwrap();
+            let l = &q.shots[0].layers[0].instances;
+            assert!((0..10).all(|n| l[n].image.same_pixels(&drawing(n as i32))));
+            let ids: std::collections::HashSet<u64> =
+                l.iter().flat_map(|i| i.image.tiles().map(|t| t.1.id())).collect();
+            assert_eq!(ids.len(), 11 + 1 + 10, "what stands still, one colour, and what moves");
+            assert!(!small || file.len() < one.len() * 2, "{} after {}", file.len(), one.len());
+        }
+    }
+
+    #[test]
+    fn sounds_stay_where_they_are_and_are_found_again() {
+        let top = std::env::temp_dir().join(format!("anima-sounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (home, away) = (top.join("home"), top.join("away"));
+        std::fs::create_dir_all(home.join("audio")).unwrap();
+        let (wav, voice) = (home.join("audio/mix.wav"), vec![7; 300]);
+        std::fs::write(&wav, [5; 100_000]).unwrap();
+        let mut p = project();
+        let clip = |c: Clip| Sound::new(Arc::new(c), 0);
+        p.sounds = vec![clip(Clip::at(&wav)), clip(Clip::new("Voice 1", voice.clone()))];
+        let path = home.join("p.anima");
+        save(&p, &path).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 10_000, "only what has no other file is in it");
+        let at = |path: &Path| {
+            let p = load(path).unwrap();
+            assert_eq!((p.sounds[0].clip.name.as_str(), p.sounds[1].clip.name.as_str()), ("mix.wav", "Voice 1"));
+            assert_eq!(p.sounds[1].clip.inside(), Some(&voice[..]), "a recording is never lost");
+            p.sounds[0].clip.path().unwrap().to_owned()
+        };
+        assert_eq!(at(&path), wav);
+        // The whole folder moves, and then only the project.
+        std::fs::rename(&home, &away).unwrap();
+        assert_eq!(at(&away.join("p.anima")), away.join("audio/mix.wav"));
+        std::fs::rename(away.join("audio/mix.wav"), away.join("mix.wav")).unwrap();
+        assert_eq!(at(&away.join("p.anima")), away.join("mix.wav"));
+        // In a folder next to that of the project, on another computer.
+        let there = [top.join("a/film/scenes"), top.join("b/film/scenes")];
+        for dir in &there {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::create_dir_all(dir.with_file_name("audio")).unwrap();
+        }
+        let next = there[0].with_file_name("audio").join("mix.wav");
+        std::fs::write(&next, [5; 10]).unwrap();
+        p.sounds[0].clip = Arc::new(Clip::at(&next));
+        save(&p, &there[0].join("p.anima")).unwrap();
+        for file in ["scenes/p.anima", "audio/mix.wav"] {
+            std::fs::rename(top.join("a/film").join(file), top.join("b/film").join(file)).unwrap();
+        }
+        assert_eq!(at(&there[1].join("p.anima")), top.join("b/film/audio/mix.wav"));
+        // If it is gone, the project still knows what was there, also when it
+        // is saved again.
+        std::fs::remove_file(away.join("mix.wav")).unwrap();
+        let lost = load(&away.join("p.anima")).unwrap();
+        save(&lost, &away.join("p.anima")).unwrap();
+        assert_eq!(at(&away.join("p.anima")), wav);
+        // And the same with a recovery file, which is somewhere else.
+        Journal::new(top.join("r.anima")).save(&lost).unwrap();
+        assert_eq!(at(&top.join("r.anima")), wav);
+        std::fs::remove_dir_all(&top).unwrap();
+        // From Windows, with everything moved.
+        assert_eq!(
+            find("C:\\film\\a.wav", Some("C:\\film"), Some(Path::new("/nowhere"))),
+            Path::new("C:\\film\\a.wav")
+        );
+    }
+
+    #[test]
+    fn sounds_in_older_projects_become_files_only_if_they_are_the_same() {
+        let dir = std::env::temp_dir().join(format!("anima-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.anima");
+        std::fs::write(&path, include_bytes!("../tests/data/old.anima")).unwrap();
+        let clip = || load(&path).unwrap().sounds[0].clip.clone();
+        assert_eq!(clip().inside(), Some(&[1, 2, 3, 4, 5][..]));
+        std::fs::write(dir.join("voice.wav"), [1, 2, 3, 4, 6]).unwrap();
+        assert_eq!(clip().inside(), Some(&[1, 2, 3, 4, 5][..]), "another one of that name");
+        std::fs::write(dir.join("voice.wav"), [1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(clip().path(), Some(&*dir.join("voice.wav")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn layers_keep_their_motion() {
         let mut p = project();
-        let before = version(&p, "motion-none");
         let m = &mut p.shot_mut(0).layer_mut(0).motion;
         m.pivot = Some((12.5, -3.0));
         m.add_key(-4);
@@ -1374,18 +1653,14 @@ mod tests {
         m.curve_mut(Channel::X).set_handle(10, motion::Side::Right, (4.0, 9.0), false);
         let back = parse(&bytes(&p, "motion")).unwrap();
         assert_eq!(back.shots[0].layers[0].motion, p.shots[0].layers[0].motion);
-        assert!(before < 5 && version(&p, "motion-version") == 5);
         let m = &mut p.shot_mut(0).layer_mut(0).motion;
         m.curve_mut(Channel::Y).after = Beyond::Offset;
         m.curve_mut(Channel::X).set_handles(10, motion::Handles::Straight);
-        assert_eq!(version(&p, "motion-beyond"), 6);
         let back = parse(&bytes(&p, "motion-beyond")).unwrap();
         assert_eq!(back.shots[0].layers[0].motion, p.shots[0].layers[0].motion);
-        p.shot_mut(0).layer_mut(0).motion = Motion::default();
         p.shot_mut(0).camera.add_key(4, Default::default());
-        assert!(version(&p, "motion-ease") < 6);
         p.shot_mut(0).camera.set_ease(4, Ease::Bounce);
-        assert_eq!(version(&p, "motion-ease"), 6);
+        assert_eq!(parse(&bytes(&p, "motion-ease")).unwrap().shots[0].camera, p.shots[0].camera);
         // Nonsense does no harm.
         let key = (3, f32::INFINITY, Ease::Smooth, Some((5.0, 1.0)), Some((f32::NAN, 0.0)));
         let far = (i32::MAX, 0.0, Ease::Smooth, None, None);
@@ -1400,7 +1675,6 @@ mod tests {
     #[test]
     fn a_shot_keeps_its_guide() {
         let mut p = project();
-        let before = version(&p, "guide-none");
         for kind in crate::guide::Kind::ALL {
             let mut g = Guide::new(kind, p.canvas());
             g.move_by(12.0, -7.5);
@@ -1409,9 +1683,6 @@ mod tests {
             let back = parse(&bytes(&p, "guide")).unwrap();
             assert_eq!(back.shots[0].guide, p.shots[0].guide, "{kind:?}");
         }
-        assert!(before < 8 && version(&p, "guide-version") == 8);
-        p.shot_mut(0).guide = None;
-        assert_eq!(version(&p, "guide-gone"), before);
     }
 
     #[test]
@@ -1420,14 +1691,12 @@ mod tests {
         let c = &mut p.shot_mut(0).camera;
         c.add_key(-4, Pose::default());
         c.add_key(20, Pose { x: 90.0, y: -4.0, zoom: 2.0, turn: 15.0 });
-        assert!(version(&p, "camera-whole") < 6, "older versions of the program can still open it");
         let mut m = p.shots[0].camera.curves();
         m.curve_mut(Channel::X).set_handle(20, motion::Side::Left, (-9.0, 30.0), false);
         m.curve_mut(Channel::Turn).set_handles(-4, motion::Handles::Straight);
         m.curve_mut(Channel::ScaleX).after = Beyond::Mirror;
         m.curve_mut(Channel::Y).clear_keys(0);
         p.shot_mut(0).camera = Camera::from_curves(&m);
-        assert_eq!(version(&p, "camera-curves"), 7);
         let back = parse(&bytes(&p, "camera-curves")).unwrap();
         assert!(back.shots[0].camera == p.shots[0].camera && back.shots[0].camera.whole().is_none());
         // Nonsense does no harm.
@@ -1439,14 +1708,14 @@ mod tests {
     }
 
     /// Uses everything version 3 has, and with `new` the nodes that came later.
-    fn with_nodes(new: bool) -> Project {
+    fn with_nodes() -> Project {
         let mut p = project();
         p.groups[1].depth = 0.5;
         p.groups.push(Group::new("Fog", 3));
         let fog = p.groups[4].id;
         let mut look = Look::for_shot("Night", &p.shots[0]);
         let file = Arc::new(File::new("paper.png", vec![9; 50]));
-        for k in crate::comp::SPECS.iter().filter(|s| s.kind != Kind::Output && (new || !s.kind.is_new())) {
+        for k in crate::comp::SPECS.iter().filter(|s| s.kind != Kind::Output) {
             let mut n = Node::new(k.kind, [3.0, -4.5]);
             n.muted = k.kind == Kind::Blur;
             let id = n.id;
@@ -1472,44 +1741,13 @@ mod tests {
         shot.camera.add_key(12, Pose { x: 5.0, y: -6.0, zoom: 0.5, turn: 15.0 });
         shot.camera.set_ease(12, Ease::Linear);
         p.looks = vec![Arc::new(look), Arc::new(copy)];
-        p.film_look = new.then(|| p.looks[0].id);
+        p.film_look = Some(p.looks[0].id);
         p
     }
 
     #[test]
     fn cameras_groups_and_looks_are_kept() {
-        let mut p = project();
-        assert_eq!(version(&p, "v3a"), 1);
-        p.shot_mut(1).camera.set(0, Pose { x: 1.0, ..Pose::default() });
-        assert_eq!(version(&p, "v3a"), 3);
-        let mut p = project();
-        p.groups.swap(0, 1);
-        assert_eq!(version(&p, "v3a"), 3);
-
-        assert_eq!(version(&with_nodes(false), "v3b"), 3, "older versions of the program can still open it");
-        let p = with_nodes(true);
-        assert_eq!(version(&p, "v3b"), 10);
-        // An outline that follows all that is painted is as old as outlines are.
-        let mut old = p.clone();
-        for l in old.looks.clone() {
-            let nodes = &mut old.look_mut(l.id).unwrap().nodes;
-            nodes.iter_mut().filter(|n| n.kind == Kind::Outline).for_each(|n| n.set_number("follow", 1.0));
-        }
-        assert_eq!(version(&old, "v3b"), 9);
-        // New values of nodes that there have always been.
-        for (kind, key, value, want) in [
-            (Kind::Glow, "type", 1.0, 3),
-            (Kind::Glow, "type", 2.0, 9),
-            (Kind::LensBlur, "shape", 2.0, 3),
-            (Kind::LensBlur, "shape", 6.0, 9),
-            (Kind::LensBlur, "rim", 20.0, 9),
-        ] {
-            let mut p = with_nodes(false);
-            let id = p.looks[0].id;
-            let n = p.look_mut(id).unwrap().nodes.iter_mut().find(|n| n.kind == kind).unwrap();
-            n.set_number(key, value);
-            assert_eq!(version(&p, "v9"), want, "{kind:?} {key} {value}");
-        }
+        let p = with_nodes();
         let q = parse(&bytes(&p, "v3c")).unwrap();
         assert!(p.groups.iter().zip(&q.groups).all(|(a, b)| a.same_as(b)) && q.groups.len() == 5);
         let (a, b) = (&p.shots[0], &q.shots[0]);
@@ -1542,7 +1780,7 @@ mod tests {
 
     #[test]
     fn outlines_from_before_stay_what_they_were() {
-        let p = with_nodes(true);
+        let p = with_nodes();
         let mut dto = look_out(&p.looks[0], &p, &mut Vec::new());
         let follow = |l: &Look| {
             let n = l.nodes.iter().find(|n| n.kind == Kind::Outline).unwrap();
@@ -1558,7 +1796,7 @@ mod tests {
 
     #[test]
     fn node_groups_are_kept() {
-        let mut p = with_nodes(true);
+        let mut p = with_nodes();
         let look = p.looks[0].id;
         let blur = p.looks[0].nodes.iter().find(|n| n.kind.spec().params.iter().any(|p| p.key == "size")).unwrap().id;
         let a = p.make_node_group(look, &[blur], "Inner").unwrap();
@@ -1572,7 +1810,6 @@ mod tests {
         p.graph_mut(look).unwrap().node_mut(b).unwrap().set_number(&key, 33.0);
         // The outer one first: it uses one that is read later.
         p.node_groups.reverse();
-        assert_eq!(version(&p, "g1"), 10);
         let q = parse(&bytes(&p, "g2")).unwrap();
         assert_eq!(q.node_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Outer", "Inner"]);
         let outer = |n: &&Node| n.group.as_ref().is_some_and(|g| g.id == q.node_groups[0].id);
@@ -1584,32 +1821,28 @@ mod tests {
         // Without any look they are still there.
         let mut only = Project::new("p", 8, 8, 24.0);
         only.node_groups = p.node_groups.clone();
-        assert_eq!((version(&only, "g3"), parse(&bytes(&only, "g4")).unwrap().node_groups.len()), (9, 2));
+        assert_eq!(parse(&bytes(&only, "g4")).unwrap().node_groups.len(), 2);
         // Links to groups and nodes that do not exist.
         let good = bytes(&p, "g5");
+        let text = manifest(&good);
         for (from, to) in [("\"group\":0", "\"group\":7"), ("\"group\":1", "\"group\":0"), ("\"node\":0", "\"node\":9")]
         {
-            let at = u64::from_le_bytes(good[8..16].try_into().unwrap()) as usize;
-            let json = String::from_utf8(good[at..].to_vec()).unwrap();
-            assert!(json.contains(from), "{from}");
-            let json = json.replace(from, to);
-            let mut bad = good[..at].to_vec();
-            bad.extend(json.as_bytes());
-            bad[16..24].copy_from_slice(&(json.len() as u64).to_le_bytes());
-            let q = parse(&bad).unwrap();
+            assert!(text.contains(from), "{from}");
+            let q = parse(&with_manifest(&good, text.replace(from, to).as_bytes())).unwrap();
             crate::comp::final_px(&q, &q.shots[0], 0, true);
         }
     }
 
     #[test]
     fn damaged_looks_are_loaded_as_well_as_possible() {
-        let good = bytes(&with_nodes(true), "v3d");
-        let at = u64::from_le_bytes(good[8..16].try_into().unwrap()) as usize;
+        let good = bytes(&with_nodes(), "v3d");
+        let text = manifest(&good);
         // Numbers, names and brackets of the description changed at random.
         for i in 0..6000usize {
-            let mut bad = good.clone();
-            let place = at + i.wrapping_mul(7919) % (good.len() - at);
+            let mut bad = text.clone().into_bytes();
+            let place = i.wrapping_mul(7919) % bad.len();
             bad[place] = b"0123456789-.e\",[]{}nul"[i % 22];
+            let bad = with_manifest(&good, &bad);
             if let Ok(p) = parse(&bad) {
                 let small = p.width as u64 * p.height as u64 <= 1 << 18;
                 if i % 40 == 0 && small && p.shots.first().is_some_and(|s| !s.is_empty()) {
@@ -1619,7 +1852,6 @@ mod tests {
             }
         }
         // Circles, sockets and nodes that do not exist.
-        let text = String::from_utf8(good[at..].to_vec()).unwrap();
         for (from, to) in [
             ("\"links\":[", "\"links\":[[2,2,0],[5,2,0],[2,5,0],[1,2,900],[4000000000,1,0],"),
             ("\"kind\":\"mix\"", "\"kind\":\"unheard_of\""),
@@ -1628,10 +1860,7 @@ mod tests {
             ("\"pictures\":[0,0]", "\"pictures\":[0,8]"),
         ] {
             assert!(text.contains(from), "{from}");
-            let json = text.replace(from, to);
-            let mut bad = good[..at].to_vec();
-            bad[16..24].copy_from_slice(&(json.len() as u64).to_le_bytes());
-            bad.extend(json.as_bytes());
+            let bad = with_manifest(&good, text.replace(from, to).as_bytes());
             let p = parse(&bad).unwrap_or_else(|e| panic!("{to}: {e}"));
             let scene = crate::comp::Scene { scale: 0.1, ..crate::comp::Scene::new(&p, &p.shots[0], 1) };
             assert!(crate::comp::picture(&scene).is_some());
@@ -1729,7 +1958,6 @@ mod tests {
     #[test]
     fn the_edited_film_is_kept() {
         let p = with_film();
-        assert_eq!(version(&p, "v4a"), 4);
         let q = parse(&bytes(&p, "v4b")).unwrap();
         assert_eq!((q.cuts.len(), q.cut, q.media.len()), (2, 1, 3));
         for (a, b) in p.cuts.iter().zip(&q.cuts) {
@@ -1754,8 +1982,18 @@ mod tests {
         let movies = q.movies();
         assert_eq!((movies.len(), movies[0].width, movies[0].fps, movies[0].alpha), (1, 320, 29.97, true));
         assert_eq!(movies[0].path, Path::new("/somewhere/m.mp4"));
-        assert_eq!(movies[0].sound.as_ref().unwrap().file(), [5; 40]);
+        assert_eq!(movies[0].sound.as_ref().unwrap().inside(), Some(&[5; 40][..]));
         assert_eq!(q.media[0], c.audio[0].strips[0].source, "stored once");
+        // Its sound is a copy that only older versions made. It stays until the
+        // movie is there again. Of others there is none in the file.
+        let mut now = p.clone();
+        let mut m = Movie::new("n.mp4".into(), "/somewhere/n.mp4".into(), (320, 240), 24.0, 3.5);
+        m.sound = Some(Arc::new(Clip::of_movie(&m.path)));
+        now.media = vec![film::Source::Movie(Arc::new(m))];
+        now.cuts.clear();
+        let file = bytes(&now, "n");
+        assert!(!manifest(&file).contains("\"clips\""));
+        assert!(parse(&file).unwrap().movies()[0].sound.as_ref().is_some_and(|s| s.is_of_movie()));
         // Movies are found beside the project when they are gone from their place.
         let dir = std::env::temp_dir().join(format!("anima-near-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1768,12 +2006,13 @@ mod tests {
     #[test]
     fn damaged_films_never_break_the_rules() {
         let good = bytes(&with_film(), "v4c");
-        let at = u64::from_le_bytes(good[8..16].try_into().unwrap()) as usize;
+        let text = manifest(&good);
         let mut opened = 0;
         for i in 0..6000usize {
-            let mut bad = good.clone();
-            let place = at + i.wrapping_mul(7919) % (good.len() - at);
+            let mut bad = text.clone().into_bytes();
+            let place = i.wrapping_mul(7919) % bad.len();
             bad[place] = b"0123456789-.e\",[]{}nul"[i % 22];
+            let bad = with_manifest(&good, &bad);
             let Ok(p) = parse(&bad) else { continue };
             opened += 1;
             for c in &p.cuts {
