@@ -718,6 +718,7 @@ pub const TABLE: &[Section] = &[
             (Mode(StrokeMode::Light), "Paint: light", &[k(N, Key::F6)]),
             (Mode(StrokeMode::Recolor), "Paint: recolour", &[k(N, Key::F7)]),
             (Mode(StrokeMode::Smudge), "Paint: smudge", &[k(N, Key::F8)]),
+            (Mode(StrokeMode::Blend), "Paint: blend", &[k(N, Key::F9)]),
             (Shape(Form::Free, true), "Filled freehand shape", &[]),
             (Shape(Form::Free, false), "Closed freehand line", &[]),
             (Shape(Form::Rect, true), "Filled rectangle", &[]),

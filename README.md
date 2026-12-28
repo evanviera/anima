@@ -9,6 +9,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **[Draw and hold](#draw-and-hold):** hold the pen still at the end of a rough line, circle or box, and it becomes a clean one, as clean as you like. **[Push](#pushing-lines)** a line that is not quite right into place.
 - **[Pencil](#pencil)** with any of your brushes and hard edges only, and **[gradients](#gradients)** that you can still change after you have drawn them.
 - **[Lasso fill](#lasso-fill):** draw around an area and see it fill while the pen moves, with colour that varies like clouds, brush strokes, facets or any pattern.
+- **[Blending](#blending):** a stroke from one colour of your picture to another one leaves a clean gradient between the two, with any brush.
 - **[Paint mode](#painting):** a large canvas with the layers of the shot and no timeline, for backgrounds and design. With [adjustments and filters](#adjustments-and-filters), a wand, distort and warp, and a picture to look at beside it.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only, also across cuts. Shift and trace. Flipping with a key and the pen.
@@ -64,6 +65,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Draw / erase | `B` / `E`, or erase with the right mouse button |
 | Pencil / gradient | `T` / `Shift+F` |
 | Lasso fill | `Shift+L` |
+| Blend two colours / paint normally again | `F9` / `F2` |
 | Size of the brush | `[` `]`, `Shift` + wheel, or hold `C` and drag |
 | New drawing, duplicate, split | `N` `D` `K` |
 | Hold longer / shorter | `=` / `-`, or drag the [handles](#timing) of a drawing |
@@ -269,6 +271,19 @@ Take the lasso fill (`Shift+L`) and draw around an area. It fills with your colo
 - **It can move.** Each area and each drawing gets a texture of its own, so the colour lives when you play the shot. Turn off *New for each area and drawing* and it stays in place on the canvas; areas next to each other then fit together.
 - `Enter` fills the same area again, also on several selected drawings.
 - *Smoothing* calms the outline. *Hard edges* and the mode work as with the other tools, and the fill keeps to a selection. On colour layers it is always even.
+
+## Blending
+
+Choose *Blend* as the mode of the brush, the pencil, the line or the lasso fill (`F9`; `F2` goes back to normal painting). The stroke then takes its colours from the picture and not from the palette: it goes from the colour where you press down to the one where you lift the pen.
+
+- **Only these two colours count.** What lies between them is painted over. All of the stroke changes while you draw, so move the pen until it looks right.
+- **Every brush keeps its texture, opacity and pressure,** and all of them give a clean gradient, also bristles, scattered tips and brushes made from drawings.
+- The gradient follows the stroke, around curves as well. In a lasso fill it goes straight from where you began to where the pen is, and the texture and colour jitter vary it.
+- **Where there is no paint, the stroke fades to nothing.** So a stroke from the inside of an area to the outside softens its edge, and paint that is in the way fades with it.
+- *Look at all layers* takes the colours from everything you see. Turn it off to take them only from the layer you paint on. The paint goes on the current layer in both cases, so a blend can have a layer of its own.
+- The colour is that of a small spot under the pen, so grainy paint gives its overall colour.
+
+[Smudge](#the-basics) (`S`) is something else: it drags the paint along that is there.
 
 ## Pushing lines
 

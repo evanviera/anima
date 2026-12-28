@@ -6,6 +6,7 @@ use crate::canvas::Gesture;
 use crate::keys::in_words;
 use crate::repeat::{Action, Spot, Work};
 use crate::{panels, theme};
+use anima_core::between::{Across, Ends, Seen};
 use anima_core::brush::{steadied, InputSample, Pattern};
 use anima_core::color::rgb_to_hsv;
 use anima_core::varied::{Texture, Variation, Varied};
@@ -62,6 +63,8 @@ pub struct Sweep {
     pen: Vec<InputSample>,
     erase: bool,
     colors: Arc<Varied>,
+    /// What there was before, if the colours come from there.
+    seen: Option<Seen>,
     params: StrokeParams,
     opacity: f32,
     /// For how many places of the pen `image` is.
@@ -78,6 +81,15 @@ impl Sweep {
     fn outline(&self, smoothing: f32) -> Vec<Point> {
         steadied(&self.pen, smoothing).iter().map(|s| (s.x, s.y)).collect()
     }
+}
+
+/// The size of the spots where a blend looks for its two colours.
+const SPOT: f32 = 4.0;
+
+/// From the colour where an outline begins to the one where it ends.
+fn across(seen: &Seen, outline: &[Point]) -> Option<Across> {
+    let (from, to) = (*outline.first()?, *outline.last()?);
+    Some(Across { from, to, ends: Ends(seen.at(from, SPOT), seen.at(to, SPOT)) })
 }
 
 /// Every drawing gets a texture of its own.
@@ -108,9 +120,14 @@ impl App {
         let mask = Mask::enclosed(self.project.sheet(), points);
         let (how, pattern) = (self.lasso_variation(params.mode), self.lasso_pattern());
         let (moves, opacity) = (self.prefs.lasso.moves, self.prefs.lasso.covers());
+        let (sight, outline) = (self.sight(params.mode), points.to_vec());
         Box::new(move |at: Spot, i| {
             let seed = if moves { on_drawing(seed, at.1) } else { 0 };
-            Some(Varied::new(&how, &params, seed, pattern.clone()).paint(i, &mask, opacity, &params))
+            let colors = Varied::new(&how, &params, seed, pattern.clone());
+            Some(match &sight {
+                Some(s) => colors.paint_across(i, &mask, opacity, &params, &across(&s.on(at, i), &outline)?),
+                None => colors.paint(i, &mask, opacity, &params),
+            })
         })
     }
 
@@ -121,6 +138,7 @@ impl App {
         let seed = if self.prefs.lasso.moves { on_drawing(seed, target.frame) } else { 0 };
         let colors = Varied::new(&self.lasso_variation(params.mode), &params, seed, self.lasso_pattern());
         Some(Sweep {
+            seen: self.sight(params.mode).map(|s| s.on(target.spot(), &target.image)),
             image: target.image.clone(),
             target,
             pen: vec![from],
@@ -149,6 +167,10 @@ impl App {
         if Arc::ptr_eq(&s.image, &s.target.image) {
             return;
         }
+        if s.seen.is_some() && s.image.same_pixels(&s.target.image) {
+            self.canvas.retire_image(&s.image, &s.target.image);
+            return self.nothing_to_blend();
+        }
         if !s.erase {
             self.remember_color();
         }
@@ -164,11 +186,14 @@ fn fill(s: &mut Sweep, sheet: IRect, smoothing: f32) -> Vec<u64> {
         return Vec::new();
     }
     s.drawn = s.pen.len();
-    let mask = Mask::enclosed(sheet, &s.outline(smoothing));
-    // A click fills nothing.
-    let new = match mask.is_empty() {
-        true => s.target.image.clone(),
-        false => Arc::new(s.colors.paint(&s.target.image, &mask, s.opacity, &s.params)),
+    let outline = s.outline(smoothing);
+    let mask = Mask::enclosed(sheet, &outline);
+    let base = &s.target.image;
+    let new = match s.seen.as_ref().map(|seen| across(seen, &outline)) {
+        // A click fills nothing.
+        _ if mask.is_empty() => base.clone(),
+        Some(Some(a)) => Arc::new(s.colors.paint_across(base, &mask, s.opacity, &s.params, &a)),
+        _ => Arc::new(s.colors.paint(base, &mask, s.opacity, &s.params)),
     };
     let old = std::mem::replace(&mut s.image, new);
     // Those in the middle of the area go on as they are.
@@ -328,6 +353,7 @@ mod tests {
             pen: Vec::new(),
             erase: false,
             colors: Arc::new(Varied::new(&how, &params, 1, None)),
+            seen: None,
             params,
             opacity: 1.0,
             drawn: 0,
@@ -367,5 +393,29 @@ mod tests {
     fn each_drawing_has_its_own_texture() {
         let all: std::collections::HashSet<u64> = (0..500).map(|frame| on_drawing(7, frame)).collect();
         assert_eq!(all.len(), 500);
+    }
+    #[test]
+    fn it_blends_from_where_it_began_to_where_the_pen_is() {
+        let sheet = IRect::from_size(400, 400);
+        let bar = |i: &Image, r: IRect, c: [f32; 3]| {
+            anima_core::paint::through(i, &Mask::full(r), &StrokeParams::new(c, sheet))
+        };
+        let base = bar(&Image::new(), IRect::new(0, 0, 60, 400), [1.0, 0.0, 0.0]);
+        let base = Arc::new(bar(&base, IRect::new(340, 0, 400, 400), [0.0, 0.0, 1.0]));
+        let mut s = sweep(Texture::Plain, &base, sheet);
+        s.seen = Some(Seen::drawing(&base));
+        // Up and over to the other side.
+        for (x, y) in [(30.0, 380.0), (30.0, 20.0), (200.0, 20.0), (370.0, 20.0), (370.0, 200.0), (370.0, 380.0)] {
+            s.go_on(InputSample { x, y, ..Default::default() });
+            fill(&mut s, sheet, 0.0);
+        }
+        assert_eq!((s.image.get(31, 370), s.image.get(368, 300)), ([254, 0, 1, 255], [1, 0, 254, 255]));
+        let middle = s.image.get(200, 200);
+        assert!((126..=129).contains(&middle[0]) && (126..=129).contains(&middle[2]) && middle[3] == 255, "{middle:?}");
+        // Done later it is the same.
+        let outline = s.outline(0.0);
+        let a = across(&Seen::drawing(&base), &outline).unwrap();
+        let again = s.colors.paint_across(&base, &Mask::enclosed(sheet, &outline), 1.0, &s.params, &a);
+        assert!(again.same_pixels(&s.image));
     }
 }
