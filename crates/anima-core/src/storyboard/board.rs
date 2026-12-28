@@ -494,6 +494,8 @@ pub(super) fn is_sound(name: &str) -> bool {
 
 fn curve(column: Elem) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::new();
+    // How many frames a key is eased for: after it, and before it.
+    let mut eases: Vec<(f64, f64)> = Vec::new();
     for p in column.all("points") {
         let (Some(at), Some(value)) = (p.number("x"), p.number("y")) else { continue };
         // `lhx` and so on would be the steps, but not in the curve of a path.
@@ -501,7 +503,47 @@ fn curve(column: Elem) -> Vec<Point> {
         if out.last().is_none_or(|l| l.at < at) {
             let (before, after) = (step("lx", "ly"), step("rx", "ry"));
             out.push(Point { at, value, before, after, holds: p.raw("constSeg") == Some("true") });
+            eases.push((frames(p, "easeIn"), frames(p, "easeOut")));
         }
+    }
+    eased(out, &eases)
+}
+
+/// Velocities can be written as `easeIn="frames,angle"` instead of handles. Going
+/// by the angles, `easeIn` points on from its key and `easeOut` back from it.
+fn frames(p: Elem, name: &str) -> f64 {
+    let first = p.raw(name).and_then(|v| v.split(',').next()?.trim().parse::<f64>().ok());
+    first.filter(|v| v.is_finite()).map_or(0.0, |v| v.max(0.0))
+}
+
+/// Even speed in between, and a third of the way at an end that is eased. This
+/// was found by measuring where the camera is in the pictures of real boards.
+fn eased(points: Vec<Point>, eases: &[(f64, f64)]) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(points.len());
+    for (i, mut b) in points.into_iter().enumerate() {
+        if let Some(a) = out.last_mut().filter(|a| !a.holds) {
+            let long = b.at - a.at;
+            let (from, to) = (eases[i - 1].0, eases[i].1);
+            // Two that would overlap share the time there is.
+            let fit = (long / (from + to).max(1e-9)).min(1.0);
+            let (from, to) = (from * fit, to * fit);
+            let speed = (b.value - a.value) / (long - (from + to) * 2.0 / 3.0);
+            let (start, first) = (a.at, a.value);
+            let still = (0.0, 0.0);
+            if from > 0.0 {
+                a.after = (from / 3.0, 0.0);
+                let part = speed * from / 3.0;
+                let before = (-from / 3.0, -part);
+                out.push(Point { at: start + from, value: first + part, before, after: still, holds: false });
+            }
+            if to > 0.0 {
+                let part = speed * to / 3.0;
+                let after = (to / 3.0, part);
+                out.push(Point { at: b.at - to, value: b.value - part, before: still, after, holds: false });
+                b.before = (-to / 3.0, 0.0);
+            }
+        }
+        out.push(b);
     }
     out
 }

@@ -604,6 +604,37 @@ fn layers_and_cameras_move() {
 }
 
 #[test]
+fn eased_paths_start_and_stop_gently() {
+    let peg = r#"<position><attr3dpath col="path"/></position>"#;
+    let camera = module("CAMERA", "Camera", "", false) + &module("PEG", "Camera-Peg", peg, false);
+    // How far the camera is on its way in some frames, from 0 to 1.
+    let gone = |first: &str, last: &str, frames: [i32; 4]| {
+        let path = format!(
+            r#"<column type="2" name="path"><path3D><points><pt val="0,0,0" lockedInTime="1"/>
+            <pt val="12,0,0" lockedInTime="62"/></points></path3D><velocity><points>
+            <pt x="1" y="0" constSeg="false" {first}/><pt x="62" y="1" constSeg="false" {last}/></points></velocity></column>"#
+        );
+        let board = project(&[
+            scene("top", &follow(&[("s", 62)]), "", &[], ""),
+            scene("s", &(follow(&[("p", 62)]) + &path), &camera, &[("Camera", "Camera-Peg")], &named("1")),
+            panel("p", &[("Wheel", "red", "")], ("", ""), &[]),
+        ]);
+        let got = imported("eased", &board, &drawings()).unwrap();
+        let camera = &got.project.shots[0].camera;
+        frames.map(|f| (camera.at(f).x - camera.at(0).x) as f64 / (camera.at(61).x - camera.at(0).x) as f64)
+    };
+    let near = |a: [f64; 4], b: [f64; 4]| assert!((0..4).all(|i| (a[i] - b[i]).abs() < 0.003), "{a:?} {b:?}");
+    let (none, stop) = (r#"easeIn="0,0" easeOut="0,180""#, r#"easeIn="0,0" easeOut="24,180""#);
+    near(gone(none, none, [0, 15, 30, 61]), [0.0, 0.2459, 0.4918, 1.0]);
+    near(gone(none, stop, [0, 37, 48, 61]), [0.0, 0.8222, 0.9718, 1.0]);
+    // The same the other way round, and what points away from the path is nothing.
+    let start = r#"easeIn="24,0" easeOut="9,180""#;
+    near(gone(start, r#"easeIn="62,0" easeOut="0,180""#, [0, 13, 24, 61]), [0.0, 0.0282, 0.1778, 1.0]);
+    // More than there is time for: half for each.
+    near(gone(r#"easeIn="80,0""#, r#"easeOut="80,180""#, [0, 15, 46, 61]), [0.0, 0.0595, 0.9405, 1.0]);
+}
+
+#[test]
 fn dissolves_and_captions_are_kept() {
     let cuts = r#"<column type="0" name="seq"><warpSeq exposures="1-10" id="a" start="1" end="10"/>
         <transitionSeq exposures="7-10" type="Wipe"/><warpSeq exposures="7-20" id="b" start="1" end="14"/></column>"#;
