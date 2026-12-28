@@ -113,11 +113,13 @@ fn visuals() -> egui::Visuals {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Brush,
+    Pencil,
     Eraser,
     Smudge,
     Line,
     Shape,
     Fill,
+    Gradient,
     Picker,
     Rect,
     Lasso,
@@ -184,6 +186,7 @@ impl Icon {
     fn path(self) -> &'static str {
         match self {
             Icon::Brush => "M 20 3 C 16 5 11 10 9.5 13 L 12 15.5 C 15 14 19 8.5 20 3 M 9 14 C 6.5 14 5.5 16 5.5 18 C 5.5 19.5 4.5 20.5 3 20.5 C 7 22 12 20.5 11.5 16.3",
+            Icon::Pencil => "M 4 20 L 5.2 15.2 L 16 4.4 L 19.6 8 L 8.8 18.8 Z M 13.6 6.8 L 17.2 10.4 M 5.2 15.2 L 8.8 18.8",
             Icon::Eraser => "M 13 4 L 20 11 L 11 20 L 7.5 20 L 3.5 16 L 3.5 13.5 Z M 8.5 8.5 L 15.5 15.5 M 11 20 L 20 20",
             Icon::Smudge => "M 9.5 15 L 9.5 5 C 9.5 3 12.5 3 12.5 5 L 12.5 10.5 L 17 11.6 C 18.5 12 19 13 18.8 14.4 L 18.2 18 M 9.5 11.5 L 7.4 13 C 6.4 13.8 6.6 15 7.2 16 L 8.5 18 M 3 21 C 6 18.5 8 23 11 21 C 14 19 16 23 21 20.5",
             Icon::Shape => "M 4 4 L 15 4 L 15 11 M 4 4 L 4 15 L 9 15 O 15 15.5 5.5",
@@ -224,6 +227,7 @@ impl Icon {
             Icon::Guide => "M 2.5 7 L 21.5 7 M 12 11 L 12 20.5 M 2.5 7 L 12 11 L 21.5 7 M 2.5 7 L 12 20.5 L 21.5 7",
             Icon::Line => "M 5 19 L 19 5 O 5 19 1.6 O 19 5 1.6",
             Icon::Fill => "M 10 3 L 19 12 L 11 20 C 10.5 20.5 9.5 20.5 9 20 L 3.5 14.5 C 3 14 3 13 3.5 12.5 L 11.5 4.5 M 4 13 L 18 13 M 20.5 15.5 C 22 18 22.2 20.5 20.5 20.5 C 18.8 20.5 19 18 20.5 15.5",
+            Icon::Gradient => "M 3 5 L 21 5 L 21 19 L 3 19 Z F M 3 5 L 8 5 L 8 19 L 3 19 Z F M 9.4 5 L 12 5 L 12 19 L 9.4 19 Z F M 14 5 L 15.4 5 L 15.4 19 L 14 19 Z M 18 5 L 18 19",
             Icon::Picker => "M 14 6 L 18 10 M 12 6.5 L 17.5 12 M 15 7 L 17 5 C 18.5 3.5 20.5 5.5 19 7 L 17 9 M 13.5 8 L 5.5 16 L 4.5 19.5 L 8 18.5 L 16 10.5",
             Icon::Rect => "M 4 8 L 4 4 L 8 4 M 11 4 L 13 4 M 16 4 L 20 4 L 20 8 M 20 11 L 20 13 M 20 16 L 20 20 L 16 20 M 13 20 L 11 20 M 8 20 L 4 20 L 4 16 M 4 13 L 4 11",
             Icon::Lasso => "M 8 16 C 0 13 3 5 12 5 C 21 5 23 13 15 15.5 C 12 16.5 9 16 7.5 15 C 5.5 13.5 9 12 9.5 14.5 C 10 17 8 19 5.5 20.5",

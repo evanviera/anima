@@ -5,7 +5,7 @@
 //! kept as places along it, so they stay there whatever happens to it, and a
 //! perspective can never fall apart.
 
-use crate::geom::IRect;
+use crate::geom::{Affine, IRect};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -165,6 +165,18 @@ impl Guide {
             spacing: n(self.spacing).clamp(4.0, 4000.0),
             ..self
         }
+    }
+
+    /// Goes along when everything gets `k` times as large and is put elsewhere.
+    pub(crate) fn resize(&mut self, k: f32, way: &Affine) {
+        for p in [&mut self.eye, &mut self.corner] {
+            *p = way.apply(p.0, p.1);
+        }
+        self.one *= k;
+        self.two = self.two.map(|v| v * k);
+        self.third = (self.third.0 * k, self.third.1 * k);
+        self.spacing *= k;
+        *self = self.sane();
     }
 
     pub fn move_by(&mut self, dx: f32, dy: f32) {

@@ -41,6 +41,11 @@ impl Pose {
         }
     }
 
+    /// The same on paper that is `k` times as large.
+    pub(crate) fn larger(&self, k: f32) -> Pose {
+        Pose { x: self.x * k, y: self.y * k, ..*self }
+    }
+
     /// One value of it. The zoom goes by the name of a scale.
     pub fn get(&self, c: Channel) -> f32 {
         match c {
@@ -190,6 +195,14 @@ impl Camera {
         match &self.0 {
             Way::Whole(v) => curves_of(v),
             Way::Curves(m) => Motion::clone(m),
+        }
+    }
+
+    /// Goes along when the paper gets `k` times as large.
+    pub(crate) fn resize(&mut self, k: f32) {
+        match &mut self.0 {
+            Way::Whole(v) => *v = v.map(|p| p.larger(k)),
+            Way::Curves(m) => m.larger(k),
         }
     }
 

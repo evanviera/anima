@@ -6,7 +6,8 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 
 - **Pixel brushes** with pressure, tilt, texture, dual brushes and scattering. **Photoshop `.abr` brushes** import directly. There is a set for storyboards.
 - **[Perspective guides](#perspective-guides)** that you put on your drawing by its corners and edges, or that fit themselves to it. Your lines go along them.
-- **[Draw and hold](#draw-and-hold):** hold the pen still at the end of a rough line, circle or box, and it becomes a clean one. **[Push](#pushing-lines)** a line that is not quite right into place.
+- **[Draw and hold](#draw-and-hold):** hold the pen still at the end of a rough line, circle or box, and it becomes a clean one, as clean as you like. **[Push](#pushing-lines)** a line that is not quite right into place.
+- **[Pencil](#pencil)** with any of your brushes and hard edges only, and **[gradients](#gradients)** that you can still change after you have drawn them.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
@@ -17,7 +18,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **Sound** under the layers of a shot or the whole project, with its waveform, heard while you play and scrub, and exported with the movie.
 - **Your keys:** every key can be changed, kept in presets and shared as a file. There are layouts in the style of TVPaint and Storyboard Pro, and the key files of TVPaint, Storyboard Pro and Blender can be imported.
 - Folders, clipping, all the Photoshop blend modes, selections, shapes, smudge, transform of one or many drawings, brushes made from your own drawings, and a fill that closes gaps in the line.
-- **Imports** TVPaint projects and Photoshop files as real layers.
+- **Imports** TVPaint and Storyboard Pro projects and Photoshop files as real layers.
 - **Exports** PNG sequences and GIF, and MP4 and ProRes 4444 if [ffmpeg](https://ffmpeg.org) is installed.
 - **AI apps** such as Claude can help with everything around the drawing, if you turn that on: setting up shots, finding what is left to do, laying out an animatic.
 - One program file for Windows, macOS and Linux. Nothing to install besides it.
@@ -50,7 +51,7 @@ It tests and builds Anima for both kinds of Mac, signs it, has Apple check it, t
 
 Without a Mac, the workflow *Release for macOS* under *Actions* does the same on GitHub's and leaves a draft. It reads the repository secrets `APPLE_CERTIFICATE` (the `.p12` file of the certificate as base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific password), `APPLE_TEAM_ID` and `KEYCHAIN_PASSWORD` (any random text). `scripts/add-signing-secrets.sh`, run on the Mac that has the certificate, asks for what it needs and puts them all there.
 
-**Updates:** once a day Anima asks GitHub whether there is a newer release, and offers it at the top right of the window. *Look for updates…* in the *View* menu does so at once, and has the switch to turn it off. Nothing about you or your work is sent. The new version loads while you go on working and takes the place of the old one when you quit. On macOS this happens in the app; other systems are not part of the releases yet.
+**Updates:** once a day Anima asks GitHub whether there is a newer release, and offers it at the top right of the window. *Look for updates…* in the *Help* menu, on a Mac also in the *Anima* menu at the top of the screen, does so at once, and has the switch to turn it off. Nothing about you or your work is sent. The new version loads while you go on working and takes the place of the old one when you quit. On macOS this happens in the app; other systems are not part of the releases yet.
 
 A release describes its update in `update.json`. The app takes that file only with a signature by the update key of Anima, the download only if it is the file that is described there, and the new app only if Apple's tools say that it comes from the same developer. The private half of the key is in the repository secret `ANIMA_UPDATE_KEY`. `scripts/make-update-key.sh` makes it once, keeps it in a file of your choice and puts it there. The public half is in `crates/anima-app/src/update-key.txt`; a release stops if the two do not belong together. **Keep a backup of the file:** every copy of Anima trusts the key it was built with and no other, so without it nobody gets updates any more. `anima update` in a terminal does the same without a window, and `ANIMA_UPDATES=<address>` looks somewhere else, to try things out.
 
@@ -59,6 +60,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | | |
 |---|---|
 | Draw / erase | `B` / `E`, or erase with the right mouse button |
+| Pencil / gradient | `T` / `Shift+F` |
 | Size of the brush | `[` `]`, `Shift` + wheel, or hold `C` and drag |
 | New drawing, duplicate, split | `N` `D` `K` |
 | Hold longer / shorter | `=` / `-`, or drag the [handles](#timing) of a drawing |
@@ -90,7 +92,7 @@ These are the keys of Anima's own layout. For another one press `F1` and choose 
 - **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
 - **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
 - A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
-- The **colour picker** comes as a square with a hue bar, a triangle or a square in a hue ring, a colour wheel, or sliders. Right-click it, or use the small triangle next to the recent colours or *View › Colour picker*, to choose.
+- The **colour picker** comes as a square with a hue bar, a triangle or a square in a hue ring, a colour wheel, or sliders. Right-click it, or use the small triangle next to the recent colours or *Brush › Colour picker*, to choose.
 - Unsaved work is kept in a recovery file every three minutes and offered after a crash.
 
 Pressure and tilt come from Windows Ink, macOS tablet events or XInput2. On Linux Anima runs through X11 for this reason, also under Wayland; `ANIMA_WAYLAND=1` turns that off, at the price of pen pressure.
@@ -142,7 +144,7 @@ New layers can arrive with their name, colour label, group, blend mode and the r
 
 ## Your keys
 
-`F1` or *View › Keyboard shortcuts* opens the list of all commands. Search for a command, or choose *Find by pressing a key* to see what a key does. The **+** adds a key and a click on a key takes it away. If another command had it, Anima says so and can undo it.
+`F1` or *Help › Keyboard shortcuts* opens the list of all commands. Search for a command, or choose *Find by pressing a key* to see what a key does. The **+** adds a key and a click on a key takes it away. If another command had it, Anima says so and can undo it.
 
 - **Presets.** *Anima*, *TVPaint style* and *Storyboard Pro style* come with the program and stay as they are. As soon as you change a key, a preset of your own is made. You can have as many as you like, and duplicate, rename and delete them. *Changed by you* lists what is different, and each command has a way back.
 - **Export…** saves a preset as an `.animakeys` file for another computer or for other people. What belongs to your own project, the keys of layer presets, stays out of it.
@@ -155,7 +157,7 @@ New layers can arrive with their name, colour label, group, blend mode and the r
 
 ## Several commands on one key
 
-Under `View > Keyboard shortcuts`, *Several on one key*, **New set of commands** puts several commands on one key. They run in order and are undone in one step. For example *New layer: Rough*, *New layer: Clean*, *New layer: Colour*, *Layer below* sets up a character with a single key. TVPaint keyboard files with several functions on a key are read the same way.
+Under `Help > Keyboard shortcuts`, *Several on one key*, **New set of commands** puts several commands on one key. They run in order and are undone in one step. For example *New layer: Rough*, *New layer: Clean*, *New layer: Colour*, *Layer below* sets up a character with a single key. TVPaint keyboard files with several functions on a key are read the same way.
 
 ## Rough lines
 
@@ -190,12 +192,28 @@ Every shot can have a guide of its own, with one, two or three vanishing points,
 
 Draw a rough line, arc, circle, triangle or box with any brush, and **keep the pen still at the end** for a moment. It becomes a clean one, with your brush and the pressure of your hand.
 
-- **Slide while you hold:** lines get longer and turn, shapes grow, shrink and turn. `Shift` makes them even: circles, squares, lines in steps of 15°.
-- **After you lift the pen**, a small bar at the top has what else it could be, such as a circle instead of an ellipse, or a rectangle instead of a triangle. *Edit points* shows points to move. *As drawn* gives you your own stroke back.
+- **Slide while you hold** to choose how clean it gets. Further away from where you held, it goes back towards the line you drew; closer, it gets cleaner. So a circle can keep some of your hand.
+- **`Alt` turns it**, around its middle or the other end of the line. **`Shift+Alt` changes its size.** On a Mac, `Alt` is the *Option* key. Let go of the key to go back to sliding.
+- **`Shift`** makes shapes even: circles, squares, lines in steps of 15°.
+- **After you lift the pen**, a small bar at the top has what else it could be, such as a circle instead of an ellipse, or a rectangle instead of a triangle, and the same slider for how clean it is. *Edit points* shows points to move. *As drawn* gives you your own stroke back.
 - Lines and boxes go along the [perspective guide](#perspective-guides) if they nearly do so already.
 - `Esc` while you hold takes the stroke back.
 
 How long you have to hold is in the *Brush settings*, and so is the switch to turn it off. Airbrushes never do it, because they are held still to spray.
+
+## Pencil
+
+The pencil (`T`) draws with the same brushes as the brush tool, but every pixel is either painted or not. There are no soft edges and nothing half see-through, so areas fill right up to the line. It keeps a brush, size and settings of its own.
+
+## Gradients
+
+Take the gradient tool (`Shift+F`) and drag from where it begins to where it ends. It fills the layer, or only what is selected.
+
+- **It stays open for changes.** Drag either end, or choose another kind and other colours in the options, and see it at once. It is done when you press `Enter` or `Esc` or go on with something else. Undo takes it away in one step.
+- **Five kinds:** linear, radial, angle, reflected and diamond.
+- **Click the colours** in the options of the tool to edit them. Click below the strip for another colour, drag one to move it, and drag it away to remove it. Each has its own opacity, and the small marks between two of them say where they meet. Keep the ones you like as presets.
+- Two colours can be the ones you paint with, so a gradient follows your palette. One of the presets goes from your colour to nothing, for shadows and skies.
+- `Shift` keeps to steps of 15°. Smooth steps and a little noise keep large areas free of bands; both can be turned off.
 
 ## Pushing lines
 
@@ -248,7 +266,7 @@ While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: p
 
 The camera can also be [moved by hand](#recording-a-move) while the shot plays.
 
-Layers go on past the frame, up to 8192 pixels across. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
+Layers go on past the frame, more than four times as far as it is wide. In HD that is 8192 pixels across, in 4K up to 16384 if your graphics card can do that. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
 ## Layer motion
 
@@ -378,6 +396,17 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
+## Resizing a project
+
+*File › Resize project…* gives a project another picture size, larger or smaller. You choose the size of the frame, in pixels, in percent or from the usual ones, and **everything goes along**: also drawings that are larger than the frame, camera moves, layer motion, guides and the effects in the compositor. Nothing is cut off.
+
+- **Sharp** is made for drawings: lines and edges stay crisp when they get larger, while soft shading stays soft. **Smooth** is better for photos and painted backgrounds. **Hard pixels** keeps pixel art as it is.
+- Pencil lines stay hard when they get larger, with every method but *Smooth*.
+- If the new frame has **another shape**, such as upright for phones, choose whether all of the picture shows or it fills the frame.
+- **Only change the frame** leaves drawings as large as they are, with more or less room around them.
+
+It is one step to undo.
+
 ## Big projects
 
 Anima is made for 4K drawings on many layers. It adapts to how much memory your computer has:
@@ -391,7 +420,7 @@ To save memory, set the canvas no larger than you need, and close other programs
 
 ## AI apps
 
-Anima has a built-in [MCP](https://modelcontextprotocol.io) server. With it an AI app such as Claude can work in the project you have open. It is off until you turn it on under *View*, *Connect AI apps…*. The dialog then adds Anima to the Claude app, and has the command for Claude Code and the settings for other apps.
+Anima has a built-in [MCP](https://modelcontextprotocol.io) server. With it an AI app such as Claude can work in the project you have open. It is off until you turn it on under *Help*, *Connect AI apps…*. The dialog then adds Anima to the Claude app, and has the command for Claude Code and the settings for other apps.
 
 Things to ask for:
 
@@ -420,6 +449,14 @@ Open files with *File › Open*, drop them on the window, or name them on the co
 Clips become shots, with their layers, drawings, exposures, pre and post behaviours, blend modes, opacity, visibility, colour groups and in/out marks.
 
 The format is not published. This importer was worked out from one TVPaint project, so files from other versions may hold surprises. The sound track is not part of these files; Anima takes it from where it was, or from next to the project. Not imported yet: camera moves, layer locks and stencils, and pictures or movies that the project only links to.
+
+### Storyboard Pro (`.sbpz`, `.sboard`)
+
+Choose *File › Import › Import Storyboard Pro project…*, or drop the packed project (`.sbpz`) or the folder of one that is not packed on the window. Scenes become shots. The panels of a scene follow each other in it with their lengths, and layers of the same name in one panel after another become one layer. Groups become folders. Camera moves, layer moves and opacity come along with their keys, dissolves too, and the texts below the panels become markers in the film.
+
+Storyboard Pro draws with curves and Anima with pixels, so every drawing is painted once, at the size it has in the picture. A layer that grows during a move is painted at its largest, to stay sharp. If you want to work at a higher resolution, set it in Storyboard Pro before you import; making the project larger afterwards works on the pixels.
+
+The format is not published. This importer was worked out from real projects and compared with the small pictures that Storyboard Pro keeps of every panel, but other versions may hold surprises. Text layers are left out, and other transitions than cuts become dissolves. Anima lists what it could not carry over.
 
 ### Photoshop (`.psd`, `.psb`)
 

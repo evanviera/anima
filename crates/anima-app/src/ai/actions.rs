@@ -3,7 +3,7 @@
 
 use super::link::Answer;
 use crate::app::App;
-use crate::files::{self, extension, PHOTOSHOP, PICTURES, TVPAINT};
+use crate::files::{self, extension, PHOTOSHOP, PICTURES, STORYBOARD, TVPAINT};
 use anima_core::api::{self, find_layer, find_shot, parse, Kind, Tool};
 use anima_core::doc::Instance;
 use anima_core::export::{self, Progress, Range, Still};
@@ -75,7 +75,7 @@ pub fn tools() -> Vec<Tool> {
                     afterwards.",
             kind: Kind::Changes,
             takes: json!({
-                "path": { "type": "string", "description": "Full path of an .anima file, or of a TVPaint or Photoshop file to make a project of" },
+                "path": { "type": "string", "description": "Full path of an .anima file, or of a TVPaint, Storyboard Pro or Photoshop file to make a project of" },
                 "new": {
                     "type": "object",
                     "properties": {
@@ -256,7 +256,7 @@ impl Imported {
                     return Err(failed("movies go into the film. Use add_clips".into()));
                 }
                 e if sound::EXTENSIONS.contains(&e) => out.sounds.push(Clip::read(path).map_err(failed)?),
-                e if e == file::EXTENSION || TVPAINT.contains(&e) => {
+                e if e == file::EXTENSION || TVPAINT.contains(&e) || STORYBOARD.contains(&e) => {
                     return Err(failed("it is a project of its own. Use open_project".into()));
                 }
                 _ => return Err(failed("Anima does not know this kind of file".into())),

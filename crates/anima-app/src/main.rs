@@ -2,6 +2,8 @@
 
 mod ai;
 mod app;
+#[cfg(target_os = "macos")]
+mod appmenu;
 mod audio;
 mod camera;
 mod canvas;
@@ -15,6 +17,7 @@ mod flip;
 mod frame;
 mod glide;
 mod gpu;
+mod gradients;
 mod graph;
 mod groups;
 mod guides;
@@ -25,6 +28,7 @@ mod layers;
 mod library;
 mod light_table;
 mod memory;
+mod menus;
 mod motion_tool;
 mod nodes;
 mod palettes;
@@ -40,6 +44,7 @@ mod push_tool;
 mod quit;
 mod record;
 mod repeat;
+mod resizing;
 mod rough;
 mod shortcuts;
 mod shots;
@@ -55,6 +60,20 @@ mod transform_tool;
 mod update;
 
 use std::path::PathBuf;
+
+/// Asks for textures as large as are useful, so that there is room around the
+/// frame of large projects.
+fn large_textures() -> egui_wgpu::WgpuSetup {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    let usual = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+        let mut d = usual(adapter);
+        let side = &mut d.required_limits.max_texture_dimension_2d;
+        *side = adapter.limits().max_texture_dimension_2d.clamp(*side, 16384);
+        d
+    });
+    setup.into()
+}
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -83,8 +102,8 @@ fn main() -> eframe::Result {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: anima [FILE ...]\nOpens .anima, .tvpp, .psd, .abr, picture and sound files.\n\n\
-                     anima mcp\nWhat AI apps start to work with the window that is open. See View, Connect AI apps.\n\n\
+                    "Usage: anima [FILE ...]\nOpens .anima, .tvpp, .sbpz, .psd, .abr, picture and sound files.\n\n\
+                     anima mcp\nWhat AI apps start to work with the window that is open. See Help, Connect AI apps.\n\n\
                      anima update [--again]\nInstalls the newest version, with --again even if it is there already."
                 );
                 return Ok(());
@@ -105,6 +124,7 @@ fn main() -> eframe::Result {
         // One frame of latency at most: the line should stick to the pen.
         wgpu_options: egui_wgpu::WgpuConfiguration {
             surface: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            wgpu_setup: large_textures(),
             ..Default::default()
         },
         event_loop_builder: Some(Box::new(|_builder| {
@@ -126,12 +146,15 @@ fn main() -> eframe::Result {
             let render = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
             let budget = memory::Budget::of(&render.adapter.get_info());
             anima_core::image::set_raw_limit(budget.pixels);
+            anima_core::doc::set_largest_sheet(render.device.limits().max_texture_dimension_2d);
             let gpu = gpu::CanvasGpu::new(&render.device, render.target_format, budget.tiles, budget.frames);
             let kept = gpu.frames();
             render.renderer.write().callback_resources.insert(gpu);
             tablet::init(cc);
             #[cfg(target_os = "macos")]
             quit::init(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            appmenu::init(&cc.egui_ctx);
             let mut app = app::App::new(cc, open);
             app.reel.kept = kept;
             Ok(Box::new(app))

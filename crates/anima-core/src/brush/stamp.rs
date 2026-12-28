@@ -41,7 +41,9 @@ pub(crate) fn stamp(tip: &Tip, p: &Placement, antialias: bool, noise: bool) -> S
         Tip::Sampled(t) => sampled(&p, t),
     };
     if !antialias {
-        s.data.iter_mut().for_each(|v| *v = if *v >= 0.5 { 1.0 } else { 0.0 });
+        // Faint tips, and small ones of fine lines, still leave something.
+        let cut = 0.5 * s.data.iter().fold(0.0, |a: f32, v| a.max(*v)).min(1.0);
+        s.data.iter_mut().for_each(|v| *v = if *v >= cut && *v > 0.0 { 1.0 } else { 0.0 });
     } else if noise {
         let w = s.rect.width().max(1);
         for (i, v) in s.data.iter_mut().enumerate() {

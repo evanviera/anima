@@ -1,20 +1,20 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
-**The compositor has about twice as many nodes,** to make shots look filmed, printed, painted or old.
+**Storyboard Pro projects can be imported** (`.sbpz` and `.sboard`), with *File › Import* or by dropping them on the window. Scenes become shots, with their panels, layers, groups, camera and layer moves, and the texts below the panels as markers. Curves become pixels at the size they have in the picture. Anima lists what it could not carry over.
 
-- **Camera and lens:** *Focus* keeps what is near or far sharp and blurs the rest, and there are colour fringes, a vignette, camera shake and bars for wide formats.
-- **Light:** *Glare* for stars and streaks, light rays, haze, and *Lamps*, which makes bright parts count as real light. A lamp then glows, and a white shirt does not.
-- **Film grain** with fifteen stocks, from 65 mm and Super 8 to news reels and camcorders. Each has its own size, clumps and colours, and the grain is new in every frame.
-- **Style:** halftone, posterise, painterly, outline, old film and old screen.
-- **Time and place:** motion blur, echo, hold frames, corner pin and displace.
-- **Colour and finish:** levels, sharpen, and colour tables (LUTs) from `.cube` files.
+**Two new tools**
 
-**Presets.** Twelve looks to begin with, such as *Cinema*, *Night*, *Golden hour*, *Silent film* and *Comic*. They are made of ordinary nodes that you can change, and your own looks can be saved beside them for all projects.
+- **Pencil** (`T`): your own brushes with hard edges only. Every pixel is either painted or not.
+- **Gradient** (`Shift+F`): linear, radial, angle, reflected and diamond, with an editor for the colours and presets. Drag its ends or change its colours until you go on with something else.
 
-**Node groups** (`Ctrl+G`, or `Cmd+G` on a Mac) make one node out of several, to use again in other shots. Each shot can set the values of the group in its own way, while a change inside goes to all of them. `Tab` goes in and out.
+**Resize a project** with *File › Resize project…*. Choose the size of the frame, and everything goes along: drawings that are larger than the frame, camera moves, layer motion, guides and effects. *Sharp* keeps lines crisp when they get larger. It is one step to undo.
 
-**A look for the whole film.** Switch from *Shot* to *Film* at the top of the compositor. This look goes on top of every shot, for the grade, the grain and the bars.
+**Draw and hold** snaps to the clean shape, and sliding now goes between your own line and the clean one. `Option` turns the shape, `Shift+Option` changes its size.
 
-**Points on the canvas.** Select a node that has a place, such as *Corner pin*, *Light rays* or *Vignette*, and move its points on the picture.
+**Tidier menus.** Shorter ones, with *Select*, *Brush*, *Playback*, *Window* and *Help* as new ones. *Look for updates…* is in the Anima menu at the top of the screen now, and in *Help*.
 
-*Grain* is now called *Simple grain*. Projects that use the new nodes, node groups or a look for the film cannot be opened in older versions.
+**The compositor does what it says.** Every node was tried on paintings, characters and line drawings. Paper is kept apart from paint, so *Outline*, *Rim light* and *Cast shadow* follow the character and not the page. Hold the pointer over a node, a socket or a value to read what it is for. A yellow **!** marks a node that changes nothing where it stands, and says why.
+
+**AI apps can draw,** if you have connected one: on layers of their own, for clean-up, corrections and notes over a rough. They leave your drawings alone.
+
+There is also more room around the frame, up to 16384 pixels in 4K. Projects that use the new outlines cannot be opened in older versions.

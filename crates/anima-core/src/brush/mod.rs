@@ -8,7 +8,7 @@ mod stroke;
 mod tip;
 
 pub use presets::builtin;
-pub use stroke::{InputSample, Path, Stroke, StrokeMode, StrokeParams};
+pub use stroke::{steadied, InputSample, Path, Stroke, StrokeMode, StrokeParams};
 pub use tip::{Pattern, Picture, TipBitmap};
 
 use crate::geom::IRect;
@@ -301,6 +301,23 @@ impl Brush {
         let shape = Shape::sampled(Arc::new(tip), r.width().max(r.height()) as f32, spacing);
         let smoothing = 0.0;
         Some(Brush { picture: Some(Arc::new(picture)), own_colors: colored, smoothing, ..Self::new(name, "", shape) })
+    }
+
+    /// The same tip for painting with hard edges: nothing about it leaves less
+    /// paint in some places than in others.
+    pub(crate) fn pencil(&self) -> Self {
+        Brush {
+            opacity: 1.0,
+            flow: 1.0,
+            opacity_dynamics: Dynamic::OFF,
+            flow_dynamics: Dynamic::OFF,
+            // Adding up would close the grain of a texture.
+            buildup: Buildup::Max,
+            antialias: false,
+            noise: false,
+            wet_edges: false,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn stamps_picture(&self) -> bool {

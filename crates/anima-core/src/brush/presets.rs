@@ -289,6 +289,8 @@ pub fn builtin() -> Vec<Brush> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brush::{Path, Stroke, StrokeParams};
+    use crate::mask::Mask;
 
     #[test]
     fn every_builtin_draws_and_serialises() {
@@ -303,6 +305,25 @@ mod tests {
                 "{}",
                 b.name
             );
+        }
+    }
+
+    #[test]
+    fn with_a_pencil_every_brush_has_hard_edges() {
+        let clip = IRect::from_size(300, 120);
+        let way: Vec<_> = (0..=60).map(|i| (20.0 + i as f32 * 4.3, 60.0 + (i as f32 * 0.2).sin() * 25.0)).collect();
+        for b in builtin() {
+            let mut selection = Mask::full(IRect::from_size(300, 60));
+            selection.data.iter_mut().skip(300 * 40).for_each(|v| *v = 90);
+            for (selection, least) in [(None, 200), (Some(Arc::new(selection)), 10)] {
+                let p = StrokeParams { hard: true, selection, seed: 3, ..StrokeParams::new([0.0; 3], clip) };
+                let i = Stroke::replay(&Path::line(way.clone()), &b, p, &Arc::new(Image::new()));
+                let i = i.unwrap_or_else(|| panic!("{} draws nothing", b.name));
+                let px = i.read_rect(clip);
+                assert!(px.iter().all(|p| p[3] == 0 || p[3] == 255), "{}", b.name);
+                let n = px.iter().filter(|p| p[3] == 255).count();
+                assert!(n > least, "{}: only {n} pixels", b.name);
+            }
         }
     }
 

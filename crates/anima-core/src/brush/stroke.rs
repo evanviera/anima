@@ -38,7 +38,7 @@ pub struct InputSample {
 }
 
 impl InputSample {
-    fn lerp(&self, o: &InputSample, t: f32) -> InputSample {
+    pub(crate) fn lerp(&self, o: &InputSample, t: f32) -> InputSample {
         let l = |a: f32, b: f32| a + (b - a) * t;
         InputSample {
             x: l(self.x, o.x),
@@ -103,7 +103,7 @@ impl StrokeMode {
     }
 
     #[inline]
-    pub(super) fn apply_f(self, d: [f32; 4], rgb: Rgb, a: f32) -> [f32; 4] {
+    pub(crate) fn apply_f(self, d: [f32; 4], rgb: Rgb, a: f32) -> [f32; 4] {
         match self {
             StrokeMode::Color => {
                 let k = 1.0 - a;
@@ -140,6 +140,8 @@ pub struct StrokeParams {
     pub lock_alpha: bool,
     /// Erasing only takes these colours.
     pub only: Option<Arc<Recolor>>,
+    /// Every pixel is painted fully or not at all, whatever the brush.
+    pub hard: bool,
     pub seed: u64,
 }
 
@@ -173,6 +175,32 @@ impl Path {
     }
 }
 
+/// Where the line of a brush with this much smoothing goes for a pen that went
+/// here.
+pub fn steadied(pen: &[InputSample], smoothing: f32) -> Vec<InputSample> {
+    let tau = slowness(smoothing);
+    let Some(first) = pen.first().filter(|_| tau > 0.0) else { return pen.to_vec() };
+    let (mut now, mut out) = (*first, vec![*first]);
+    for w in pen.windows(2) {
+        // While the pen rests the line catches up.
+        let steps = ((w[1].time - w[0].time) / 0.016).ceil().clamp(1.0, 120.0) as usize;
+        for i in 1..=steps {
+            let to = if i == steps { w[1] } else { InputSample { time: w[1].time, ..w[0] } };
+            let dt = ((w[1].time - w[0].time) / steps as f64).clamp(0.001, 0.05) as f32;
+            now = now.lerp(&to, 1.0 - (-dt / tau).exp());
+            out.push(now);
+        }
+    }
+    out.extend(pen.last());
+    out
+}
+
+/// Seconds the line trails the pen by.
+fn slowness(smoothing: f32) -> f32 {
+    let s = smoothing.clamp(0.0, 1.0);
+    s * s * 0.25
+}
+
 impl StrokeParams {
     pub fn new(color: Rgb, clip: IRect) -> Self {
         Self {
@@ -183,6 +211,7 @@ impl StrokeParams {
             selection: None,
             lock_alpha: false,
             only: None,
+            hard: false,
             seed: 1,
         }
     }
@@ -254,6 +283,8 @@ pub struct Stroke {
     params: StrokeParams,
     base: Arc<Image>,
     stroke_color: Rgb,
+    /// With hard edges: from which coverage on there is paint.
+    cut: f32,
     raw: Option<InputSample>,
     smooth: Option<InputSample>,
     tau: f32,
@@ -273,6 +304,8 @@ pub struct Stroke {
 impl Stroke {
     /// `base` is the drawing as it was before the stroke.
     pub fn new(brush: &Brush, params: StrokeParams, base: Arc<Image>) -> Self {
+        let pencil = params.hard.then(|| brush.pencil());
+        let brush = pencil.as_ref().unwrap_or(brush);
         let mut rng = Rng::new(params.seed);
         let stroke_color = match &brush.color {
             Some(c) if !c.per_tip => jitter_color(c, &params, 1.0, &mut rng),
@@ -291,17 +324,19 @@ impl Stroke {
             is_dual: true,
             ..Emitter::new(d.shape.clone(), ShapeDynamics::default(), d.scatter, params.seed ^ 0xD0, false)
         });
-        let s = brush.smoothing.clamp(0.0, 1.0);
+        let texture = brush.texture.as_ref().map(PreparedTexture::new);
+        let cut = if params.hard { densest(brush, texture.as_ref()) * 0.5 } else { 0.0 };
         Stroke {
             stroke_color,
+            cut,
             raw: None,
             smooth: None,
-            tau: s * s * 0.25,
+            tau: slowness(brush.smoothing),
             prev: None,
             mid: InputSample::default(),
             main,
             dual,
-            texture: brush.texture.as_ref().map(PreparedTexture::new),
+            texture,
             cache: HashMap::new(),
             written: HashMap::new(),
             retired: Vec::new(),
@@ -540,8 +575,14 @@ impl Stroke {
                 // Paint pools at the rim: half strength inside, denser edge.
                 cov.iter_mut().for_each(|c| *c *= 1.6 - 1.1 * *c);
             }
+            if self.params.hard {
+                cov.iter_mut().for_each(|c| *c = if *c >= self.cut && *c > 0.0 { 1.0 } else { 0.0 });
+            }
             if let Some(sel) = &self.params.selection {
                 match sel.row(r.x0, y, n) {
+                    Some((_, row)) if self.params.hard => {
+                        cov.iter_mut().zip(row).filter(|(_, s)| **s < 128).for_each(|(c, _)| *c = 0.0)
+                    }
                     Some((_, row)) => cov.iter_mut().zip(row).for_each(|(c, s)| *c *= *s as f32 * (1.0 / 255.0)),
                     None => continue,
                 }
@@ -567,6 +608,14 @@ impl Stroke {
         }
         Some(Tile::new(px))
     }
+}
+
+/// How much paint there is where a brush leaves most. A second tip or a
+/// texture can take away some of it everywhere.
+fn densest(brush: &Brush, texture: Option<&PreparedTexture>) -> f32 {
+    let tip = brush.dual.as_ref().map_or(1.0, |d| d.mode.apply(1.0, 1.0, 1.0).max(d.mode.apply(1.0, 0.0, 1.0)));
+    let paper = |t: &PreparedTexture| t.data.iter().map(|v| t.src.mode.apply(tip, *v, t.src.depth)).fold(0.0, f32::max);
+    texture.map_or(tip, paper)
 }
 
 impl Emitter {

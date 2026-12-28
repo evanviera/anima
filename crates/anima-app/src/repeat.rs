@@ -8,6 +8,7 @@ use anima_core::brush::Path;
 use anima_core::color::to_u8;
 use anima_core::fill::{flood_in, FillOptions};
 use anima_core::geom::Affine;
+use anima_core::gradient::Gradient;
 use anima_core::image::{tile_rect, TILE};
 use anima_core::push::{seen_from, Push, Shove};
 use anima_core::recolor::Recolor;
@@ -16,12 +17,12 @@ use anima_core::transform::{paste, transform};
 use anima_core::{motion, render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Repeating uses the brush and colour of the moment, so an action only holds
 /// where things happened.
 pub enum Action {
-    /// `tool` is the brush, the eraser or the smudge tool.
+    /// `tool` is one of those that have a brush.
     Stroke {
         path: Path,
         tool: Tool,
@@ -38,6 +39,12 @@ pub enum Action {
         y: i32,
         erase: bool,
     },
+    Gradient {
+        from: (f32, f32),
+        to: (f32, f32),
+        erase: bool,
+        inside: Option<Inside>,
+    },
     Transform {
         matrix: Affine,
         mask: Option<Arc<Mask>>,
@@ -49,6 +56,32 @@ pub enum Action {
     Recolor(Arc<Recolor>),
     /// Pushes paint along, on the layer that was the current one.
     Push(Vec<Shove>),
+}
+
+/// The area that a gradient stays in: the one around this pixel.
+#[derive(Clone)]
+pub struct Inside {
+    x: i32,
+    y: i32,
+    /// What it was on the drawing where it was looked for last. Pulling at the
+    /// gradient does not change it.
+    known: Arc<Mutex<Option<(u64, Arc<Mask>)>>>,
+}
+
+impl Inside {
+    pub fn new(x: i32, y: i32) -> Inside {
+        Inside { x, y, known: Default::default() }
+    }
+
+    fn on(&self, image: &Image, find: impl FnOnce(i32, i32) -> Option<Mask>) -> Option<Arc<Mask>> {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, mask)) = known.as_ref().filter(|k| k.0 == image.rev()) {
+            return Some(mask.clone());
+        }
+        let mask = Arc::new(find(self.x, self.y)?);
+        *known = Some((image.rev(), mask.clone()));
+        Some(mask)
+    }
 }
 
 /// Where a drawing is seen: layer and frame.
@@ -70,6 +103,9 @@ fn paint_mask(image: &Image, mask: &Mask, p: &StrokeParams) -> Image {
             let mut a = mask.get(x, y) as f32 / 255.0;
             if let Some(s) = &p.selection {
                 a *= s.get(x, y) as f32 / 255.0;
+            }
+            if p.hard {
+                a = if a >= 0.5 { 1.0 } else { 0.0 };
             }
             if a > 0.0 {
                 *d = mode.apply(*d, p.color, a);
@@ -102,24 +138,28 @@ struct Fill {
 }
 
 impl Fill {
-    fn run(&self, frame: u32, image: &Arc<Image>, x: i32, y: i32) -> Option<Image> {
+    /// The way back to the layer from what is seen, if it was moved, and all
+    /// that the camera sees as it lies there.
+    fn stage(&self, frame: u32) -> Option<(Option<Affine>, IRect)> {
+        let shot = &self.project.shots[self.shot];
+        let place = motion::place(&shot.layers, self.layer, frame).filter(|_| !self.at_home);
+        let back = match place {
+            Some(m) => Some(m.invert()?),
+            None => None,
+        };
+        let stage = back.unwrap_or(Affine::IDENTITY).map_rect(&self.project.stage(shot));
+        Some((back, stage.intersect(&self.project.sheet())))
+    }
+
+    /// The area around a pixel.
+    fn find(&self, frame: u32, image: &Image, x: i32, y: i32) -> Option<Mask> {
         let (p, f) = (&self.project, &self.options);
         let shot = &p.shots[self.shot];
-        // All that the camera sees, as it lies on this layer.
-        let place = motion::place(&shot.layers, self.layer, frame).filter(|_| !self.at_home);
-        let back = place.map_or(Some(Affine::IDENTITY), |m| m.invert())?;
-        let stage = back.map_rect(&p.stage(shot)).intersect(&p.sheet());
-        if let Some(c) = &shot.layers[self.layer].coloring {
-            // On a colour layer this gives the area another mark.
-            let lines = Request::new(&shot.layers, self.layer, frame, stage)
-                .map_or_else(|| regions::lines_at(&shot.layers, self.layer, frame), |r| r.lines);
-            let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
-            return Areas::new(&lines, c.gaps, c.threshold, stage).give(image, x, y, color);
-        }
+        let (back, stage) = self.stage(frame)?;
         let layers = if self.at_home { motion::at_home(&shot.layers) } else { shot.layers.clone() };
         let colored = |i| regions::colored(&shot.layers, i, frame, p.stage(shot));
         let mut steps = render::steps(&layers, frame, &[], &colored);
-        if place.is_some() {
+        if let Some(back) = back {
             steps = render::seen_from(&steps, &back);
         }
         let mut area = stage;
@@ -135,7 +175,35 @@ impl Fill {
             close_gaps: f.close_gaps,
             contiguous: f.contiguous,
         };
-        Some(paint_mask(image, &flood_in(area, x, y, &o, read)?, &self.params))
+        flood_in(area, x, y, &o, read)
+    }
+
+    fn run(&self, frame: u32, image: &Arc<Image>, x: i32, y: i32) -> Option<Image> {
+        let shot = &self.project.shots[self.shot];
+        if let Some(c) = &shot.layers[self.layer].coloring {
+            // On a colour layer this gives the area another mark.
+            let (_, stage) = self.stage(frame)?;
+            let lines = Request::new(&shot.layers, self.layer, frame, stage)
+                .map_or_else(|| regions::lines_at(&shot.layers, self.layer, frame), |r| r.lines);
+            let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
+            return Areas::new(&lines, c.gaps, c.threshold, stage).give(image, x, y, color);
+        }
+        Some(paint_mask(image, &self.find(frame, image, x, y)?, &self.params))
+    }
+
+    /// Paints a gradient over all that the camera sees, or on one area of it.
+    fn blend(&self, frame: u32, image: &Arc<Image>, g: &Gradient, inside: Option<&Inside>) -> Option<Image> {
+        if let Some(i) = inside {
+            let mask = i.on(image, |x, y| self.find(frame, image, x, y))?;
+            return g.paint(image, mask.rect, Some(&mask), &self.params);
+        }
+        let (_, stage) = self.stage(frame)?;
+        // Not less than what is there, and all of a glow that reaches out.
+        let mut area = stage.union(&image.tile_bounds());
+        if !g.ramp.is_opaque() {
+            area = area.union(&g.reach());
+        }
+        g.paint(image, area, None, &self.params)
     }
 }
 
@@ -143,6 +211,12 @@ impl App {
     /// Colour, mode and limits for painting on the current layer.
     pub fn stroke_params(&self, tool: Tool, erase: bool, seed: u64) -> StrokeParams {
         let l = self.layer();
+        let hard = match tool {
+            Tool::Pencil => true,
+            Tool::Eraser => self.prefs.hard.eraser || self.tool == Tool::Pencil,
+            Tool::Line | Tool::Shape => self.prefs.hard.shapes,
+            _ => false,
+        };
         let mode = match self.mode {
             _ if erase => StrokeMode::Erase,
             _ if tool == Tool::Smudge => StrokeMode::Smudge,
@@ -157,12 +231,14 @@ impl App {
             selection: self.selection.as_ref().map(|s| s.mask.clone()),
             lock_alpha: l.alpha_lock,
             only: None,
+            hard,
             seed,
         }
     }
 
     pub fn brush_of(&self, tool: Tool) -> &Brush {
         match tool {
+            Tool::Pencil => &self.pencil,
             Tool::Eraser => &self.eraser,
             Tool::Smudge => &self.smudge,
             Tool::Push => &self.pusher,
@@ -206,13 +282,22 @@ impl App {
                 (label, Box::new(move |_, i| Stroke::replay(&path, &brush, params.clone(), i)))
             }
             Action::Shape { points, filled, erase } => {
-                let params = self.stroke_params(Tool::Brush, *erase, seed);
+                let params = self.stroke_params(Tool::Shape, *erase, seed);
                 if *filled {
                     let mask = Mask::polygon(sheet, points);
                     return ("Shape", Box::new(move |_, i| Some(paint_mask(i, &mask, &params))));
                 }
                 let (path, brush) = (outline(points), Brush { smoothing: 0.0, ..self.brush.clone() });
                 ("Shape", Box::new(move |_, i| Stroke::replay(&path, &brush, params.clone(), i)))
+            }
+            Action::Gradient { from, to, erase, inside } => {
+                let params = self.stroke_params(Tool::Gradient, *erase, seed);
+                let (shot, layer, at_home) = (self.cursor.shot, self.cursor.layer, self.canvas.at_home);
+                // It goes on in one piece, whatever the fill tool does.
+                let options = prefs::Fill { contiguous: true, ..self.prefs.fill.clone() };
+                let fill = Fill { project: self.project.clone(), shot, layer, options, params, at_home };
+                let (g, inside) = (self.prefs.gradient.between(*from, *to), inside.clone());
+                ("Gradient", Box::new(move |at, i| fill.blend(at.1, i, &g, inside.as_ref())))
             }
             Action::Fill { x, y, erase } => {
                 let mut params = self.stroke_params(Tool::Brush, *erase, seed);
@@ -285,12 +370,19 @@ impl App {
         if self.canvas.touched() {
             return self.commit_float();
         }
+        // The ends of a gradient are still there: it is done now.
+        if self.gradient.last.take().is_some() {
+            return;
+        }
         let Some(action) = self.last_action.clone() else {
             return self.toast("Nothing to repeat yet. Draw something first.");
         };
         // Paint stays on the current layer. What is done to drawings that are
         // there already goes for all selected layers.
-        let paints = matches!(*action, Action::Stroke { .. } | Action::Shape { .. } | Action::Fill { .. });
+        let paints = matches!(
+            *action,
+            Action::Stroke { .. } | Action::Shape { .. } | Action::Fill { .. } | Action::Gradient { .. }
+        );
         if self.timeline.range.is_none() && (paints || !self.several()) {
             let Some(target) = self.paint_target(false) else { return };
             let seed = self.canvas.next_seed();

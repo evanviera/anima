@@ -257,7 +257,7 @@ impl App {
     /// The guide that a tool draws along. `free` is the key that lets go of it.
     pub fn snapping(&self, tool: Tool, free: bool) -> Option<Guide> {
         let on = self.prefs.guides.show && self.prefs.guides.snap && !free;
-        let along = matches!(tool, Tool::Brush | Tool::Eraser | Tool::Line);
+        let along = matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::Line);
         self.shot().guide.filter(|_| on && along)
     }
 

@@ -10,7 +10,8 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 fn from_storyboard(name: &str) -> Option<Cmd> {
     use Cmd::*;
     Some(match name {
-        "DRAWING_BRUSH_TOOL" | "DRAWING_PENCIL_TOOL" => Use(Tool::Brush),
+        "DRAWING_BRUSH_TOOL" => Use(Tool::Brush),
+        "DRAWING_PENCIL_TOOL" => Use(Tool::Pencil),
         "DRAWING_ERASER_TOOL" => Use(Tool::Eraser),
         "DRAWING_SELECT_TOOL" => Use(Tool::Transform),
         "DRAWING_PAINT_TOOL" => Use(Tool::Fill),

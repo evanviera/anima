@@ -173,6 +173,11 @@ impl<T: Between> Keyed<T> {
     pub fn keys(&self) -> &[Key<T>] {
         &self.keys
     }
+    /// The same with every value changed.
+    pub fn map(&self, f: impl Fn(&T) -> T) -> Self {
+        let keys = self.keys.iter().map(|k| Key { value: f(&k.value), ..*k }).collect();
+        Keyed { value: f(&self.value), keys }
+    }
     pub fn is_keyed(&self) -> bool {
         !self.keys.is_empty()
     }
