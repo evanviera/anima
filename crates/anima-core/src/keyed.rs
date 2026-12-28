@@ -82,8 +82,9 @@ impl Ease {
     pub fn bends(self) -> bool {
         matches!(self, Ease::Smooth | Ease::In | Ease::Out)
     }
-    /// Those that came later. Older versions of the program do not know them.
-    pub(crate) fn is_new(self) -> bool {
+    /// Those that go back or past the ends on their way.
+    #[cfg(test)]
+    pub(crate) fn swings(self) -> bool {
         matches!(self, Ease::WindUp | Ease::Overshoot | Ease::Bounce | Ease::Spring)
     }
 
@@ -324,7 +325,7 @@ mod tests {
         for e in Ease::ALL {
             assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
             let goes_on = (0..100).all(|i| e.apply(i as f32 / 100.0) <= e.apply((i + 1) as f32 / 100.0));
-            assert_eq!(goes_on, !e.is_new(), "{e:?}");
+            assert_eq!(goes_on, !e.swings(), "{e:?}");
             assert!((0..100).all(|i| (-0.4..1.4).contains(&e.apply(i as f32 / 100.0))));
         }
     }

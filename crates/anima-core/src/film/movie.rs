@@ -1,14 +1,13 @@
 //! Movie files in the film, read with ffmpeg.
 //!
-//! The file stays where it is; the project remembers its path and keeps its
-//! sound. For playing and going back and forth, a small copy is made in a
-//! folder for temporary things, one picture per frame of the film. Exports
-//! read the movie itself.
+//! The file stays where it is; the project remembers its path. For playing and
+//! going back and forth, a small copy is made in a folder for temporary things,
+//! one picture per frame of the film. Exports read the movie itself.
 
 use crate::comp::Decoded;
 use crate::export::{self, program};
 use crate::image::Px;
-use crate::sound::Clip;
+use crate::sound::{self, Audio, Clip};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -91,7 +90,7 @@ impl Movie {
         }
     }
 
-    /// Looks into a movie file and takes its sound out. Slow.
+    /// Looks into a movie file and reads its sound. Slow.
     pub fn open(path: &Path) -> Result<Movie, String> {
         let ffmpeg = export::ffmpeg()?;
         if !path.is_file() {
@@ -112,20 +111,14 @@ impl Movie {
         let info = Info::parse(&about);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let seconds = info.seconds.ok_or("its length is not known")?;
-        let mut movie = Movie::new(name.clone(), path.to_owned(), size, info.fps.unwrap_or(24.0), seconds);
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let mut movie = Movie::new(name, path.clone(), size, info.fps.unwrap_or(24.0), seconds);
         movie.alpha = info.alpha;
         movie.unsaid = info.unsaid && size.1 > 576;
         if info.sound {
-            let mut cmd = program(ffmpeg);
-            cmd.args(["-loglevel", "error", "-i"]).arg(path).args(["-map", "0:a:0", "-ac", "2"]);
-            // Starts with the picture, even if the sound begins later.
-            cmd.args(["-af", "aresample=48000:async=1:first_pts=0", "-c:a", "flac", "-sample_fmt", "s16"]);
-            let out = cmd.args(["-f", "flac", "-"]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-            if out.status.success() && !out.stdout.is_empty() {
-                let clip = Clip::new(format!("{name}.flac"), out.stdout);
-                clip.audio();
-                movie.sound = Some(Arc::new(clip));
-            }
+            let clip = Clip::of_movie(&path);
+            clip.audio();
+            movie.sound = clip.lost().is_none().then(|| Arc::new(clip));
         }
         Ok(movie)
     }
@@ -181,11 +174,6 @@ impl Movie {
         }
     }
 
-    /// Forgets the small copy, to try again.
-    pub fn retry(&self) {
-        *self.small.lock().unwrap() = None;
-    }
-
     /// Whether [`Movie::small`] has this frame, or will never have it.
     pub fn is_ready(&self, frame: u32) -> bool {
         self.small.lock().unwrap().as_ref().is_some_and(|s| s.last(frame).is_some())
@@ -218,6 +206,25 @@ impl Movie {
     pub fn close(&self) {
         *self.full.lock().unwrap() = None;
     }
+}
+
+/// The first sound track of a movie.
+pub fn sound(path: &Path) -> Result<Audio, String> {
+    const RATE: usize = 48_000;
+    let ffmpeg = export::ffmpeg()?;
+    if !path.is_file() {
+        return Err("the file does not exist".into());
+    }
+    let mut cmd = program(ffmpeg);
+    cmd.args(["-loglevel", "error", "-i"]).arg(path).args(["-map", "0:a:0", "-ac", "2"]);
+    // Starts with the picture, even if the sound begins later.
+    cmd.args(["-af", "aresample=48000:async=1:first_pts=0", "-t", &(sound::MAX_FRAMES / RATE).to_string()]);
+    let out = cmd.args(["-f", "s16le", "-"]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let v = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]);
+    Ok(Audio::new(RATE as u32, out.stdout.chunks_exact(4).map(|b| [v(b), v(&b[2..])]).collect()))
 }
 
 /// Makes pixels square, which they are not in all movies.

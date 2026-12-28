@@ -1331,40 +1331,6 @@ pub static SPECS: [Spec; 54] = [
 ];
 
 impl Kind {
-    /// Whether it came with version 8 of the files.
-    pub(crate) fn is_new(self) -> bool {
-        use Kind::*;
-        matches!(
-            self,
-            Shape
-                | Levels
-                | Glare
-                | Rays
-                | Focus
-                | Sharpen
-                | Fringes
-                | Vignette
-                | Shake
-                | Letterbox
-                | FilmGrain
-                | OldFilm
-                | OldScreen
-                | Halftone
-                | Posterise
-                | Painterly
-                | Outline
-                | Haze
-                | MotionBlur
-                | Echo
-                | Hold
-                | CornerPin
-                | Displace
-                | Lut
-                | Lamps
-                | Group
-                | Entry
-        )
-    }
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
     }

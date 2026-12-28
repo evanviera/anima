@@ -9,6 +9,7 @@
 //! Every tile has a process-unique id that changes whenever its pixels do. The
 //! GPU cache keys on it, which makes "what needs uploading" a hash lookup.
 
+mod pack;
 pub(crate) mod patch;
 mod tile;
 

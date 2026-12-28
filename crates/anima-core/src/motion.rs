@@ -1026,7 +1026,7 @@ mod tests {
 
     #[test]
     fn a_split_keeps_the_shape() {
-        for ease in Ease::ALL.into_iter().filter(|e| !e.is_new()) {
+        for ease in Ease::ALL.into_iter().filter(|e| !e.swings()) {
             let mut c = curve(&[(0, 0.0), (24, 300.0), (40, 100.0)]);
             c.set_ease(0, ease);
             c.set_handle(24, Side::Left, (-15.0, -10.0), true);

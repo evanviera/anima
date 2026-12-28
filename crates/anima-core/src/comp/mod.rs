@@ -728,34 +728,6 @@ impl Look {
     pub fn remove_keys(&mut self, nodes: &[u64], frame: i32) {
         self.values_mut(nodes).for_each(|v| v.remove_key(frame));
     }
-    /// Whether a key eases in a way that older versions do not know.
-    pub(crate) fn has_new_easing(&self) -> bool {
-        self.values(&[]).any(|v| v.key_frames().iter().any(|f| v.ease_at(*f).is_some_and(Ease::is_new)))
-    }
-    /// Whether there are values that came with version 10 of the files.
-    pub(crate) fn has_new_outline(&self) -> bool {
-        let old = Value::Number(Keyed::new(OLD_OUTLINE));
-        self.nodes.iter().any(|n| n.kind == Kind::Outline && n.value("follow") != Some(&old))
-    }
-    /// Whether there are nodes or values that came with version 9 of the files.
-    /// Older versions of the program would leave them out.
-    pub(crate) fn has_new_nodes(&self) -> bool {
-        self.nodes.iter().any(|n| {
-            let usual = |key: &str| {
-                let what = n.kind.spec().params.iter().find(|p| p.key == key).map(|p| &p.what);
-                n.value(key) == what.map(Value::default_for).as_ref()
-            };
-            let most = |key: &str| match n.value(key) {
-                Some(Value::Number(k)) => k.keys().iter().map(|k| k.value).fold(k.value, f32::max),
-                _ => 0.0,
-            };
-            match n.kind {
-                Kind::LensBlur => most("shape") > 2.0 || !["round", "stretch", "rim"].into_iter().all(usual),
-                Kind::Glow => most("type") > 1.0,
-                k => k.is_new(),
-            }
-        })
-    }
     pub fn ease_at(&self, nodes: &[u64], frame: i32) -> Option<Ease> {
         self.values(nodes).find_map(|v| v.ease_at(frame))
     }

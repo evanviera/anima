@@ -681,6 +681,9 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
             x = r.right() + 7.0;
         };
         say(if title.is_some() { "Title" } else { s.title(project) }, theme::TEXT);
+        if crate::sounds::is_lost(&s.source) {
+            say("not found", theme::DANGER);
+        }
         if r.width() > 60.0 {
             let small = Color32::from_rgb(244, 208, 140);
             match s.speed {

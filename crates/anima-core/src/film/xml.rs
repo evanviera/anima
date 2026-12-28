@@ -321,6 +321,7 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
     for (m, job) in &s.jobs {
         s.work(*m, job, progress)?;
     }
+    s.notes.extend(crate::export::without(&Mix::film(p, cut)));
     let file = folder.join(format!("{name}.xml"));
     std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(Sent { file, notes: s.notes })

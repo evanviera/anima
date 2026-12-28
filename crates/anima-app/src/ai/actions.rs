@@ -412,10 +412,12 @@ impl App {
             let mut sounds = Vec::new();
             for clip in new.sounds {
                 sounds.push(clip.name.clone());
+                let clip = p.known_clip(Arc::new(clip));
+                let s = p.shot_mut(shot);
                 let start = s.range().start as i64;
-                s.sounds.push(Sound::new(Arc::new(clip), start));
+                s.sounds.push(Sound::new(clip, start));
             }
-            let mut value = json!({ "shot": s.name, "layers": layers, "sounds": sounds });
+            let mut value = json!({ "shot": p.shots[shot].name, "layers": layers, "sounds": sounds });
             if !new.notes.is_empty() {
                 value["notes"] = json!(new.notes);
             }
@@ -491,7 +493,7 @@ impl App {
                     notes = sent.notes;
                     return Ok((sent.file, notes));
                 }
-                _ => export::export_movie(&project, range, &path, progress)?,
+                _ => notes = export::export_movie(&project, range, &path, progress)?,
             }
             Ok((path, notes))
         };

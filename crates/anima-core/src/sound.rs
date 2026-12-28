@@ -1,21 +1,22 @@
-//! Sound: files kept inside the project, and mixing them for playback and
-//! movies.
+//! Sound: files, and mixing them for playback and movies.
 //!
 //! A [`Clip`] is a sound file, a [`Sound`] is a clip placed on the timeline.
-//! The file is stored as it was imported and decoded when it is first needed.
+//! The file stays where it is; the project remembers its path. Only sounds that
+//! have no file of their own, such as recordings, are part of the project.
+//! They are decoded when they are first needed.
 
 use crate::doc::{Project, MAX_FRAME};
-use crate::film::{Cut, Source, Strip, Track};
+use crate::film::{movie, Cut, Source, Strip, Track};
 use std::io::{Cursor, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::TrackType;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 
 /// File name endings that can be imported.
 pub const EXTENSIONS: [&str; 12] =
@@ -32,7 +33,7 @@ pub struct Audio {
 
 const PEAK: usize = 256;
 /// Four hours at 48 kHz. Longer files are cut off.
-const MAX_FRAMES: usize = 4 * 3600 * 48_000;
+pub(crate) const MAX_FRAMES: usize = 4 * 3600 * 48_000;
 
 impl Audio {
     pub fn new(rate: u32, frames: Vec<[i16; 2]>) -> Audio {
@@ -63,17 +64,29 @@ impl Audio {
     }
 }
 
+/// Where the file of a sound is.
+enum Home {
+    Disk(PathBuf),
+    /// The first sound track of this movie.
+    Movie(PathBuf),
+    Project(Vec<u8>),
+}
+
 /// A sound file.
 pub struct Clip {
     pub id: u64,
     pub name: String,
-    file: Vec<u8>,
-    audio: OnceLock<Audio>,
+    home: Home,
+    /// Or why it cannot be heard.
+    audio: OnceLock<Result<Audio, String>>,
 }
 
 impl std::fmt::Debug for Clip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Clip({}, {} bytes)", self.name, self.file.len())
+        match &self.home {
+            Home::Disk(path) | Home::Movie(path) => write!(f, "Clip({}, {})", self.name, path.display()),
+            Home::Project(file) => write!(f, "Clip({}, {} bytes)", self.name, file.len()),
+        }
     }
 }
 
@@ -83,58 +96,112 @@ fn new_id() -> u64 {
 }
 
 impl Clip {
-    /// Keeps the file without looking into it.
+    /// One that is part of the project, because there is no other file of it.
+    /// Does not look into it.
     pub fn new(name: impl Into<String>, file: Vec<u8>) -> Clip {
-        Clip { id: new_id(), name: name.into(), file, audio: OnceLock::new() }
+        Clip { id: new_id(), name: name.into(), home: Home::Project(file), audio: OnceLock::new() }
+    }
+
+    /// One that stays where it is, whether it is there or not.
+    pub fn at(path: &Path) -> Clip {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        Clip { id: new_id(), name: name.into(), home: Home::Disk(path), audio: OnceLock::new() }
     }
 
     /// One that is decoded already, without a file.
     #[cfg(test)]
     pub(crate) fn from_audio(name: &str, audio: Audio) -> Clip {
         let clip = Clip::new(name, Vec::new());
-        let _ = clip.audio.set(audio);
+        let _ = clip.audio.set(Ok(audio));
         clip
     }
 
-    /// Reads a sound file and makes sure that it can be played.
-    pub fn read(path: &Path) -> Result<Clip, String> {
-        let file = std::fs::read(path).map_err(|e| e.to_string())?;
-        let audio = decode(&file, path.extension().and_then(|e| e.to_str()))?;
-        let clip = Clip::new(path.file_name().unwrap_or_default().to_string_lossy(), file);
-        let _ = clip.audio.set(audio);
-        Ok(clip)
+    /// The sound of a movie, which stays in there.
+    pub fn of_movie(path: &Path) -> Clip {
+        let clip = Clip::at(path);
+        Clip { home: Home::Movie(path.into()), ..clip }
     }
 
-    pub fn file(&self) -> &[u8] {
-        &self.file
+    pub fn is_of_movie(&self) -> bool {
+        matches!(self.home, Home::Movie(_))
+    }
+
+    /// Like [`Clip::at`], but makes sure that it can be played. Slow.
+    pub fn read(path: &Path) -> Result<Clip, String> {
+        let clip = Clip::at(path);
+        match clip.decoded() {
+            Ok(_) => Ok(clip),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    /// Where the file is, unless it is part of the project or of a movie.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.home {
+            Home::Disk(path) => Some(path),
+            Home::Movie(_) | Home::Project(_) => None,
+        }
+    }
+
+    /// The file, if it is part of the project.
+    pub fn inside(&self) -> Option<&[u8]> {
+        match &self.home {
+            Home::Disk(_) | Home::Movie(_) => None,
+            Home::Project(file) => Some(file),
+        }
+    }
+
+    /// Whether the file at `path` is the same as the one in the project.
+    pub fn is_copy_of(&self, path: &Path) -> bool {
+        let Some(file) = self.inside().filter(|f| !f.is_empty()) else { return false };
+        let same_size = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == file.len() as u64);
+        same_size && std::fs::read(path).is_ok_and(|f| f == file)
+    }
+
+    fn decoded(&self) -> &Result<Audio, String> {
+        self.audio.get_or_init(|| match &self.home {
+            Home::Disk(path) => {
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                decode(Box::new(file), path.extension().and_then(|e| e.to_str()))
+            }
+            Home::Movie(path) => movie::sound(path),
+            Home::Project(file) => {
+                let ending = Path::new(&self.name).extension().and_then(|e| e.to_str());
+                decode(Box::new(Cursor::new(file.clone())), ending)
+            }
+        })
     }
 
     /// The decoded sound. Slow the first time; silent if it cannot be read.
     pub fn audio(&self) -> &Audio {
-        self.audio.get_or_init(|| {
-            let ending = Path::new(&self.name).extension().and_then(|e| e.to_str());
-            decode(&self.file, ending).unwrap_or_else(|_| Audio::new(48_000, Vec::new()))
-        })
+        static SILENCE: LazyLock<Audio> = LazyLock::new(|| Audio::new(48_000, Vec::new()));
+        self.decoded().as_ref().unwrap_or(&SILENCE)
     }
 
     /// The decoded sound if it is there already.
     pub fn ready(&self) -> Option<&Audio> {
-        self.audio.get()
+        self.audio.get()?.as_ref().ok()
+    }
+
+    /// Why it cannot be heard, if somebody has tried.
+    pub fn lost(&self) -> Option<&str> {
+        self.audio.get()?.as_ref().err().map(String::as_str)
     }
 }
 
-fn decode(file: &[u8], ending: Option<&str>) -> Result<Audio, String> {
+fn decode(file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, String> {
     // Damaged files must never take the program down with them.
-    let result = std::panic::catch_unwind(|| decode_inner(file, ending));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_inner(file, ending)));
     result.unwrap_or_else(|_| Err("the sound file is damaged".into()))
 }
 
-fn decode_inner(file: &[u8], ending: Option<&str>) -> Result<Audio, String> {
+fn decode_inner(file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, String> {
     let mut hint = Hint::new();
     if let Some(e) = ending {
         hint.with_extension(e);
     }
-    let stream = MediaSourceStream::new(Box::new(Cursor::new(file.to_vec())), Default::default());
+    let stream = MediaSourceStream::new(file, Default::default());
     let unknown = |e: Error| match e {
         Error::Unsupported(_) | Error::IoError(_) => "this kind of sound file is not supported".to_owned(),
         e => e.to_string(),
@@ -398,6 +465,16 @@ impl Mix {
         self.parts.is_empty()
     }
 
+    /// What was meant to be heard but cannot be, one name each. Reads all of it.
+    pub fn lost(&self) -> Vec<String> {
+        self.prepare();
+        let mut names: Vec<String> =
+            self.parts.iter().filter(|p| p.clip.lost().is_some()).map(|p| p.clip.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Decodes everything, so that [`Mix::render`] never has to wait.
     pub fn prepare(&self) {
         self.parts.iter().for_each(|p| {
@@ -476,7 +553,7 @@ mod tests {
         let n = (rate as f64 * seconds) as usize;
         let v = |i: usize| ((i as f64 / rate as f64 * hz * std::f64::consts::TAU).sin() * 16000.0) as i16;
         let clip = Clip::new("tone.wav", Vec::new());
-        clip.audio.set(Audio::new(rate, (0..n).map(|i| [v(i), -v(i)]).collect())).unwrap();
+        clip.audio.set(Ok(Audio::new(rate, (0..n).map(|i| [v(i), -v(i)]).collect()))).unwrap();
         Arc::new(clip)
     }
     fn loud(m: &Mix, time: f64) -> bool {
@@ -700,7 +777,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("anima-sound-{}.wav", std::process::id()));
         m.write_wav(&path, 0.25, 1.0).unwrap();
         let clip = Clip::read(&path).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!(clip.path() == Some(&path) && clip.inside().is_none(), "it stays where it is");
+        let within = Clip::new("a.wav", file.clone());
+        assert!(within.is_copy_of(&path) && within.audio().frames == clip.audio().frames);
+        std::fs::write(&path, &file[..file.len() - 1]).unwrap();
+        assert!(!within.is_copy_of(&path));
         std::fs::remove_file(&path).unwrap();
+        assert!(!within.is_copy_of(&path));
+        // One that is gone is silent, and says so once somebody wants to hear it.
+        let gone = Clip::at(&path);
+        assert!(gone.lost().is_none() && gone.audio().frames.is_empty());
+        assert!(gone.lost().is_some() && gone.ready().is_none());
         let a = clip.audio();
         assert_eq!((a.rate, a.frames.len()), (48_000, 48_000));
         assert!(a.frames[..12_000].iter().all(|f| *f == [0; 2]));
@@ -709,12 +797,12 @@ mod tests {
         assert_eq!(a.peak(2.0, 2.1), None);
         // Whatever happens to a file, it is refused or cut short, not crashed on.
         assert!(Clip::read(Path::new("/nowhere.wav")).is_err());
-        assert!(decode(b"not a sound", Some("wav")).is_err());
-        let file = clip.file();
+        let decode = |file: &[u8]| super::decode(Box::new(Cursor::new(file.to_vec())), Some("wav"));
+        assert!(decode(b"not a sound").is_err());
         for i in 0..60 {
             let mut bad = file[..file.len() / 40].to_vec();
             bad[i] ^= 0xA5;
-            let _ = decode(&bad, Some("wav"));
+            let _ = decode(&bad);
         }
     }
 }

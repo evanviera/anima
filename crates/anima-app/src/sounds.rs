@@ -2,13 +2,16 @@
 
 use crate::app::App;
 use crate::audio;
+use crate::dialogs::Dialog;
+use crate::files::{extension, Pick, PickKind};
 use crate::film;
 use crate::theme::{self, Icon};
 use crate::timeline::{Drag, Grid, ROW};
-use anima_core::film::{self as cut, Source, Strip, Track};
-use anima_core::sound::{Clip, Sound};
+use anima_core::film::{self as cut, movie, Movie, Source, Strip, Track};
+use anima_core::sound::{self, Clip, Sound};
 use anima_core::Project;
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const CLIP: Color32 = Color32::from_rgb(58, 92, 104);
@@ -59,11 +62,13 @@ impl App {
 
     pub fn add_sound(&mut self, clip: Clip) {
         let clip = Arc::new(clip);
-        let sound = Sound::new(clip.clone(), self.shot().range().start as i64);
+        let mut sound = Sound::new(clip.clone(), self.shot().range().start as i64);
         let end = self.sound_end(&sound);
         // Drawing to a line of dialogue starts with hearing all of it.
         let fresh = end > 0 && self.shot().is_fresh(self.project.second());
-        self.edit_shot("Import sound", |s, _| {
+        self.edit("Import sound", |p, c| {
+            sound.clip = p.known_clip(sound.clip);
+            let s = p.shot_mut(c.shot);
             s.sounds.push(sound);
             if fresh {
                 s.marks = Some((0, end as u32 - 1));
@@ -76,6 +81,205 @@ impl App {
             false => "The sound is below the layers",
         });
     }
+}
+
+// ---- Files ----------------------------------------------------------------------
+
+fn path_of(source: &Source) -> Option<&Path> {
+    match source {
+        Source::Sound(c) => c.path(),
+        Source::Movie(m) => Some(&m.path),
+        _ => None,
+    }
+}
+
+/// Somebody tried to read it and could not.
+pub fn is_lost(source: &Source) -> bool {
+    match source {
+        Source::Sound(c) => c.lost().is_some(),
+        Source::Movie(m) => {
+            m.progress() == movie::Progress::Failed || m.sound.as_ref().is_some_and(|s| s.lost().is_some())
+        }
+        _ => false,
+    }
+}
+
+/// How the file ends that a sound of the project is written to.
+fn ending(clip: &Clip) -> String {
+    let e = extension(Path::new(&clip.name));
+    // A recording has only a name.
+    if sound::EXTENSIONS.contains(&e.as_str()) {
+        e
+    } else {
+        "wav".into()
+    }
+}
+
+impl App {
+    /// Says which files are not where they were.
+    pub fn show_missing(&mut self, missing: &[PathBuf]) {
+        if missing.is_empty() {
+            return;
+        }
+        let place = |p: &PathBuf| Some(format!("{}, last in {}", p.file_name()?.display(), p.parent()?.display()));
+        let mut lines: Vec<String> = missing.iter().filter_map(place).collect();
+        lines.push(
+            "Right-click one of them to say where it is now. Others in the same folder are found with it.".into(),
+        );
+        self.dialog = Some(Dialog::Notes { title: "Files that were not found".into(), lines });
+    }
+
+    /// Sounds and movies of the project that cannot be read, and where they
+    /// should be.
+    fn lost_files(&self) -> Vec<(Source, PathBuf)> {
+        let clips = self.project.clips().into_iter().cloned().map(Source::Sound);
+        let movies = self.project.movies().into_iter().cloned().map(Source::Movie);
+        let lost = clips.chain(movies).filter(is_lost);
+        lost.filter_map(|s| Some((s.clone(), path_of(&s)?.to_owned()))).collect()
+    }
+
+    /// What can be done about the file of a sound or a movie, for its menu.
+    pub fn file_items(&mut self, ui: &mut Ui, source: &Source) {
+        let own = matches!(source, Source::Sound(c) if c.inside().is_some_and(|f| !f.is_empty()));
+        if is_lost(source) && path_of(source).is_some() {
+            if ui.button("Find the file…").on_hover_text("Others in the same folder are found with it").clicked() {
+                self.pick_lost(source.clone());
+                ui.close();
+            }
+            if ui.button("Look for it again").on_hover_text("When its disk is back, for example").clicked() {
+                self.relink(self.lost_files(), None);
+                ui.close();
+            }
+            ui.separator();
+        } else if let (true, Source::Sound(clip)) = (own, source) {
+            let r = ui.button("Move out to a file…");
+            if r.on_hover_text("It is part of the project now, which makes that larger").clicked() {
+                self.move_sound_out(clip.clone());
+                ui.close();
+            }
+            ui.separator();
+        }
+    }
+
+    fn pick_lost(&mut self, source: Source) {
+        let Some(name) = path_of(&source).and_then(|p| p.file_name()) else { return };
+        let filter = match source {
+            Source::Movie(_) => ("Movie", movie::EXTENSIONS.to_vec()),
+            _ => ("Sound", sound::EXTENSIONS.to_vec()),
+        };
+        self.pick(Pick {
+            title: format!("Where is {}?", name.display()),
+            kind: PickKind::Open,
+            filters: vec![filter],
+            then: Box::new(move |app, mut paths| {
+                let to = paths.remove(0);
+                let near = |p: PathBuf| Some(to.with_file_name(p.file_name()?)).filter(|p| p.is_file());
+                let others = app.lost_files().into_iter().filter(|l| l.0 != source);
+                let others = others.filter_map(|(s, p)| Some((s, near(p)?)));
+                let list = [(source.clone(), to.clone())].into_iter().chain(others).collect();
+                app.relink(list, Some(source));
+            }),
+        });
+    }
+
+    /// Reads files from where they are now. It is an error if `wanted` is not
+    /// among those that are there.
+    fn relink(&mut self, list: Vec<(Source, PathBuf)>, wanted: Option<Source>) {
+        self.files.task("Looking for files".into(), None, move || {
+            let read = list.into_iter().map(|(old, path)| {
+                let new = match old {
+                    Source::Movie(_) => Movie::open(&path).map(|m| Source::Movie(Arc::new(m))),
+                    _ => Clip::read(&path).map(|c| Source::Sound(Arc::new(c))),
+                };
+                (old, new.map_err(|e| format!("Could not read {}: {e}", path.display())))
+            });
+            let read: Vec<(Source, Result<Source, String>)> = read.collect();
+            Box::new(move |app| {
+                let n = read.iter().filter(|r| r.1.is_ok()).count();
+                if let Some(e) = read.iter().filter(|r| Some(&r.0) == wanted.as_ref()).find_map(|r| r.1.as_ref().err())
+                {
+                    app.error(e);
+                } else if n == 0 {
+                    app.toast("Nothing was found");
+                }
+                if n == 0 {
+                    return;
+                }
+                app.edit("Find files", |p, _| {
+                    for (old, new) in read.into_iter().filter_map(|(old, new)| Some((old, new.ok()?))) {
+                        let new = match new {
+                            Source::Sound(c) => Source::Sound(p.known_clip(c)),
+                            new => p.add_media(new),
+                        };
+                        p.replace_media(&old, &new);
+                    }
+                });
+                app.media_changed();
+                let left = app.lost_files().len();
+                let have = if n == 1 { "The file is back".to_owned() } else { format!("{n} files are back") };
+                app.toast(if left == 0 { have } else { format!("{have}, {left} still missing") });
+            })
+        });
+    }
+
+    /// After sounds or movies were replaced by others.
+    fn media_changed(&mut self) {
+        self.film.bin.picked.clear();
+        self.close_source();
+        match self.film.on {
+            true => self.prepare_film(),
+            false => self.prepare_sounds(),
+        }
+        self.refresh_sound();
+    }
+
+    /// Writes a sound that is part of the project to a file of its own.
+    fn move_sound_out(&mut self, clip: Arc<Clip>) {
+        let end = ending(&clip);
+        let base = Path::new(&clip.name);
+        let base = if extension(base) == end { base.with_extension("") } else { base.to_owned() };
+        let name: String =
+            base.to_string_lossy().chars().map(|c| if "/\\:*?\"<>|".contains(c) { '-' } else { c }).collect();
+        self.pick(Pick {
+            title: "Move the sound out to a file".into(),
+            kind: PickKind::Save(format!("{name}.{end}")),
+            filters: vec![],
+            then: Box::new(move |app, mut paths| {
+                let mut path = paths.remove(0);
+                if extension(&path) != end {
+                    let mut p = path.into_os_string();
+                    p.push(format!(".{end}"));
+                    path = p.into();
+                }
+                app.files.task("Writing the sound".into(), None, move || {
+                    let r = write_out(&clip, &path);
+                    Box::new(move |app| match r {
+                        Ok(new) => {
+                            app.edit("Move sound out", |p, _| {
+                                let new = p.known_clip(Arc::new(new));
+                                p.replace_media(&Source::Sound(clip), &Source::Sound(new));
+                            });
+                            app.media_changed();
+                            app.toast(format!("It is in {} now", path.display()));
+                        }
+                        Err(e) => app.error(format!("Could not write {}: {e}", path.display())),
+                    })
+                });
+            }),
+        });
+    }
+}
+
+/// The file has to be all there before the project lets go of its own.
+fn write_out(clip: &Clip, path: &Path) -> Result<Clip, String> {
+    let file = clip.inside().ok_or("it is a file already")?;
+    std::fs::write(path, file).map_err(|e| e.to_string())?;
+    if !clip.is_copy_of(path) {
+        return Err("it did not arrive as it was".into());
+    }
+    let mut new = Clip::read(path)?;
+    new.name = clip.name.clone();
+    Ok(new)
 }
 
 fn clip_rect(app: &App, g: &Grid, row: usize, at: Place) -> (Rect, f64) {
@@ -98,6 +302,12 @@ pub fn paint(app: &App, ui: &Ui, g: &Grid) {
         p.hline(g.rect.x_range(), r.bottom() + 3.0, Stroke::new(1.0, theme::PANEL));
         let s = app.sound(at);
         let dim = if s.muted { 0.35 } else { 1.0 };
+        if s.clip.lost().is_some() {
+            p.rect_filled(r, 3.0, theme::DANGER.gamma_multiply(0.4 * dim));
+            let at = pos2(r.left().max(g.rect.left()) + 6.0, r.center().y);
+            p.text(at, Align2::LEFT_CENTER, "Not found", FontId::proportional(11.0), theme::TEXT.gamma_multiply(dim));
+            continue;
+        }
         p.rect_filled(r, 3.0, CLIP.gamma_multiply(dim));
         let Some(audio) = s.clip.ready() else { continue };
         let seen = r.intersect(g.rect);
@@ -159,7 +369,7 @@ pub fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
             continue;
         }
         let s = app.sound(at);
-        let (id, name, muted, mut volume) = (s.id, s.clip.name.clone(), s.muted, (s.volume * 100.0).round());
+        let (id, clip_of, muted, mut volume) = (s.id, s.clip.clone(), s.muted, (s.volume * 100.0).round());
         let r = ui.interact(rect.intersect(area), Id::unique(("sound-head", id)), Sense::click());
         let p = ui.painter().clone();
         p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
@@ -183,9 +393,14 @@ pub fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
         let clip = p.with_clip_rect(text.intersect(p.clip_rect()));
         let color = if muted { theme::DIM } else { theme::TEXT };
         let up = vec2(0.0, 6.0);
-        clip.text(text.left_center() - up, Align2::LEFT_CENTER, &name, FontId::proportional(12.0), color);
-        let whose = if at.project { "Whole project" } else { "This shot" };
-        clip.text(text.left_center() + up, Align2::LEFT_CENTER, whose, FontId::proportional(9.5), theme::DIM);
+        clip.text(text.left_center() - up, Align2::LEFT_CENTER, &clip_of.name, FontId::proportional(12.0), color);
+        let (whose, color) = match (clip_of.lost(), at.project) {
+            (Some(_), _) => ("Not found", theme::DANGER),
+            (_, true) => ("Whole project", theme::DIM),
+            (_, false) => ("This shot", theme::DIM),
+        };
+        clip.text(text.left_center() + up, Align2::LEFT_CENTER, whose, FontId::proportional(9.5), color);
+        let r = r.on_hover_text(place_of(&clip_of));
         r.context_menu(|ui| menu(app, ui, at));
         if app.sound_rows() != g.sounds {
             return;
@@ -296,7 +511,20 @@ pub fn film_headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect) {
     }
 }
 
+/// Where a sound is, in words. Does not look on the disk, as this is asked for
+/// all the time.
+pub fn place_of(clip: &Clip) -> String {
+    match (clip.path(), clip.lost()) {
+        (Some(p), None) => p.display().to_string(),
+        (Some(p), Some(e)) => format!("{}: {e}", p.display()),
+        (None, None) => "Part of the project".into(),
+        (None, Some(e)) => format!("Cannot be read: {e}"),
+    }
+}
+
 fn menu(app: &mut App, ui: &mut Ui, at: Place) {
+    let clip = app.sound(at).clip.clone();
+    app.file_items(ui, &Source::Sound(clip));
     let (offset, start) = (app.project_offset(), app.shot().range().start as i64);
     let (label, to_project) =
         if at.project { ("Use in this shot only", false) } else { ("Use in the whole project", true) };
@@ -339,5 +567,32 @@ fn menu(app: &mut App, ui: &mut Ui, at: Place) {
     if ui.button("Remove sound").clicked() {
         app.edit("Remove sound", |p, c| drop(list(p, c.shot, at.project).remove(at.idx)));
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sound_leaves_the_project_only_when_it_is_safe() {
+        let dir = std::env::temp_dir().join(format!("anima-move-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut wav = b"RIFF\x44\x03\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0".to_vec();
+        wav.extend(b"data\x20\x03\0\0");
+        wav.extend([7; 800]);
+        let clip = Clip::new("Voice 1", wav.clone());
+        assert_eq!((clip.audio().frames.len(), ending(&clip).as_str()), (400, "wav"));
+        assert_eq!(ending(&Clip::new("Song.MP3", vec![])), "mp3");
+        let path = dir.join("Voice 1.wav");
+        let new = write_out(&clip, &path).unwrap();
+        assert_eq!((new.name.as_str(), new.path(), new.audio().frames.len()), ("Voice 1", Some(&*path), 400));
+        assert!(std::fs::read(&path).unwrap() == wav && place_of(&new).ends_with("Voice 1.wav"));
+        assert!(write_out(&clip, &dir.join("nowhere/a.wav")).is_err());
+        assert!(write_out(&new, &path).is_err(), "it is one already, and must not be written over");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let gone = Clip::at(&path);
+        gone.audio();
+        assert!(place_of(&gone).len() > path.display().to_string().len() + 2, "and why");
     }
 }

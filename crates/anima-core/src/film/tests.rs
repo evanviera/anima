@@ -507,6 +507,23 @@ fn files_are_kept_once() {
     let sound = |b: u8| Source::Sound(Arc::new(Clip::new("a.wav", vec![b; 20])));
     let first = p.add_media(sound(1));
     assert!(p.add_media(sound(1)) == first && p.add_media(sound(2)) != first && p.media.len() == 2);
+    // Read from its file, it takes the place of the copy in the project.
+    let dir = std::env::temp_dir().join(format!("anima-once-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.wav"), [1; 20]).unwrap();
+    let Source::Sound(inside) = &first else { unreachable!() };
+    p.shot_mut(0).sounds = vec![crate::sound::Sound::new(inside.clone(), 0)];
+    p.film_mut().audio[0].strips = vec![Arc::new(Strip::new(first.clone(), 0, 5))];
+    let read = |p: &mut Project| p.add_media(Source::Sound(Arc::new(Clip::at(&dir.join("a.wav")))));
+    for _ in 0..2 {
+        let new = read(&mut p);
+        let Source::Sound(clip) = &new else { unreachable!() };
+        assert!(clip.path().is_some() && p.media.len() == 2 && p.media[0] == new);
+        assert_eq!((p.shots[0].sounds[0].clip.id, &p.cuts[0].audio[0].strips[0].source), (clip.id, &new));
+        assert!(p.add_media(new.clone()) == new);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    p.film_mut().audio[0].strips.clear();
     let still = |b: u8| Source::Picture(Arc::new(crate::comp::File::new("a.png", vec![b; 20])));
     let first = p.add_media(still(1));
     assert!(p.add_media(still(1)) == first && p.add_media(still(2)) != first && p.media.len() == 4);

@@ -262,8 +262,17 @@ impl Recording<'_> {
     }
 }
 
-/// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension.
-pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<(), String> {
+/// Says which sounds are not in something that was made of `mix`.
+pub(crate) fn without(mix: &Mix) -> Vec<String> {
+    mix.lost()
+        .into_iter()
+        .map(|name| format!("The sound “{name}” is missing in it. Its file was not found or cannot be read."))
+        .collect()
+}
+
+/// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension. Returns
+/// what somebody has to know about it.
+pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<Vec<String>, String> {
     let list = frames(p, range);
     progress.total.store(list.len() as u32, Ordering::Relaxed);
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
@@ -297,7 +306,8 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
         sound: sound.as_ref().map(|s| &*s.0),
         at_once: at_once(p, range, 8),
     }
-    .write(list.len() as u32, |i| frame_rgba(p, list[i as usize], background), progress)
+    .write(list.len() as u32, |i| frame_rgba(p, list[i as usize], background), progress)?;
+    Ok(without(&mix))
 }
 
 /// A file that is deleted when it is no longer needed.
@@ -449,13 +459,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["a.mp4", "a.mov"] {
             let path = dir.join(name);
-            export_movie(&p, Range::Shot(0), &path, &Progress::default()).unwrap();
+            assert!(export_movie(&p, Range::Shot(0), &path, &Progress::default()).unwrap().is_empty());
             let clip = Clip::read(&path).unwrap();
             let loud = |from, to| clip.audio().peak(from, to).map_or(0.0, |p| p.1);
             assert!((clip.audio().seconds() - 1.0).abs() < 0.06, "{name}: {}", clip.audio().seconds());
             assert!(loud(0.0, 0.45) < 0.02 && loud(0.55, 0.95) > 0.5, "{name}");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left behind");
+        // It is made without a sound that is gone, but not in silence.
+        p.shot_mut(0).sounds.push(Sound::new(Arc::new(Clip::at(&dir.join("gone.wav"))), 0));
+        let notes = export_movie(&p, Range::Shot(0), &dir.join("a.mp4"), &Progress::default()).unwrap();
+        assert!(notes.len() == 1 && notes[0].contains("gone.wav"), "{notes:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

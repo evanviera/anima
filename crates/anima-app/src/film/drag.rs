@@ -1001,6 +1001,9 @@ fn menu(app: &mut App, ui: &mut Ui) {
             return;
         }
     };
+    if let Some(source) = app.cut().strip(id).map(|s| s.source.clone()) {
+        app.file_items(ui, &source);
+    }
     let cut = app.cut();
     let Some((at, _)) = cut.find(id) else { return };
     let s = cut.strip(id).expect("just found").clone();
