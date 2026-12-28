@@ -11,6 +11,7 @@ use crate::held::{self, Held, Shaped, With};
 use crate::keys::{Go, Keymap};
 use crate::motion_tool;
 use crate::nodes::{dropper, handles};
+use crate::paper::room_for;
 use crate::push_tool::{Pushed, Pushing};
 use crate::record::Subject;
 use crate::repeat::{stroke_label, Action};
@@ -26,6 +27,7 @@ use anima_core::history::Cursor;
 use anima_core::render::{self, Step};
 use anima_core::{motion, BlendMode, IRect, Image, InputSample, Mask, Project, Shot, Stroke, StrokeParams, TILE};
 use egui::{pos2, vec2, Color32, CursorIcon, Key, PointerButton, Pos2, Rect, Shape, Vec2};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -324,6 +326,8 @@ pub struct Canvas {
     /// The last clean shape, as long as it can still be changed.
     pub shaped: Option<Shaped>,
     pub pushed: Option<Pushed>,
+    /// How far the paint of drawings goes.
+    pub extents: RefCell<HashMap<u64, IRect>>,
 }
 
 impl Default for Canvas {
@@ -350,6 +354,7 @@ impl Default for Canvas {
             prev_time: 0.0,
             shaped: None,
             pushed: None,
+            extents: RefCell::default(),
         }
     }
 }
@@ -416,6 +421,14 @@ impl Canvas {
         }
     }
 
+    /// Back to the view through the camera, after a while of painting. It is
+    /// as it was, once the panels are.
+    pub fn look_through_again(&mut self) {
+        self.switch_view();
+        self.next_view = Some(self.view);
+        self.other_view = None;
+    }
+
     /// Zooms while keeping the canvas point under `at` where it is.
     fn zoom_at(&mut self, at: Pos2, factor: f32, ppp: f32) {
         let place = |c: &Canvas| c.view.to_screen(c.rect, ppp).invert().map_or((0.0, 0.0), |m| m.apply(at.x, at.y));
@@ -440,9 +453,10 @@ impl Canvas {
     }
 
     /// Whether all of the paper is in view, so that a larger window can make it
-    /// larger.
+    /// larger. Through the camera, that is its frame.
     pub fn shows_all(&self, paper: IRect, ppp: f32) -> bool {
-        let (m, r) = (self.matrix(ppp), self.rect.expand(1.0));
+        let m = if self.look_through { self.view.to_screen(self.rect, ppp) } else { self.matrix(ppp) };
+        let r = self.rect.expand(1.0);
         let corners = [(paper.x0, paper.y0), (paper.x1, paper.y0), (paper.x1, paper.y1), (paper.x0, paper.y1)];
         let inside = |(x, y): (i32, i32)| {
             let p = m.apply(x as f32, y as f32);
@@ -784,7 +798,7 @@ impl App {
     fn color_at(&self, x: f32, y: f32) -> Option<[u8; 3]> {
         let (x, y) = (x.floor() as i32, y.floor() as i32);
         // The paper has no end while the camera can move over it.
-        let paper = self.project.background.filter(|_| self.camera_in_use() || self.project.canvas().contains(x, y));
+        let paper = self.project.background.filter(|_| self.shows_camera() || self.paper().contains(x, y));
         let steps = render::steps(&self.staged(), self.cursor.frame, &[], &|i| self.colored(i));
         let p = unpremultiply(render::sample(&steps, x, y, paper));
         (p[3] > 0).then_some([p[0], p[1], p[2]])
@@ -1352,28 +1366,29 @@ fn job(app: &mut App, overlaid: bool) -> Job {
         let c = c.map(|c| c as f32 / 255.0);
         [c[0], c[1], c[2], 1.0]
     });
-    let area = grown(p, shot, &app.canvas.area, &ops);
-    let sheet = if app.camera_in_use() { p.sheet() } else { p.canvas() };
+    let whole = app.paper();
+    let area = grown(p, shot, whole, &app.canvas.area, &ops);
+    let sheet = if app.shows_camera() { p.sheet() } else { whole };
     let id = (shot.id, p.canvas());
     app.canvas.area = (area, Some(id));
     let retired = std::mem::take(&mut app.canvas.retired);
     Job { area, sheet, paper, ops, prefetch: Vec::new(), retired, before: None }
 }
 
-/// The part of the paper that has to be on the graphics card: the canvas and
+/// The part of the paper that has to be on the graphics card: `whole` and
 /// all paint around it. While a shot is worked on it never gets smaller, as
 /// every change means making the picture anew.
-fn grown(p: &Project, shot: &Shot, old: &(IRect, Option<(u64, IRect)>), ops: &[Op]) -> IRect {
+fn grown(p: &Project, shot: &Shot, whole: IRect, old: &(IRect, Option<(u64, IRect)>), ops: &[Op]) -> IRect {
     /// Grows by this much at once.
     const STEP: i32 = 512;
     let canvas = p.canvas();
     // Tiles stick out a little on the right and at the bottom.
-    let whole = |v: i32| (v + TILE - 1) / TILE * TILE;
-    let base = IRect::new(0, 0, whole(canvas.x1), whole(canvas.y1));
+    let tiles = |v: i32| (v + TILE - 1) / TILE * TILE;
+    let base = IRect::new(0, 0, tiles(canvas.x1), tiles(canvas.y1));
     // What moves can get anywhere. It counts as far as the camera sees, and a
     // little more.
-    let view = canvas.union(&p.stage(shot)).inflate(canvas.width() / 4);
-    let mut paint = canvas.union(&gpu::needed(ops, view));
+    let view = canvas.union(&p.stage(shot)).inflate(canvas.width() / 4).union(&whole);
+    let mut paint = whole.union(&canvas).union(&gpu::needed(ops, view));
     if old.1 == Some((shot.id, canvas)) {
         paint = paint.union(&old.0);
     } else {
@@ -1382,7 +1397,8 @@ fn grown(p: &Project, shot: &Shot, old: &(IRect, Option<(u64, IRect)>), ops: &[O
     }
     let out = |by: i32| (by.max(0) + STEP - 1) / STEP * STEP;
     let more = [-paint.x0, -paint.y0, paint.x1 - base.x1, paint.y1 - base.y1].map(out);
-    IRect::new(-more[0], -more[1], base.x1 + more[2], base.y1 + more[3]).intersect(&p.sheet())
+    let all = IRect::new(-more[0], -more[1], base.x1 + more[2], base.y1 + more[3]);
+    room_for(all, whole, p.sheet())
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
@@ -1396,7 +1412,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
     let old = std::mem::replace(&mut app.canvas.rect, rect);
     let (paper, pose) = (app.project.canvas(), app.pose());
-    if app.canvas.look_through && !app.camera_in_use() {
+    if app.canvas.look_through && !app.shows_camera() {
         app.canvas.switch_view();
     }
     app.canvas.through = if app.canvas.look_through { pose.to_frame(paper, 1.0) } else { Affine::IDENTITY };
@@ -1404,7 +1420,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         app.canvas.fit = false;
         // The canvas, and the frame if it is somewhere else.
         let frame = pose.to_paper(paper, 1.0).map_rect(&paper);
-        let all = if app.canvas.look_through { paper } else { paper.union(&frame) };
+        let all = if app.canvas.look_through { paper } else { app.paper().union(&frame) };
         let part = app.canvas.fit_to.take().map(|r| app.canvas.through.map_rect(&r));
         let all = part.filter(|r| !r.is_empty()).unwrap_or(all);
         let (w, h) = (all.width() as f32, all.height() as f32);
@@ -1509,7 +1525,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         app.redraw_gradient_gesture();
     }
     if let Gesture::Push(p) = &mut app.canvas.gesture {
-        let gone = p.render(app.project.sheet());
+        let gone = p.render();
         app.canvas.retire(gone);
     }
     app.show_recording();
@@ -1532,7 +1548,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     let m = app.canvas.matrix(ppp);
     let painter = ui.painter_at(rect);
     // Nothing is left of what is around the paper either.
-    let dark = if app.camera_in_use() { app.passepartout() } else { 0.0 };
+    let dark = if app.shows_camera() { app.passepartout() } else { 0.0 };
     painter.rect_filled(rect, 0.0, theme::CANVAS.lerp_to_gamma(Color32::BLACK, dark));
     // Screen pixels per pixel of the paper, and of the frame.
     let zoom = m.det().abs().sqrt() * ppp;
@@ -1638,17 +1654,26 @@ fn view_uniform(
     let rows = |m: &Affine, last: f32| ([m.a, m.c, m.e, last], [m.b, m.d, m.f, 0.0]);
     let canvas = app.project.canvas();
     let (w, h) = (canvas.width() as f32, canvas.height() as f32);
-    // Without a camera in use the paper ends with the canvas.
-    let endless = job.sheet != canvas;
-    let (frame0, frame1) =
-        rows(&pose.to_frame(canvas, 1.0).then(&Affine::scale(1.0 / w, 1.0 / h)), if endless { 0.0 } else { 1.0 });
+    // Without a camera to look at the paper has an end.
+    let endless = app.shows_camera();
+    let paper = job.sheet;
+    let (pw, ph) = (paper.width().max(1) as f32, paper.height().max(1) as f32);
+    let (frame0, frame1) = if endless {
+        rows(&pose.to_frame(canvas, 1.0).then(&Affine::scale(1.0 / w, 1.0 / h)), 0.0)
+    } else {
+        rows(&Affine::translate(-paper.x0 as f32, -paper.y0 as f32).then(&Affine::scale(1.0 / pw, 1.0 / ph)), 1.0)
+    };
     let (paper0, paper1) = rows(&Affine::scale(w, h).then(&pose.to_paper(canvas, 1.0)), 0.0);
     let frame_zoom = zoom / pose.zoom;
     let size = finished.map_or([w, h], |f| [f.width as f32, f.height as f32]);
     let final_zoom = frame_zoom * w / size[0];
     let [r, g, b, _] = theme::CANVAS.to_normalized_gamma_f32();
-    // Without a camera in use there is only the edge of the paper.
-    let around = if endless { [0.0, 0.0, 0.0, app.passepartout()] } else { [r, g, b, 0.55] };
+    // While painting, what is moved past the edge makes the paper larger as soon
+    // as it is there.
+    let around = match endless {
+        true => [0.0, 0.0, 0.0, app.passepartout()],
+        false => [r, g, b, if app.painting { 0.0 } else { 0.55 }],
+    };
     ViewUniform {
         row0: [m.a * sx, m.c * sx, m.e * sx + ox, 0.0],
         row1: [m.b * sy, m.d * sy, m.f * sy + oy, 0.0],
@@ -1658,11 +1683,11 @@ fn view_uniform(
         paper1,
         quad: gpu::corners(if endless { job.sheet } else { job.area }),
         area: gpu::corners(job.area),
-        inner: gpu::corners(if endless { job.area } else { canvas }),
+        inner: gpu::corners(if endless { job.area } else { paper }),
         paper: job.paper,
         around,
         zoom,
-        frame_size: [w * frame_zoom, h * frame_zoom],
+        frame_size: if endless { [w * frame_zoom, h * frame_zoom] } else { [pw * zoom, ph * zoom] },
         final_size: size,
         // In full size its pixels are as crisp as those of the canvas.
         final_zoom: if size[0] == w { -final_zoom } else { final_zoom },
@@ -1676,7 +1701,7 @@ fn corner_rects(app: &App, rect: Rect) -> [Rect; 3] {
     let at =
         |right: f32, wide: f32| Rect::from_min_size(rect.right_bottom() - vec2(right + wide, 40.0), vec2(wide, 30.0));
     let none = Rect::NOTHING;
-    let camera = app.camera_in_use();
+    let camera = app.shows_camera();
     [
         if app.final_is_plain() { none } else { at(10.0, 30.0) },
         if camera { at(44.0, 30.0) } else { none },
@@ -1770,15 +1795,17 @@ fn paint_corner_buttons(app: &App, ui: &egui::Ui, rect: Rect) {
 }
 
 fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, response: &egui::Response, keys: Keys) {
-    let (w, h) = (app.project.width as f32, app.project.height as f32);
-    if app.camera_in_use() {
+    let e = app.paper();
+    // On a large background it is good to know what will be seen.
+    if app.camera_in_use() || e != app.project.canvas() {
         app.paint_camera(painter, paper);
     }
-    let edge = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| paper.apply(x, y));
+    let edge = [(e.x0, e.y0), (e.x1, e.y0), (e.x1, e.y1), (e.x0, e.y1)];
+    let edge = edge.map(|(x, y)| paper.apply(x as f32, y as f32));
     let edge = edge.map(|p| pos2(p.0, p.1)).to_vec();
     painter.add(Shape::closed_line(
         edge,
-        egui::Stroke::new(1.0, Color32::from_black_alpha(if app.camera_in_use() { 60 } else { 110 })),
+        egui::Stroke::new(1.0, Color32::from_black_alpha(if app.shows_camera() { 60 } else { 110 })),
     ));
 
     let hovered = response.contains_pointer() || app.canvas.busy();
@@ -1966,7 +1993,8 @@ fn status(app: &mut App, ui: &mut egui::Ui, rect: Rect, finished: bool) {
     if let Some(p) = &app.player {
         parts.push(p.shown_fps().map_or("Playing".into(), |f| format!("{f:.1} fps")));
     } else {
-        parts.push(format!("{} × {}", app.project.width, app.project.height));
+        let paper = app.paper();
+        parts.push(format!("{} × {}", paper.width(), paper.height()));
     }
     let painter = ui.painter_at(rect);
     let text = parts.join("   ");

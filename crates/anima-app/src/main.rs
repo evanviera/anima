@@ -35,6 +35,7 @@ mod motion_tool;
 mod nodes;
 mod palettes;
 mod panels;
+mod paper;
 mod pegs;
 mod picker;
 mod player;

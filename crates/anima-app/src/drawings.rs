@@ -334,11 +334,13 @@ impl App {
         let Some(image) = image.filter(|i| !i.is_blank()) else { return self.toast("There is nothing to paste") };
         self.commit_float();
         self.selection = None;
-        self.edit_shot("Paste", |s, c| {
-            let mut l = Layer::new(s.free_layer_name());
-            l.hold_throughout(s.len());
-            l.instances[0].image = image;
-            c.layer = s.insert_above(c.layer, l);
+        self.keep_in_view(|app| {
+            app.edit_shot("Paste", |s, c| {
+                let mut l = Layer::new(s.free_layer_name());
+                l.hold_throughout(s.len());
+                l.instances[0].image = image;
+                c.layer = s.insert_above(c.layer, l);
+            })
         });
         self.timeline.reveal_layer = true;
         self.tool = Tool::Transform;

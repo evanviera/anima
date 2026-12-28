@@ -112,7 +112,7 @@ impl App {
     pub fn begin_finding(&mut self, x: f32, y: f32, pos: Pos2, erase: bool, how: Combine) -> Option<Finding> {
         let at = (x.floor() as i32, y.floor() as i32);
         let wand = self.tool == Tool::Wand;
-        if !self.project.sheet().contains(at.0, at.1) {
+        if !self.room().contains(at.0, at.1) {
             return None;
         }
         let what = if wand {
@@ -341,7 +341,8 @@ pub fn wand_options(app: &mut App, ui: &mut Ui) {
 impl Fill {
     pub fn new(app: &App, options: prefs::Fill, params: anima_core::StrokeParams) -> Fill {
         let (shot, layer) = (app.cursor.shot, app.cursor.layer);
-        Fill { project: app.project.clone(), shot, layer, options, params, at_home: app.canvas.at_home }
+        let (project, at_home, ends) = (app.project.clone(), app.canvas.at_home, app.work_area());
+        Fill { project, shot, layer, options, params, at_home, ends }
     }
 }
 

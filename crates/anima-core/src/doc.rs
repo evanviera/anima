@@ -1058,13 +1058,22 @@ impl Project {
     /// The canvas and everything else the camera of a shot sees. Filling an
     /// area and colouring in lines end here.
     pub fn stage(&self, shot: &Shot) -> IRect {
-        let canvas = self.canvas();
         if shot.camera.is_untouched() {
-            return canvas;
+            return self.canvas();
         }
-        let depths = self.depths(shot);
-        let seen = camera::seen(&shot.camera, canvas, 0..shot.len(), &depths);
-        canvas.union(&seen.inflate(2)).intersect(&self.sheet())
+        self.canvas().union(&self.seen_in(shot).inflate(2)).intersect(&self.sheet())
+    }
+
+    /// The same without the little more that hides seams.
+    pub fn seen(&self, shot: &Shot) -> IRect {
+        if shot.camera.is_untouched() {
+            return self.canvas();
+        }
+        self.canvas().union(&self.seen_in(shot)).intersect(&self.sheet())
+    }
+
+    fn seen_in(&self, shot: &Shot) -> IRect {
+        camera::seen(&shot.camera, self.canvas(), 0..shot.len(), &self.depths(shot))
     }
 
     /// The depths the groups of a shot have, other than the usual one.

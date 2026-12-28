@@ -577,8 +577,10 @@ impl App {
         self.timeline.range = None;
         self.timeline.scroll = egui::Vec2::ZERO;
         self.timeline.reveal_shot = true;
-        self.cursor = Cursor { shot, layer: 0, frame: self.project.shots[shot].range().start };
-        self.cursor.layer = self.first_paint_layer();
+        self.keep_in_view(|app| {
+            app.cursor = Cursor { shot, layer: 0, frame: app.project.shots[shot].range().start };
+            app.cursor.layer = app.first_paint_layer();
+        });
     }
 
     pub fn go_to_layer(&mut self, layer: usize) {
@@ -673,9 +675,12 @@ impl App {
         self.edit_shot(label, |shot, _| target.put(shot, Arc::new(image)));
     }
 
-    /// What there is to select: all that the camera sees, and the paint of the
-    /// current drawing.
+    /// What there is to select: all that the camera sees or all of the paper,
+    /// and the paint of the current drawing.
     pub fn selectable(&self) -> IRect {
+        if self.painting {
+            return self.room();
+        }
         let drawing = self.layer().resolve(self.cursor.frame).map(|i| self.layer().instances[i].image.tile_bounds());
         let stage = self.project.stage(self.shot());
         let back = self.place_of(self.cursor.layer).and_then(|m| m.invert());
@@ -851,8 +856,8 @@ impl App {
             Cmd::NextCameraKey => self.shot().camera.next_key(self.cursor.frame as i32).is_some(),
             Cmd::ResetCamera => !self.shot().camera.is_untouched(),
             Cmd::RemoveGuide => self.shot().guide.is_some(),
-            // Without a camera it begins to use one.
-            Cmd::LookThrough => !self.painting || self.camera_in_use(),
+            // Without a camera it begins to use one. In Paint one sees it all.
+            Cmd::LookThrough => !self.painting,
             Cmd::PrevMotionKey
             | Cmd::NextMotionKey
             | Cmd::ClearMotionKeys

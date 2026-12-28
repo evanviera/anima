@@ -33,6 +33,8 @@ struct Sheet {
     first: Arc<Image>,
     push: Push,
     image: Arc<Image>,
+    /// Paint does not get pushed any further.
+    room: IRect,
 }
 
 pub struct Pushing {
@@ -70,10 +72,10 @@ impl Pushing {
 
     /// Brings the pictures up to date. Returns tiles that are not needed any
     /// more.
-    pub fn render(&mut self, clip: IRect) -> Vec<u64> {
+    pub fn render(&mut self) -> Vec<u64> {
         let mut gone = Vec::new();
         for s in &mut self.sheets {
-            let Some(area) = s.push.take_changed().map(|r| r.intersect(&clip)) else { continue };
+            let Some(area) = s.push.take_changed().map(|r| r.intersect(&s.room)) else { continue };
             let before: Vec<u64> = s.image.tiles().map(|(_, t)| t.id()).collect();
             s.push.render(&s.first, Arc::make_mut(&mut s.image), area, s.selected.as_deref());
             let ids = |i: &Image| i.tiles().map(|(_, t)| t.id()).collect::<std::collections::HashSet<u64>>();
@@ -116,10 +118,10 @@ impl App {
             let known = before.iter().flat_map(|p| &p.sheets).find(|s| {
                 s.target.layer == layer && Arc::ptr_eq(&s.image, &target.image) && same(&s.selected, &selected)
             });
-            let image = target.image.clone();
+            let (image, room) = (target.image.clone(), self.room_on(layer));
             sheets.push(match known {
-                Some(s) => Sheet { target, way, ..s.clone() },
-                None => Sheet { first: image.clone(), push: Push::default(), target, way, selected, image },
+                Some(s) => Sheet { target, way, room, ..s.clone() },
+                None => Sheet { first: image.clone(), push: Push::default(), target, way, selected, image, room },
             });
         }
         if sheets.is_empty() {
@@ -130,7 +132,7 @@ impl App {
     }
 
     pub fn end_push(&mut self, mut p: Pushing) {
-        let gone = p.render(self.project.sheet());
+        let gone = p.render();
         self.canvas.retire(gone);
         if p.list.is_empty() {
             return;
