@@ -3,6 +3,7 @@
 ## Releases
 
 - **Publish releases without asking.** When a release is wanted, it is only finished once it is published: do not stop at a draft to ask whether it may go out.
-- Before that, all tests have to pass, and the draft needs its four files (`.dmg`, `-update.zip`, `update.json`, `update.sig`), the right version, size and checksum in `update.json`, and a signature that is valid for `crates/anima-app/src/update-key.txt`. If one of these is wrong, do not publish, and say so.
+- **How:** raise the version in `Cargo.toml` and `Cargo.lock`, rewrite `release-notes.md`, and merge that into `main`. Then run the workflow *Release for macOS* on `main` (`gh api -X POST repos/evanviera/anima/actions/workflows/release-macos.yml/dispatches -f ref=main`), or `scripts/release-macos.sh` on a Mac. Both test, build, sign, notarize, try out the update, and publish only if all of that went well.
+- If something fails, nothing is published. Find out why and fix it. Do not publish a draft by hand to get around a check.
 - Afterwards, check that `https://github.com/evanviera/anima/releases/latest/download/update.json` names the new version. That is where the app looks.
-- Without a Mac, the workflow *Release for macOS* makes the release and leaves a draft. Cloud sessions of Claude Code may not publish that (GitHub answers 403, as of December 2026). Then give the link to the draft and say that this one click is left.
+- Cloud sessions of Claude Code may not change releases themselves (GitHub answers 403, as of December 2026). The workflow is the way to do it, which the owner has chosen for this.

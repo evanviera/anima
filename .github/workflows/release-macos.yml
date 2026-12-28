@@ -1,10 +1,17 @@
 name: Release for macOS
 
-# For when there is no Mac at hand: releases are usually made on one, with
-# scripts/release-macos.sh. Started by hand: Actions > Release for macOS > Run workflow. Puts a signed
-# and notarized disk image into a draft release for the version in Cargo.toml.
+# For when there is no Mac at hand: does the same there as scripts/release-macos.sh
+# does on one. Started by hand: Actions > Release for macOS > Run workflow. Tests,
+# builds, signs and notarizes the version in Cargo.toml, tries out the update, and
+# publishes the release if all of that went well. On other branches than main it
+# only leaves a draft.
 on:
   workflow_dispatch:
+    inputs:
+      draft:
+        description: Leave a draft, publish nothing
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}
@@ -56,6 +63,23 @@ jobs:
             echo "::error::Anima is built for another update key. The public half of yours is $public and belongs into crates/anima-app/src/update-key.txt."
             exit 1
           fi
+
+  # Also gets no secrets. Without it nothing is published.
+  test:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - run: cargo test --workspace --locked
 
   # Compiles other people's code, so it gets no secrets.
   build:
@@ -127,7 +151,7 @@ jobs:
         run: scripts/try-update.sh dist
 
   release:
-    needs: [check, sign]
+    needs: [check, test, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -153,5 +177,27 @@ jobs:
           else
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Anima ${TAG#v}" --notes-file release-notes.md
           fi
-          gh release upload "$TAG" dist/*.dmg dist/*-update.zip dist/update.json dist/update.sig --clobber
-          echo "The draft is under Releases. Publish it there when you are happy with it." >> "$GITHUB_STEP_SUMMARY"
+          gh release upload "$TAG" dist/*.dmg dist/*-update.zip dist/update.sig dist/update.json --clobber
+
+      - name: Publish
+        if: ${{ !inputs.draft && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.check.outputs.version }}
+        run: |
+          gh release edit "$TAG" --draft=false --latest
+          # Where Anima looks. It can take a moment until it is there.
+          for _ in 1 2 3 4 5 6; do
+            sleep 10
+            if curl -fsSL "https://github.com/$GH_REPO/releases/latest/download/update.json" | cmp -s - dist/update.json; then
+              echo "Anima ${TAG#v} is published, and offered to everybody who has an older one." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "::error::$TAG is published, but Anima does not get to see it as the latest one."
+          exit 1
+
+      - name: Only a draft
+        if: ${{ inputs.draft || github.ref != 'refs/heads/main' }}
+        run: echo "The draft is under Releases. Publish it there when you are happy with it." >> "$GITHUB_STEP_SUMMARY"
