@@ -180,6 +180,7 @@ Anima has three modes, at the top right of the window: **Animate** for drawing o
 
 Paint shows the same shot with the same layers, only without the timeline. What you paint is in the shot at once, and there is nothing to convert or to flatten.
 
+- **You see the whole canvas,** not what the camera shows. It is as large as what lies on the layers, so all of a wide background is there to paint on, however little of it is in the shot at a time. A thin outline shows the frame of the camera. Paint ends at the edge of the canvas; move or scale a layer past it, or import a larger picture, and the canvas grows.
 - **The panels are docked** at the right: *Colour*, *Reference*, *Brushes* and *Layers*. Click on a title to open or close one, and drag the edge between two of them. The arrows at the top put all of them away.
 - **A new layer is there for the whole shot.** Layers with several drawings show how many there are, and you paint on the one at the playhead.
 - **Folders open and close on their own here.** A background of twenty layers can stay a single closed folder in the timeline.
@@ -306,7 +307,7 @@ While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: p
 
 The camera can also be [moved by hand](#recording-a-move) while the shot plays.
 
-Layers go on past the frame, more than four times as far as it is wide. In HD that is 8192 pixels across, in 4K up to 16384 if your graphics card can do that. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
+Layers go on past the frame, more than four times as far as it is wide. In HD that is 8192 pixels across, in 4K up to 16384 if your graphics card can do that. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. To see all of a large background at once, go to [Paint](#painting). What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
 ## Layer motion
 

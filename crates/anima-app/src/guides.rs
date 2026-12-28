@@ -410,7 +410,7 @@ impl App {
         let seen = corners.map(|p| on_paper(m, p));
         let low = seen.iter().fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
         let high = seen.iter().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
-        let stage = if self.camera_in_use() { self.project.stage(self.shot()) } else { canvas };
+        let stage = if self.camera_in_use() { self.work_area() } else { self.paper() };
         let area = match tool {
             true => [low.0, low.1, high.0, high.1],
             false => [

@@ -105,6 +105,12 @@ impl App {
         self.tool == Tool::Camera || !self.shot().camera.is_untouched()
     }
 
+    /// Whether the canvas shows what the camera sees and what it does not. In
+    /// Paint there is only paper.
+    pub fn shows_camera(&self) -> bool {
+        !self.painting && self.camera_in_use()
+    }
+
     /// Corners of the frame on screen, clockwise from the top left.
     fn frame_corners(&self, m: &Affine) -> [Pos2; 4] {
         self.pose().corners(self.project.canvas()).map(|(x, y)| {

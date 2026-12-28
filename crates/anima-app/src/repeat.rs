@@ -145,19 +145,21 @@ pub struct Fill {
     pub params: StrokeParams,
     /// Layers count as if they did not move.
     pub at_home: bool,
+    /// Areas that nothing else ends do so with this.
+    pub ends: IRect,
 }
 
 impl Fill {
-    /// The way back to the layer from what is seen, if it was moved, and all
-    /// that the camera sees as it lies there.
-    fn stage(&self, frame: u32) -> Option<(Option<Affine>, IRect)> {
+    /// The way back to the layer from what is seen, if it was moved, and
+    /// `all` as it lies there.
+    fn stage(&self, frame: u32, all: IRect) -> Option<(Option<Affine>, IRect)> {
         let shot = &self.project.shots[self.shot];
         let place = motion::place(&shot.layers, self.layer, frame).filter(|_| !self.at_home);
         let back = match place {
             Some(m) => Some(m.invert()?),
             None => None,
         };
-        let stage = back.unwrap_or(Affine::IDENTITY).map_rect(&self.project.stage(shot));
+        let stage = back.unwrap_or(Affine::IDENTITY).map_rect(&all);
         Some((back, stage.intersect(&self.project.sheet())))
     }
 
@@ -165,7 +167,7 @@ impl Fill {
     pub fn find(&self, frame: u32, image: &Image, x: i32, y: i32) -> Option<Mask> {
         let (p, f) = (&self.project, &self.options);
         let shot = &p.shots[self.shot];
-        let (back, stage) = self.stage(frame)?;
+        let (back, stage) = self.stage(frame, self.ends)?;
         let layers = if self.at_home { motion::at_home(&shot.layers) } else { shot.layers.clone() };
         let colored = |i| regions::colored(&shot.layers, i, frame, p.stage(shot));
         let mut steps = render::steps(&layers, frame, &[], &colored);
@@ -192,7 +194,7 @@ impl Fill {
         let shot = &self.project.shots[self.shot];
         if let Some(c) = &shot.layers[self.layer].coloring {
             // On a colour layer this gives the area another mark.
-            let (_, stage) = self.stage(frame)?;
+            let (_, stage) = self.stage(frame, self.project.stage(shot))?;
             let lines = Request::new(&shot.layers, self.layer, frame, stage)
                 .map_or_else(|| regions::lines_at(&shot.layers, self.layer, frame), |r| r.lines);
             let color = (self.params.mode != StrokeMode::Erase).then(|| self.params.color.map(to_u8));
@@ -201,13 +203,13 @@ impl Fill {
         Some(paint_mask(image, &self.find(frame, image, x, y)?, &self.params))
     }
 
-    /// Paints a gradient over all that the camera sees, or on one area of it.
+    /// Paints a gradient over all there is, or on one area of it.
     fn blend(&self, frame: u32, image: &Arc<Image>, g: &Gradient, inside: Option<&Inside>) -> Option<Image> {
         if let Some(i) = inside {
             let mask = i.on(image, |x, y| self.find(frame, image, x, y))?;
             return g.paint(image, mask.rect, Some(&mask), &self.params);
         }
-        let (_, stage) = self.stage(frame)?;
+        let (_, stage) = self.stage(frame, self.ends)?;
         // Not less than what is there, and all of a glow that reaches out.
         let mut area = stage.union(&image.tile_bounds());
         if !g.ramp.is_opaque() {
@@ -237,7 +239,7 @@ impl App {
             color: self.prefs.fg,
             background: self.prefs.bg,
             mode,
-            clip: self.project.sheet(),
+            clip: self.room(),
             selection: self.selection.as_ref().map(|s| s.mask.clone()),
             lock_alpha: l.alpha_lock,
             only: None,

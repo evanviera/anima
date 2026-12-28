@@ -787,7 +787,7 @@ impl Cmd {
             }
             DuplicateStructure | DuplicateStructureBelow | MatchBelow | LockTiming => Place::Animate,
             NewShot | DuplicateShot | DeleteShot | SplitShot => Place::Animate,
-            CameraKey | PrevCameraKey | NextCameraKey | ResetCamera | Record => Place::Animate,
+            CameraKey | PrevCameraKey | NextCameraKey | ResetCamera | LookThrough | Record => Place::Animate,
             MotionKey | PrevMotionKey | NextMotionKey | ClearMotionKeys | MotionGraph | StillLayers => Place::Animate,
             CopyMotion | PasteMotion | ResetMotion | ClearMotion | BakeMotion | NodeEditor => Place::Animate,
             _ => Place::Draw,

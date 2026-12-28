@@ -457,11 +457,13 @@ impl App {
                     app.go_to_shot(s);
                     // One picture is there all the time when there is no time.
                     let whole = app.painting && layer.instances.len() == 1;
-                    app.edit_shot("Import pictures", |s, c| {
-                        if whole {
-                            layer.hold_throughout(s.len());
-                        }
-                        c.layer = s.insert_above(c.layer, layer);
+                    app.keep_in_view(|app| {
+                        app.edit_shot("Import pictures", |s, c| {
+                            if whole {
+                                layer.hold_throughout(s.len());
+                            }
+                            c.layer = s.insert_above(c.layer, layer);
+                        })
                     });
                     app.timeline.reveal_layer = true;
                 }
@@ -506,7 +508,9 @@ impl App {
                 Ok((layers, notes)) => {
                     let Some(s) = app.project.shots.iter().position(|s| s.id == shot) else { return };
                     app.go_to_shot(s);
-                    app.edit_shot("Import Photoshop file", |s, c| c.layer = s.insert_stack(c.layer, layers));
+                    app.keep_in_view(|app| {
+                        app.edit_shot("Import Photoshop file", |s, c| c.layer = s.insert_stack(c.layer, layers))
+                    });
                     app.timeline.reveal_layer = true;
                     app.show_notes(&stem(&path), notes);
                 }

@@ -118,6 +118,7 @@ pub struct Dock {
 struct Before {
     final_kept: bool,
     at_home: bool,
+    look_through: bool,
 }
 
 impl App {
@@ -152,18 +153,35 @@ impl App {
         self.record.armed = false;
         self.trace = None;
         self.lines = Default::default();
-        self.canvas.fit |= self.canvas.shows_all(self.project.canvas(), self.files.ctx.pixels_per_point());
+        // Whoever saw all of the paper sees all of it here as well, however
+        // large it is.
+        let whole = self.canvas.shows_all(self.paper(), self.files.ctx.pixels_per_point());
+        let look_through = on && self.canvas.look_through;
+        if look_through {
+            self.canvas.switch_view();
+        }
+        self.canvas.fit |= whole;
+        if !on {
+            // Far from the frame there may be nothing to see.
+            let (frame, at) = (self.project.canvas(), self.canvas.view.center);
+            let near = frame.union(&self.pose().to_paper(frame, 1.0).map_rect(&frame));
+            self.canvas.fit |= !near.contains(at.0 as i32, at.1 as i32);
+        }
         self.painting = on;
         if on {
             let final_kept = std::mem::take(&mut self.preview.kept);
             let at_home = std::mem::take(&mut self.canvas.at_home);
-            self.dock.before = Some(Before { final_kept, at_home });
+            self.dock.before = Some(Before { final_kept, at_home, look_through });
             if !Mode::Paint.has(self.tool) {
                 self.tool = Tool::Brush;
             }
         } else {
             if let Some(b) = self.dock.before.take() {
                 (self.preview.kept, self.canvas.at_home) = (b.final_kept, b.at_home);
+                if b.look_through && self.camera_in_use() {
+                    self.canvas.fit = false;
+                    self.canvas.look_through_again();
+                }
             }
             if !Mode::Animate.has(self.tool) {
                 self.tool = Tool::Brush;

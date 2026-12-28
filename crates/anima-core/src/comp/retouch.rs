@@ -57,6 +57,7 @@ impl Node {
         if inked.is_empty() || self.does_nothing() {
             return None;
         }
+        let on = Ground { stage: border(image, on.stage), ..on };
         let shot = on.project.shots.get(on.shot)?;
         let scene = Scene { paper: false, ..Scene::new(on.project, shot, on.frame) };
         let ctx = |rect: IRect| Ctx { node: self, scene: &scene, rect, seen: rect, apart: false };
@@ -104,6 +105,24 @@ impl Node {
         }
         (!out.same_pixels(image)).then_some(out)
     }
+}
+
+/// Where the paper of a drawing ends. A background that is larger than all that
+/// is seen ends where it does, on each side that it fills from corner to
+/// corner. Around anything else there is still room.
+fn border(image: &Image, stage: IRect) -> IRect {
+    let c = image.content_bounds();
+    if c.intersect(&stage) != stage {
+        return stage;
+    }
+    let full = |r: IRect| (r.y0..r.y1).all(|y| (r.x0..r.x1).all(|x| image.get(x, y)[3] > 0));
+    let side = |r: IRect, to: i32, usual: i32| if full(r) { to } else { usual };
+    IRect::new(
+        side(IRect::new(c.x0, c.y0, c.x0 + 1, c.y1), c.x0, stage.x0),
+        side(IRect::new(c.x0, c.y0, c.x1, c.y0 + 1), c.y0, stage.y0),
+        side(IRect::new(c.x1 - 1, c.y0, c.x1, c.y1), c.x1, stage.x1),
+        side(IRect::new(c.x0, c.y1 - 1, c.x1, c.y1), c.y1, stage.y1),
+    )
 }
 
 /// Puts a finished part into the drawing, as far as the mask lets it.
@@ -210,6 +229,24 @@ mod tests {
         let soft = n.retouch(&i, ground(&p)).unwrap();
         assert_eq!((soft.get(-30, 80), soft.get(-1, 80), soft.get(0, 80)), ([255; 4], [255; 4], [255; 4]));
         assert!((20..235).contains(&soft.get(-60, 80)[3]));
+    }
+
+    #[test]
+    fn a_background_larger_than_the_frame_keeps_its_edges() {
+        let p = Project::new("p", 300, 200, 24.0);
+        let mut n = Node::new(Kind::Blur, [0.0; 2]);
+        n.set_number("size", 16.0);
+        let c = [90, 120, 60, 255];
+        let wide = painted(IRect::new(-200, 0, 500, 200), c);
+        let same = n.retouch(&wide, ground(&p)).unwrap_or(wide);
+        assert_eq!([same.get(-200, 100), same.get(0, 0), same.get(499, 199)], [c; 3]);
+        assert_eq!((same.get(-203, 100), same.get(502, 100)), ([0; 4], [0; 4]));
+        // One that is ragged on the left still fades there, and only there.
+        let r = IRect::new(-200, 0, 500, 200);
+        let px: Vec<Px> = (0..r.area()).map(|i| if i % 700 < 20 && i / 700 < 90 { [0; 4] } else { c }).collect();
+        let soft = n.retouch(&Image::from_pixels(r, &px), ground(&p)).unwrap();
+        assert!((20..235).contains(&soft.get(-200, 150)[3]) && (20..235).contains(&soft.get(-180, 40)[3]));
+        assert_eq!([soft.get(499, 100), soft.get(499, 199), soft.get(100, 100)], [c; 3]);
     }
 
     #[test]

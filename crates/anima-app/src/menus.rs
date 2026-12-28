@@ -520,7 +520,6 @@ pub const PAINTING: &[Menu] = &[
             Do(RotateRight),
             Do(ResetRotation),
             Line,
-            Do(LookThrough),
             Sub("Perspective guide", &[Do(ShowGuide), Do(SnapGuide), Line, Do(MatchGuide), Do(RemoveGuide)]),
         ],
     ),
