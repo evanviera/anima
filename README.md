@@ -8,6 +8,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **[Perspective guides](#perspective-guides)** that you put on your drawing by its corners and edges, or that fit themselves to it. Your lines go along them.
 - **[Draw and hold](#draw-and-hold):** hold the pen still at the end of a rough line, circle or box, and it becomes a clean one, as clean as you like. **[Push](#pushing-lines)** a line that is not quite right into place.
 - **[Pencil](#pencil)** with any of your brushes and hard edges only, and **[gradients](#gradients)** that you can still change after you have drawn them.
+- **[Lasso fill](#lasso-fill):** draw around an area and see it fill while the pen moves, with colour that varies like clouds, brush strokes, facets or any pattern.
 - **[Paint mode](#painting):** a large canvas with the layers of the shot and no timeline, for backgrounds and design. With [adjustments and filters](#adjustments-and-filters), a wand, distort and warp, and a picture to look at beside it.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
 - **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only, also across cuts. Shift and trace. Flipping with a key and the pen.
@@ -62,6 +63,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 |---|---|
 | Draw / erase | `B` / `E`, or erase with the right mouse button |
 | Pencil / gradient | `T` / `Shift+F` |
+| Lasso fill | `Shift+L` |
 | Size of the brush | `[` `]`, `Shift` + wheel, or hold `C` and drag |
 | New drawing, duplicate, split | `N` `D` `K` |
 | Hold longer / shorter | `=` / `-`, or drag the [handles](#timing) of a drawing |
@@ -212,7 +214,7 @@ The transform tool (`V`) has three ways, in Animate as well. **Free** moves, sca
 
 ### Brushes that vary the colour
 
-*Colour variation* in the brush settings scatters hue, saturation and brightness, or mixes in the background colour, with any brush. *Within a stroke* gives every mark of the tip a colour of its own; without it, each stroke has one.
+*Colour variation* in the brush settings scatters hue, saturation and brightness, or makes the colour purer or greyer, with any brush. It can also go over to the background colour: at random, over the length of the stroke, or with the pressure of the pen. *Within a stroke* gives every mark of the tip a colour of its own; without it, each stroke has one. Pick a colour first: black, white and grey have no hue to vary.
 
 ## Perspective guides
 
@@ -257,6 +259,16 @@ Take the gradient tool (`Shift+F`) and drag from where it begins to where it end
 - **Click the colours** in the options of the tool to edit them. Click below the strip for another colour, drag one to move it, and drag it away to remove it. Each has its own opacity, and the small marks between two of them say where they meet. Keep the ones you like as presets.
 - Two colours can be the ones you paint with, so a gradient follows your palette. One of the presets goes from your colour to nothing, for shadows and skies.
 - `Shift` keeps to steps of 15°. Smooth steps and a little noise keep large areas free of bands; both can be turned off.
+
+## Lasso fill
+
+Take the lasso fill (`Shift+L`) and draw around an area. It fills with your colour while the pen moves, and is done when you lift it. The right mouse button cuts an area out. It does not matter if you go past the beginning or around twice: nothing is left open.
+
+- **The colour can vary.** Choose a texture in the options: *Even* gives each area a slightly different colour, and *Clouds*, *Wash*, *Strokes*, *Streaks*, *Facets* and *Grain* vary it within the area. *Pattern* takes any pattern of your brushes, also those that came with Photoshop brushes.
+- **Colour jitter** says how much: in hue, saturation and brightness, and how far it goes over to the background colour. *Size* is that of the texture. Black, white and grey have no hue or saturation to vary, so they only change in brightness.
+- **It can move.** Each area and each drawing gets a texture of its own, so the colour lives when you play the shot. Turn off *New for each area and drawing* and it stays in place on the canvas; areas next to each other then fit together.
+- `Enter` fills the same area again, also on several selected drawings.
+- *Smoothing* calms the outline. *Hard edges* and the mode work as with the other tools, and the fill keeps to a selection. On colour layers it is always even.
 
 ## Pushing lines
 
@@ -527,7 +539,7 @@ WAV, AIFF, FLAC, MP3, OGG and AAC, also from MP4 and MOV files. The file is stor
 
 ### Photoshop brushes (`.abr`)
 
-Sampled and round tips, with size, spacing, angle, scattering, texture, dual brush, transfer and colour dynamics. Imported sets stay in the brush list.
+Sampled and round tips, with size, spacing, angle, scattering, texture, dual brush, transfer, colour dynamics, pose and paint mode. Bristle and erodible tips get a fixed tip of the same shape. Imported sets stay in the brush list; point at the name of one to see what is different from Photoshop. [How each setting compares](docs/photoshop-brushes.md).
 
 ## For developers
 

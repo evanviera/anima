@@ -256,7 +256,6 @@ pub fn builtin() -> Vec<Brush> {
     });
     add("Watercolour", "Paint", Shape::round(70.0, 0.8, 0.06), &|b| {
         b.dynamics.size = Dynamic::pressure(0.3);
-        b.opacity = 0.8;
         b.flow = 0.6;
         b.wet_edges = true;
         b.texture = textured(&tooth, MaskBlend::Subtract, 0.2);

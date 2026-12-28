@@ -55,7 +55,7 @@ pub(crate) struct Stamp {
     pub data: Vec<f32>,
 }
 
-pub(crate) fn stamp(tip: &Tip, p: &Placement, antialias: bool, noise: bool) -> Stamp {
+pub(crate) fn stamp(tip: &Tip, p: &Placement, antialias: bool) -> Stamp {
     let mut p = *p;
     let size = p.size.max(if antialias { 0.1 } else { 1.0 });
     p.size = size;
@@ -75,14 +75,15 @@ pub(crate) fn stamp(tip: &Tip, p: &Placement, antialias: bool, noise: bool) -> S
         // Faint tips, and small ones of fine lines, still leave something.
         let cut = 0.5 * s.data.iter().fold(0.0, |a: f32, v| a.max(*v)).min(1.0);
         s.data.iter_mut().for_each(|v| *v = if *v >= cut && *v > 0.0 { 1.0 } else { 0.0 });
-    } else if noise {
-        let w = s.rect.width().max(1);
-        for (i, v) in s.data.iter_mut().enumerate() {
-            let (x, y) = (s.rect.x0 + i as i32 % w, s.rect.y0 + i as i32 / w);
-            *v = (*v + (hash(x, y) - 0.5) * 4.0 * *v * (1.0 - *v)).clamp(0.0, 1.0);
-        }
     }
     s
+}
+
+/// Grain in the soft parts of a dab. It belongs to the canvas: were it part of
+/// the tip, it would be dragged along into streaks.
+#[inline]
+pub(crate) fn grain(v: f32, x: i32, y: i32) -> f32 {
+    (v + (hash(x, y) - 0.5) * 4.0 * v * (1.0 - v)).clamp(0.0, 1.0)
 }
 
 fn hash(x: i32, y: i32) -> f32 {
@@ -266,7 +267,7 @@ mod tests {
     #[test]
     fn hard_round_area_matches_circle() {
         for size in [4.0f32, 15.0, 120.0] {
-            let s = stamp(&Tip::Round { hardness: 1.0 }, &place(size), true, false);
+            let s = stamp(&Tip::Round { hardness: 1.0 }, &place(size), true);
             let want = std::f32::consts::PI * size * size / 4.0;
             assert!((mass(&s) - want).abs() / want < 0.03, "{size}: {} vs {want}", mass(&s));
         }
@@ -275,27 +276,27 @@ mod tests {
     #[test]
     fn ellipse_is_rotated() {
         let p = Placement { angle: std::f32::consts::FRAC_PI_2, roundness: 0.25, ..place(40.0) };
-        let s = stamp(&Tip::Round { hardness: 1.0 }, &p, true, false);
+        let s = stamp(&Tip::Round { hardness: 1.0 }, &p, true);
         assert!(s.rect.height() > 3 * s.rect.width(), "{:?}", s.rect);
     }
 
     #[test]
     fn aliased_dabs_are_binary_and_stable() {
         for size in 1..12 {
-            let a = stamp(&Tip::Round { hardness: 1.0 }, &Placement { cx: 0.2, ..place(size as f32) }, false, false);
-            let b = stamp(&Tip::Round { hardness: 1.0 }, &Placement { cx: 0.3, ..place(size as f32) }, false, false);
+            let a = stamp(&Tip::Round { hardness: 1.0 }, &Placement { cx: 0.2, ..place(size as f32) }, false);
+            let b = stamp(&Tip::Round { hardness: 1.0 }, &Placement { cx: 0.3, ..place(size as f32) }, false);
             assert!(a.data.iter().all(|v| *v == 0.0 || *v == 1.0));
             assert!(mass(&a) >= 1.0);
             assert_eq!(mass(&a), mass(&b));
         }
-        assert_eq!(mass(&stamp(&Tip::Round { hardness: 1.0 }, &place(1.0), false, false)), 1.0);
+        assert_eq!(mass(&stamp(&Tip::Round { hardness: 1.0 }, &place(1.0), false)), 1.0);
     }
 
     #[test]
     fn sampled_tip_keeps_its_mass_when_scaled() {
         let tip = Tip::Sampled(Arc::new(TipBitmap::new(65, 40, vec![255; 65 * 40])));
         for size in [10.0f32, 65.0, 200.0] {
-            let s = stamp(&tip, &Placement { cx: 3.3, cy: 1.7, angle: 0.4, ..place(size) }, true, false);
+            let s = stamp(&tip, &Placement { cx: 3.3, cy: 1.7, angle: 0.4, ..place(size) }, true);
             let want = size * size * 40.0 / 65.0;
             assert!((mass(&s) - want).abs() / want < 0.06, "{size}: {} vs {want}", mass(&s));
         }

@@ -363,6 +363,7 @@ pub const TABLE: &[Section] = &[
             (Use(Tool::Line), "Line", &[k(N, Key::U)]),
             (Use(Tool::Shape), "Shape", &[k(N, Key::A)]),
             (Use(Tool::Fill), "Fill", &[k(N, Key::G)]),
+            (Use(Tool::LassoFill), "Lasso fill", &[k(S, Key::L)]),
             (Use(Tool::Gradient), "Gradient", &[k(S, Key::F)]),
             (
                 Use(Tool::Picker),

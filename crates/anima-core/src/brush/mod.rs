@@ -5,6 +5,7 @@ mod direct;
 mod presets;
 mod shelf;
 mod stamp;
+pub(crate) mod stand_in;
 mod stroke;
 mod tip;
 
@@ -12,6 +13,7 @@ pub use presets::builtin;
 pub use stroke::{steadied, InputSample, Path, Stroke, StrokeMode, StrokeParams};
 pub use tip::{Pattern, Picture, TipBitmap};
 
+use crate::blend::BlendMode;
 use crate::geom::IRect;
 use crate::image::Image;
 use serde::{Deserialize, Serialize};
@@ -141,6 +143,9 @@ pub struct Scatter {
     pub count_dynamics: Dynamic,
 }
 
+/// At full depth the paint fills a texture this many times over.
+const REACH: f32 = 10.0;
+
 /// How a texture or dual brush is combined with the dab mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaskBlend {
@@ -153,11 +158,48 @@ pub enum MaskBlend {
     ColorBurn,
     LinearBurn,
     HardMix,
+    /// Softer than Photoshop's: the depth fades the texture in and out.
     LinearHeight,
     Height,
+    /// As in Photoshop: the depth is how far the paint reaches down into the
+    /// texture, so little of it leaves the most grain. White is the deepest.
+    PsLinearHeight,
+    PsHeight,
 }
 
 impl MaskBlend {
+    pub const ALL: [MaskBlend; 12] = [
+        MaskBlend::Multiply,
+        MaskBlend::Subtract,
+        MaskBlend::Darken,
+        MaskBlend::Overlay,
+        MaskBlend::ColorDodge,
+        MaskBlend::ColorBurn,
+        MaskBlend::LinearBurn,
+        MaskBlend::HardMix,
+        MaskBlend::PsLinearHeight,
+        MaskBlend::PsHeight,
+        MaskBlend::LinearHeight,
+        MaskBlend::Height,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MaskBlend::Multiply => "Multiply",
+            MaskBlend::Subtract => "Subtract",
+            MaskBlend::Darken => "Darken",
+            MaskBlend::Overlay => "Overlay",
+            MaskBlend::ColorDodge => "Color Dodge",
+            MaskBlend::ColorBurn => "Color Burn",
+            MaskBlend::LinearBurn => "Linear Burn",
+            MaskBlend::HardMix => "Hard Mix",
+            MaskBlend::PsLinearHeight => "Linear Height",
+            MaskBlend::PsHeight => "Height",
+            MaskBlend::LinearHeight => "Soft Linear Height",
+            MaskBlend::Height => "Soft Height",
+        }
+    }
+
     /// `m` is the brush mask, `t` the texture, `depth` the effect strength.
     #[inline]
     pub fn apply(self, m: f32, t: f32, depth: f32) -> f32 {
@@ -181,6 +223,12 @@ impl MaskBlend {
             MaskBlend::HardMix => 3.0 * m - 2.0 * (1.0 - t),
             MaskBlend::LinearHeight => m * (2.0 * m + t - 1.0),
             MaskBlend::Height => 2.0 * m + t - 1.0,
+            MaskBlend::PsLinearHeight | MaskBlend::PsHeight => {
+                let paint = REACH * depth * m;
+                let height = paint - t;
+                let r = if self == MaskBlend::PsHeight { height } else { height.max(paint * (1.0 - t)) };
+                return r.clamp(0.0, 1.0);
+            }
         };
         m + (r.clamp(0.0, 1.0) - m) * depth
     }
@@ -206,9 +254,56 @@ pub struct DualBrush {
     pub shape: Shape,
     pub scatter: Option<Scatter>,
     pub mode: MaskBlend,
+    /// Mirror each mark of it at random.
+    #[serde(default)]
+    pub flip: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+/// How the pen is held, whatever the hand does. A mouse, which knows nothing
+/// of this, takes all of it. A pen only what is meant to override it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pose {
+    /// 0..=1
+    pub pressure: f32,
+    /// -1..=1 each, as in [`InputSample::tilt`].
+    pub tilt: (f32, f32),
+    /// Radians.
+    pub rotation: f32,
+    pub override_pressure: bool,
+    pub override_tilt: (bool, bool),
+    pub override_rotation: bool,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Pose {
+            pressure: 1.0,
+            tilt: (0.0, 0.0),
+            rotation: 0.0,
+            override_pressure: false,
+            override_tilt: (false, false),
+            override_rotation: false,
+        }
+    }
+}
+
+impl Pose {
+    pub(crate) fn hold(&self, s: InputSample) -> InputSample {
+        let pick = |over: bool, pose: f32, pen: f32| if over || !s.pen { pose } else { pen };
+        InputSample {
+            pressure: pick(self.override_pressure, self.pressure, s.pressure),
+            tilt: (
+                pick(self.override_tilt.0, self.tilt.0, s.tilt.0),
+                pick(self.override_tilt.1, self.tilt.1, s.tilt.1),
+            ),
+            rotation: pick(self.override_rotation, self.rotation, s.rotation),
+            pen: true,
+            ..s
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ColorDynamics {
     /// Mix towards the background colour.
     pub fg_bg: Dynamic,
@@ -218,6 +313,14 @@ pub struct ColorDynamics {
     /// -1..=1 shift of saturation.
     pub purity: f32,
     pub per_tip: bool,
+}
+
+impl ColorDynamics {
+    /// Whether it does anything at all.
+    pub fn varies(&self) -> bool {
+        let amounts = [self.fg_bg.jitter, self.hue, self.saturation, self.brightness, self.purity];
+        self.fg_bg.control != Control::Off || amounts.iter().any(|v| *v != 0.0)
+    }
 }
 
 /// How overlapping dabs of one stroke combine.
@@ -253,6 +356,12 @@ pub struct Brush {
     pub airbrush: bool,
     /// Stroke stabiliser strength, 0..=1.
     pub smoothing: f32,
+    /// How the paint mixes with what is there. Only for plain painting: the
+    /// other [`StrokeMode`]s have ways of their own.
+    #[serde(default)]
+    pub blend: BlendMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<Pose>,
     /// For brushes made from a drawing: its colours. The tip has its shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Arc<Picture>>,
@@ -282,6 +391,8 @@ impl Brush {
             wet_edges: false,
             airbrush: false,
             smoothing: 0.1,
+            blend: BlendMode::Normal,
+            pose: None,
             picture: None,
             own_colors: false,
         }
@@ -342,7 +453,17 @@ impl Brush {
         self.shape.size = size;
     }
 
-    /// Paints a sample S-stroke with a pressure ramp, for brush pickers.
+    fn varies_color(&self) -> bool {
+        self.color.is_some_and(|c| c.varies())
+    }
+
+    /// Whether a preview shows more than where there is paint.
+    pub fn is_colorful(&self) -> bool {
+        self.varies_color() || self.stamps_picture()
+    }
+
+    /// Paints a sample S-stroke with a pressure ramp, for brush pickers. It is
+    /// black, unless the brush varies its colour.
     pub fn preview(&self, w: u32, h: u32) -> Image {
         let mut b = self.clone();
         let max = h as f32 * 0.55;
@@ -352,8 +473,13 @@ impl Brush {
             b.set_size(3.0);
         }
         b.smoothing = 0.0;
+        // There is nothing below that it could mix with.
+        b.blend = BlendMode::Normal;
         let clip = IRect::from_size(w, h);
-        let params = StrokeParams { seed: 7, ..StrokeParams::new([0.0; 3], clip) };
+        // Neither black nor grey has a hue that could change.
+        let (color, background) =
+            if self.varies_color() { ([0.9, 0.36, 0.16], [0.2, 0.5, 0.92]) } else { ([0.0; 3], [1.0; 3]) };
+        let params = StrokeParams { seed: 7, background, ..StrokeParams::new(color, clip) };
         let base = Arc::new(Image::new());
         let mut out = Image::new();
         let mut stroke = Stroke::new(&b, params, base);

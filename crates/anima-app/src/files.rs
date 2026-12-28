@@ -635,12 +635,19 @@ impl App {
                 });
             Box::new(move |app| match r {
                 Ok(i) => {
-                    let skipped = match i.skipped.len() {
-                        0 => String::new(),
-                        n => format!(" ({n} could not be read)"),
+                    let mut but = Vec::new();
+                    if !i.skipped.is_empty() {
+                        but.push(format!("{} could not be read", i.skipped.len()));
+                    }
+                    if !i.differs.is_empty() {
+                        but.push(format!("{} differ from Photoshop", i.differs.len()));
+                    }
+                    let but = match but.is_empty() {
+                        true => String::new(),
+                        false => format!(" ({}: point at the set to see which)", but.join(", ")),
                     };
-                    app.toast(format!("Imported {} brushes from {name}{skipped}", i.brushes.len()));
-                    app.library.add_group(&name, i.brushes);
+                    app.toast(format!("Imported {} brushes from {name}{but}", i.brushes.len()));
+                    app.library.add_group(&name, i);
                     app.library.open_group = Some(name);
                 }
                 Err(e) => app.error(format!("Could not import {name}: {e}")),

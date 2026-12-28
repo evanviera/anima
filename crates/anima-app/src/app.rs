@@ -57,6 +57,8 @@ pub enum Tool {
     Fill,
     /// Colours that go over into each other.
     Gradient,
+    /// Fills what the pen goes around.
+    LassoFill,
     Picker,
     Rect,
     Lasso,
@@ -76,7 +78,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [(Tool, Icon); 19] = [
+    pub const ALL: [(Tool, Icon); 20] = [
         (Tool::Brush, Icon::Brush),
         (Tool::Pencil, Icon::Pencil),
         (Tool::Eraser, Icon::Eraser),
@@ -84,6 +86,7 @@ impl Tool {
         (Tool::Line, Icon::Line),
         (Tool::Shape, Icon::Shape),
         (Tool::Fill, Icon::Fill),
+        (Tool::LassoFill, Icon::LassoFill),
         (Tool::Gradient, Icon::Gradient),
         (Tool::Picker, Icon::Picker),
         (Tool::Rect, Icon::Rect),
@@ -1133,7 +1136,8 @@ impl App {
             }
             Cmd::Mode(mode) => {
                 self.mode = mode;
-                if !matches!(self.tool, Tool::Brush | Tool::Pencil | Tool::Line | Tool::Shape | Tool::Gradient) {
+                let paints = [Tool::Brush, Tool::Pencil, Tool::Line, Tool::Shape, Tool::Gradient, Tool::LassoFill];
+                if !paints.contains(&self.tool) {
                     self.commit_float();
                     self.tool = Tool::Brush;
                 }

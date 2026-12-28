@@ -14,8 +14,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let t = std::time::Instant::now();
         let out = abr::import(&std::fs::read(&src)?, "Import")?;
-        println!("{} brushes in {:?}, {} notes", out.brushes.len(), t.elapsed(), out.skipped.len());
-        out.skipped.iter().take(20).for_each(|n| println!("  note: {n}"));
+        println!(
+            "{} brushes in {:?}, {} skipped, {} differ",
+            out.brushes.len(),
+            t.elapsed(),
+            out.skipped.len(),
+            out.differs.len()
+        );
+        out.skipped.iter().chain(&out.differs).take(20).for_each(|n| println!("  note: {n}"));
         out.brushes
     };
     const COLS: usize = 4;
@@ -25,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sheet = vec![255u8; sw * sh * 4];
     for (i, b) in brushes.iter().take(80).enumerate() {
         println!(
-            "{:28} {:14} size {:6.1} spacing {:.2} flow {:.2} tex {} dual {} scatter {}",
+            "{:28} {:14} size {:6.1} spacing {:.2} flow {:.2} tex {} dual {} scatter {} colour {}",
             b.name,
             b.group,
             b.shape.size,
@@ -33,7 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             b.flow,
             b.texture.is_some(),
             b.dual.is_some(),
-            b.scatter.is_some()
+            b.scatter.is_some(),
+            b.color.is_some()
         );
         let px = b.preview(w as u32, h as u32).read_rect(IRect::from_size(w as u32, h as u32));
         for (j, p) in px.iter().enumerate() {

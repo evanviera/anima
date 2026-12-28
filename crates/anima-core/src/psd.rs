@@ -429,7 +429,7 @@ fn layer_block(key: &[u8; 4], r: &mut Reader, rec: &mut Record) -> Res<()> {
     Ok(())
 }
 
-fn blend_mode(key: &[u8; 4]) -> Option<BlendMode> {
+pub(crate) fn blend_mode(key: &[u8; 4]) -> Option<BlendMode> {
     use BlendMode::*;
     Some(match key {
         b"pass" => PassThrough,

@@ -47,7 +47,7 @@ fn from_tvpaint(name: &str) -> Option<Cmd> {
         "ShapeFreeHandLine" | "ShapeFreeHandDot" => Use(Tool::Brush),
         "ShapeLine" => Use(Tool::Line),
         "ShapeFlood" => Use(Tool::Fill),
-        "ShapeFreeHandFill" => Shape(Form::Free, true),
+        "ShapeFreeHandFill" => Use(Tool::LassoFill),
         "ShapeRectangle" => Shape(Form::Rect, false),
         "ShapeRectangleFill" => Shape(Form::Rect, true),
         "ShapeEllipse" | "ShapeCircle" => Shape(Form::Ellipse, false),

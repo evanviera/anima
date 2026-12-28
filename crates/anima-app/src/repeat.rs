@@ -36,6 +36,11 @@ pub enum Action {
         filled: bool,
         erase: bool,
     },
+    /// All that this outline goes around, in the way of the lasso fill.
+    Lasso {
+        points: Vec<(f32, f32)>,
+        erase: bool,
+    },
     Fill {
         x: i32,
         y: i32,
@@ -203,6 +208,7 @@ impl App {
             Tool::Pencil => true,
             Tool::Eraser => self.prefs.hard.eraser || self.tool == Tool::Pencil,
             Tool::Line | Tool::Shape => self.prefs.hard.shapes,
+            Tool::LassoFill => self.prefs.lasso.hard,
             _ => false,
         };
         let mode = match self.mode {
@@ -278,6 +284,7 @@ impl App {
                 let (path, brush) = (outline(points), Brush { smoothing: 0.0, ..self.brush.clone() });
                 ("Shape", Box::new(move |_, i| Stroke::replay(&path, &brush, params.clone(), i)))
             }
+            Action::Lasso { points, erase } => ("Lasso fill", self.lasso_work(points, *erase, seed)),
             Action::Gradient { from, to, erase, inside } => {
                 let params = self.stroke_params(Tool::Gradient, *erase, seed);
                 // It goes on in one piece, whatever the fill tool does.

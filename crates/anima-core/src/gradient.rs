@@ -510,7 +510,7 @@ fn shares(masks: &[&Mask], x: i32, y: i32, out: &mut [f32]) -> bool {
 }
 
 /// 0..1, evenly spread among neighbouring pixels.
-fn noises(x: i32, y: i32, out: &mut [f32]) {
+pub(crate) fn noises(x: i32, y: i32, out: &mut [f32]) {
     let down = 0.005_837_15 * y as f64;
     // Numbers of this size have no room for a fraction, so adding it rounds.
     // Computers do that for several at once, which goes for few other ways.

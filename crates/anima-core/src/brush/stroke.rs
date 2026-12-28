@@ -11,7 +11,7 @@
 
 use super::direct::Direct;
 use super::shelf::Shelf;
-use super::stamp::Placement;
+use super::stamp::{grain, Placement};
 use super::*;
 use crate::blend::{over, BlendMode};
 use crate::color::{hsv_to_rgb, rgb_to_hsv, to_u8, Rgb};
@@ -237,6 +237,16 @@ impl StrokeParams {
     }
 }
 
+/// Paint that mixes with what is there, as a layer with this mode would. None
+/// if it is laid on in the plain way.
+#[inline]
+pub(super) fn blended(blend: BlendMode, mode: StrokeMode, d: [f32; 4], rgb: Rgb, a: f32) -> Option<[f32; 4]> {
+    if blend == BlendMode::Normal || !matches!(mode, StrokeMode::Color | StrokeMode::Recolor) {
+        return None;
+    }
+    Some(over(d, [rgb[0] * a, rgb[1] * a, rgb[2] * a, a], blend, mode == StrokeMode::Recolor))
+}
+
 /// Smallest distance between dabs, in pixels.
 const MIN_STEP: f32 = 0.4;
 /// Stamps are rasterised in batches of at most this many pixels.
@@ -245,6 +255,7 @@ const BATCH_PIXELS: usize = 24_000_000;
 struct Dab {
     place: Placement,
     flow: f32,
+    /// Opacity of this dab as a part of that of the brush.
     ceiling: f32,
     depth: f32,
     color: Rgb,
@@ -323,7 +334,13 @@ impl Stroke {
         );
         let dual = brush.dual.as_ref().map(|d| Emitter {
             is_dual: true,
-            ..Emitter::new(d.shape.clone(), ShapeDynamics::default(), d.scatter, params.seed ^ 0xD0, false)
+            ..Emitter::new(
+                d.shape.clone(),
+                ShapeDynamics { flip_x: d.flip, flip_y: d.flip, ..Default::default() },
+                d.scatter,
+                params.seed ^ 0xD0,
+                false,
+            )
         });
         let texture = brush.texture.as_ref().map(PreparedTexture::new);
         let cut = if params.hard { densest(brush, texture.as_ref()) * 0.5 } else { 0.0 };
@@ -386,6 +403,7 @@ impl Stroke {
             return;
         }
         let s = InputSample { pressure: s.pressure.clamp(0.0, 1.0), ..s };
+        let s = self.brush.pose.map_or(s, |p| p.hold(s));
         let out = match (self.raw, self.smooth) {
             (Some(raw), Some(cur)) if self.tau > 0.0 => {
                 let dt = (s.time - raw.time).clamp(0.001, 0.05) as f32;
@@ -496,10 +514,11 @@ impl Stroke {
         if let Some(direct) = &mut self.direct {
             let (brush, params) = (&self.brush, &self.params);
             for d in std::mem::take(&mut self.main.pending) {
+                let amount = d.flow * d.ceiling * brush.opacity;
                 if params.mode == StrokeMode::Smudge {
-                    direct.smudge(&self.base, brush, params, &d.place, d.flow * d.ceiling);
+                    direct.smudge(&self.base, brush, params, &d.place, amount);
                 } else {
-                    direct.picture(&self.base, brush, params, &d.place, d.flow * d.ceiling);
+                    direct.picture(&self.base, brush, params, &d.place, amount);
                 }
             }
             let mut area = IRect::new(0, 0, 0, 0);
@@ -582,6 +601,11 @@ impl Stroke {
                 // Paint pools at the rim: half strength inside, denser edge.
                 cov.iter_mut().for_each(|c| *c *= 1.6 - 1.1 * *c);
             }
+            // Last, so that a faint brush has the same grain and the same rim
+            // as a strong one.
+            if self.brush.opacity < 1.0 {
+                cov.iter_mut().for_each(|c| *c *= self.brush.opacity);
+            }
             if self.params.hard {
                 cov.iter_mut().for_each(|c| *c = if *c >= self.cut && *c > 0.0 { 1.0 } else { 0.0 });
             }
@@ -593,6 +617,17 @@ impl Stroke {
                     Some((_, row)) => cov.iter_mut().zip(row).for_each(|(c, s)| *c *= *s as f32 * (1.0 / 255.0)),
                     None => continue,
                 }
+            }
+            let blend = self.brush.blend;
+            if blend != BlendMode::Normal && matches!(self.params.mode, StrokeMode::Color | StrokeMode::Recolor) {
+                for (i, (p, c)) in row.iter_mut().zip(cov.iter()).enumerate().filter(|(_, (_, c))| **c > 0.0) {
+                    let rgb = mask.rgb.as_ref().map_or(self.stroke_color, |v| v[o + i]);
+                    let d = four(*p, |v| v as f32 * (1.0 / 255.0));
+                    if let Some(new) = blended(blend, self.params.mode, d, rgb, *c) {
+                        *p = four(new, to_u8);
+                    }
+                }
+                continue;
             }
             match &mask.rgb {
                 Some(rgb) => {
@@ -757,7 +792,7 @@ impl Emitter {
                 },
                 // The dual tip only shapes the mask; paint amount is the main tip's.
                 flow: if self.is_dual { 1.0 } else { brush.flow * self.eval(&brush.flow_dynamics, s) },
-                ceiling: if self.is_dual { 1.0 } else { brush.opacity * self.eval(&brush.opacity_dynamics, s) },
+                ceiling: if self.is_dual { 1.0 } else { self.eval(&brush.opacity_dynamics, s) },
                 depth,
                 color,
             };
@@ -820,8 +855,9 @@ impl Emitter {
     ) {
         let is_dual = self.is_dual;
         let (at, places): (Vec<_>, Vec<_>) = dabs.iter().map(|d| d.place.split()).unzip();
-        let shelf = Shelf::of(&self.shape.tip, brush.antialias, brush.noise && !is_dual);
+        let shelf = Shelf::of(&self.shape.tip, brush.antialias);
         let stamps = shelf.all(&places);
+        let noise = brush.noise && brush.antialias && !is_dual;
 
         // Bin by tile, then let every tile replay its own dabs in order.
         let mut bins: HashMap<TileKey, Vec<u32>> = HashMap::new();
@@ -856,10 +892,17 @@ impl Emitter {
                     let so = (y - sr.y0) as usize * sr.width() as usize + (r.x0 - sr.x0) as usize;
                     let d = ((y - tr.y0) * TILE + r.x0 - tr.x0) as usize;
                     let mut m = &s.data[so..so + n];
-                    if let Some(t) = tex.filter(|_| !is_dual) {
-                        scratch[..n].copy_from_slice(m);
-                        t.apply_row(&mut scratch[..n], r.x0, y, dab.depth);
-                        m = &scratch[..n];
+                    let tex = tex.filter(|_| !is_dual);
+                    if noise || tex.is_some() {
+                        let row = &mut scratch[..n];
+                        row.copy_from_slice(m);
+                        if noise {
+                            row.iter_mut().zip(r.x0..).for_each(|(v, x)| *v = grain(*v, x, y));
+                        }
+                        if let Some(t) = tex {
+                            t.apply_row(row, r.x0, y, dab.depth);
+                        }
+                        m = row;
                     }
                     let a = &mut tile.a[d..d + n];
                     if let Some(rgb) = &mut tile.rgb {
@@ -892,9 +935,15 @@ fn jitter_color(c: &ColorDynamics, p: &StrokeParams, control: f32, rng: &mut Rng
     }
     let [mut h, mut s, mut v] = rgb_to_hsv(rgb);
     h += c.hue * 0.5 * rng.signed();
+    // Grey has no hue that could come out, neither here nor below.
+    let grey = s <= 0.0;
     s = (s + c.saturation * rng.signed()).clamp(0.0, 1.0);
     v = (v + c.brightness * rng.signed()).clamp(0.0, 1.0);
-    s = if c.purity >= 0.0 { s + (1.0 - s) * c.purity * s.signum().min(1.0) } else { s * (1.0 + c.purity) };
+    s = match c.purity {
+        _ if grey => 0.0,
+        p if p >= 0.0 => s + (1.0 - s) * p,
+        p => s * (1.0 + p.min(0.0)),
+    };
     hsv_to_rgb([h, s.clamp(0.0, 1.0), v])
 }
 
@@ -1211,8 +1260,167 @@ mod tests {
             assert!((0.45..0.55).contains(&r), "each_tip {each_tip}: {r}");
         }
         let mut b = ink(40.0);
-        b.dual = Some(DualBrush { shape: Shape::round(10.0, 1.0, 2.0), scatter: None, mode: MaskBlend::Multiply });
+        b.dual = Some(DualBrush {
+            shape: Shape::round(10.0, 1.0, 2.0),
+            scatter: None,
+            mode: MaskBlend::Multiply,
+            flip: false,
+        });
         let r = count(&b) / full;
         assert!((0.05..0.5).contains(&r), "dual: {r}");
+    }
+
+    /// The colours in a row across the middle of a line that is drawn on
+    /// nothing, where it is painted fully.
+    fn colors(b: &Brush, color: Rgb) -> Vec<Px> {
+        let img = line(b, StrokeParams::new(color, CLIP), Image::new(), (50.0, 100.0), (350.0, 100.0));
+        img.read_rect(IRect::new(60, 100, 340, 101)).into_iter().filter(|p| p[3] == 255).collect()
+    }
+
+    fn different(px: &[Px]) -> usize {
+        px.iter().collect::<std::collections::HashSet<_>>().len()
+    }
+
+    #[test]
+    fn colour_dynamics_vary_each_mark() {
+        const RED: Rgb = [0.8, 0.2, 0.2];
+        let with = |c: ColorDynamics| Brush { color: Some(c), ..ink(20.0) };
+        let tip = ColorDynamics { per_tip: true, ..Default::default() };
+        assert_eq!(different(&colors(&with(tip), RED)), 1, "nothing to vary");
+        for c in [
+            ColorDynamics { hue: 0.5, ..tip },
+            ColorDynamics { saturation: 0.5, ..tip },
+            ColorDynamics { brightness: 0.5, ..tip },
+            ColorDynamics { fg_bg: Dynamic::OFF.with_jitter(1.0), ..tip },
+        ] {
+            assert!(different(&colors(&with(c), RED)) > 5, "{c:?}");
+            assert_eq!(different(&colors(&with(ColorDynamics { per_tip: false, ..c }), RED)), 1, "one for the stroke");
+        }
+        // From the colour to that of the background, which is white.
+        let fade = Dynamic { fade: 50, ..Dynamic::control(Control::Fade) };
+        let px = colors(&with(ColorDynamics { fg_bg: fade, ..tip }), RED);
+        assert!(px[0][1] < 110 && px[px.len() - 1] == [255; 4], "{:?} {:?}", px[0], px[px.len() - 1]);
+        // Purity makes colours clear or grey, and grey stays what it is.
+        let pure = |purity, c| colors(&with(ColorDynamics { purity, ..tip }), c)[0];
+        assert_eq!(pure(1.0, RED), [204, 0, 0, 255]);
+        assert_eq!(pure(-1.0, RED), [204, 204, 204, 255]);
+        assert_eq!(pure(1.0, [0.6; 3]), [153, 153, 153, 255]);
+        let px = colors(&with(ColorDynamics { saturation: 1.0, hue: 1.0, ..tip }), [0.6; 3]);
+        assert!(px.iter().all(|p| *p == [153, 153, 153, 255]), "it never had a colour");
+    }
+
+    #[test]
+    fn photoshop_height_keeps_the_grain_at_little_depth() {
+        let grain = |mode: MaskBlend, depth: f32| mode.apply(1.0, 0.1, depth) - mode.apply(1.0, 0.9, depth);
+        // As in Adobe's own charcoal, which has a depth of 7 %.
+        assert!(grain(MaskBlend::PsLinearHeight, 0.07) > 0.5);
+        assert!(grain(MaskBlend::PsHeight, 0.07) > 0.5);
+        // Much of it fills the paper.
+        for mode in [MaskBlend::PsLinearHeight, MaskBlend::PsHeight] {
+            assert_eq!((mode.apply(1.0, 0.9, 1.0), mode.apply(1.0, 0.0, 1.0)), (1.0, 1.0));
+            assert_eq!(mode.apply(0.0, 0.0, 1.0), 0.0);
+        }
+        for mode in MaskBlend::ALL {
+            let all = (0..=10).flat_map(|m| (0..=10).flat_map(move |t| (0..=10).map(move |d| (m, t, d))));
+            assert!(all
+                .map(|(m, t, d)| mode.apply(m as f32 / 10.0, t as f32 / 10.0, d as f32 / 10.0))
+                .all(|v| (0.0..=1.0).contains(&v)));
+        }
+    }
+
+    #[test]
+    fn opacity_does_not_change_the_grain() {
+        let ramp: Vec<u8> = (0..16).map(|i| i * 17).collect();
+        let pattern = Arc::new(Pattern { id: "r".into(), name: "r".into(), w: 16, h: 1, data: ramp });
+        let mut b = ink(40.0);
+        b.texture = Some(Texture {
+            pattern,
+            scale: 1.0,
+            invert: false,
+            brightness: 0.0,
+            contrast: 0.0,
+            mode: MaskBlend::Subtract,
+            depth: 1.0,
+            depth_dynamics: Dynamic::OFF,
+            each_tip: false,
+        });
+        for wet_edges in [false, true] {
+            b.wet_edges = wet_edges;
+            let row = |opacity: f32| {
+                let b = Brush { opacity, ..b.clone() };
+                let i = line(&b, StrokeParams::new([0.0; 3], CLIP), Image::new(), (50.0, 100.0), (300.0, 100.0));
+                i.read_rect(IRect::new(100, 100, 116, 101)).iter().map(|p| p[3] as f32).collect::<Vec<_>>()
+            };
+            let (full, half) = (row(1.0), row(0.4));
+            assert!(full.iter().zip(&half).all(|(a, b)| (a * 0.4 - b).abs() <= 1.0), "{full:?} {half:?}");
+        }
+    }
+
+    #[test]
+    fn noise_does_not_become_streaks() {
+        let mut b = Brush::new("n", "", Shape::round(60.0, 0.0, 0.05));
+        (b.noise, b.smoothing, b.flow) = (true, 0.0, 0.3);
+        let i = line(&b, StrokeParams::new([0.0; 3], CLIP), Image::new(), (50.0, 100.0), (350.0, 100.0));
+        // Along the soft rim, neighbours differ as much as across it.
+        let at = |x: i32, y: i32| i.get(x, y)[3] as f32;
+        let (mut along, mut across) = (0.0, 0.0);
+        for (x, y) in (100..300).flat_map(|x| (80..88).map(move |y| (x, y))) {
+            along += (at(x, y) - at(x + 1, y)).abs();
+            across += (at(x, y) - at(x, y + 1)).abs();
+        }
+        assert!(along > across * 0.7 && along / 1600.0 > 4.0, "{along} {across}");
+    }
+
+    #[test]
+    fn paint_modes_of_a_brush() {
+        let base = Image::from_pixels(IRect::new(0, 0, 200, 300), &vec![[200, 100, 50, 255]; 200 * 300]);
+        let b = Brush { blend: BlendMode::Multiply, ..ink(20.0) };
+        let params = StrokeParams::new([0.5, 0.5, 0.5], CLIP);
+        let out = line(&b, params.clone(), base.clone(), (50.0, 100.0), (350.0, 100.0));
+        assert_eq!((out.get(150, 100), out.get(300, 100)), ([100, 50, 25, 255], [128, 128, 128, 255]));
+        let varied = Brush { color: Some(ColorDynamics { per_tip: true, ..Default::default() }), ..b.clone() };
+        let same = line(&varied, params.clone(), base.clone(), (50.0, 100.0), (350.0, 100.0));
+        assert!(same.read_rect(CLIP) == out.read_rect(CLIP));
+        // The transparency of the layer is locked.
+        let locked = StrokeParams { mode: StrokeMode::Recolor, lock_alpha: true, ..params.clone() };
+        let out = line(&b, locked, base.clone(), (50.0, 100.0), (350.0, 100.0));
+        assert_eq!((out.get(150, 100), out.get(300, 100)), ([100, 50, 25, 255], [0; 4]));
+        let erase = StrokeParams { mode: StrokeMode::Erase, ..params };
+        assert_eq!(line(&b, erase, base, (50.0, 100.0), (350.0, 100.0)).get(150, 100), [0; 4]);
+    }
+
+    #[test]
+    fn a_pose_stands_in_for_the_pen() {
+        let mut b = ink(40.0);
+        b.dynamics.size = Dynamic::pressure(0.0);
+        let height = |b: &Brush, pen: bool| {
+            let mut s = Stroke::new(b, StrokeParams::new([0.0; 3], CLIP), Arc::new(Image::new()));
+            (0..=30).for_each(|i| s.push(InputSample { pen, ..sample(50.0 + i as f32 * 10.0, 100.0, 1.0, i) }));
+            s.finish();
+            let mut out = Image::new();
+            s.render(&mut out);
+            (0..200).filter(|y| out.get(200, *y)[3] > 127).count()
+        };
+        assert_eq!((height(&b, false), height(&b, true)), (40, 40));
+        b.pose = Some(Pose { pressure: 0.5, ..Default::default() });
+        assert_eq!((height(&b, false), height(&b, true)), (20, 40), "a pen knows better");
+        b.pose = Some(Pose { pressure: 0.5, override_pressure: true, ..Default::default() });
+        assert_eq!((height(&b, false), height(&b, true)), (20, 20));
+    }
+
+    #[test]
+    fn the_second_tip_can_be_flipped() {
+        // Paint only in the left half of the second tip.
+        let half: Vec<u8> = (0..16 * 16).map(|i| if i % 16 < 8 { 255 } else { 0 }).collect();
+        let mut b = ink(40.0);
+        let shape = Shape::sampled(Arc::new(TipBitmap::new(16, 16, half)), 16.0, 4.0);
+        let gaps = |flip: bool, b: &mut Brush| {
+            b.dual = Some(DualBrush { shape: shape.clone(), scatter: None, mode: MaskBlend::Multiply, flip });
+            let i = line(b, StrokeParams::new([0.0; 3], CLIP), Image::new(), (50.0, 100.0), (350.0, 100.0));
+            let row: Vec<bool> = (0..400).map(|x| i.get(x, 100)[3] > 127).collect();
+            let starts: Vec<usize> = (1..400).filter(|x| row[*x] && !row[x - 1]).collect();
+            starts.windows(2).map(|w| w[1] - w[0]).collect::<std::collections::BTreeSet<_>>().len()
+        };
+        assert!(gaps(false, &mut b) <= 2 && gaps(true, &mut b) > 2);
     }
 }

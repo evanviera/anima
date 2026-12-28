@@ -105,6 +105,7 @@ pub enum Value {
     Bool(bool),
     Text(String),
     Enum(String),
+    Bytes(Vec<u8>),
     Other,
 }
 
@@ -139,6 +140,12 @@ impl Desc {
         match self.get(key) {
             Some(Value::Enum(t)) => t,
             _ => "",
+        }
+    }
+    pub fn bytes(&self, key: &str) -> &[u8] {
+        match self.get(key) {
+            Some(Value::Bytes(b)) => b,
+            _ => &[],
         }
     }
     pub fn obj(&self, key: &str) -> Option<&Desc> {
@@ -217,8 +224,7 @@ pub fn value(r: &mut Reader, kind: &[u8; 4], depth: u32) -> Res<Value> {
         }
         b"tdta" | b"alis" | b"Pth " => {
             let n = r.u32()? as usize;
-            r.take(n)?;
-            Value::Other
+            Value::Bytes(r.take(n)?.to_vec())
         }
         _ => return Err(DataError("unknown setting type")),
     })

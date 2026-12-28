@@ -9,6 +9,7 @@ use anima_core::geom::Affine;
 use anima_core::gradient::{Gradient, Hue, Ramp, Style};
 use anima_core::push::{Push, Shove};
 use anima_core::transform::{paste, transform, Bend, Change, Shape};
+use anima_core::varied::{Texture, Variation, Varied};
 use anima_core::{brush, Brush, IRect, Image, InputSample, Mask, Stroke, StrokeMode, StrokeParams};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -248,6 +249,12 @@ fn shapes(r: &Report, area: IRect, base: &Arc<Image>) {
     r.frames("large ellipse, filled", 24, base, |f| {
         Arc::new(anima_core::paint::through(base, &Mask::polygon(area, &round(f, 1500)), &params))
     });
+    for texture in Texture::ALL.into_iter().filter(|t| *t != Texture::Pattern) {
+        let v = Varied::new(&Variation { texture, ..Default::default() }, &params, 1, None);
+        r.frames(&format!("lasso fill, {}", texture.label()), 24, base, |f| {
+            Arc::new(v.paint(base, &Mask::enclosed(area, &round(f, 1500)), 1.0, &params))
+        });
+    }
 }
 
 fn others(r: &Report, area: IRect, base: &Arc<Image>) {
