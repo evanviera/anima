@@ -3,8 +3,9 @@
 use crate::brush::{StrokeMode, StrokeParams};
 use crate::color::Rgb;
 use crate::geom::IRect;
-use crate::image::{tile_rect, tiles_in, Image, Tile, TILE, TILE_LEN};
+use crate::image::{tile_rect, tiles_in, Image, Tile, TILE, TILE_LEN, TILE_US};
 use crate::mask::Mask;
+use crate::paint;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -225,16 +226,68 @@ pub struct Gradient {
 /// Steps in the table of colours.
 const STEPS: usize = 2048;
 
-/// The colours of a ramp, looked up faster than they are mixed.
-struct Table(Vec<Shade>);
+/// The colours of a ramp, looked up faster than they are mixed: each with the
+/// way to the next one.
+struct Table(Box<[(Shade, Shade); STEPS + 1]>);
 
 impl Table {
+    fn new(color: impl Fn(f32) -> Shade) -> Table {
+        let all: Vec<Shade> = (0..=STEPS).map(|i| color(i as f32 / STEPS as f32)).collect();
+        let next = |i: usize| all[(i + 1).min(STEPS)];
+        let all: Vec<_> = (0..=STEPS).map(|i| (all[i], std::array::from_fn(|c| next(i)[c] - all[i][c]))).collect();
+        Table(all.try_into().expect("there is one for every step"))
+    }
+
+    /// `i` steps and a part `k` of the next one along.
+    #[inline(always)]
+    fn at(&self, i: i32, k: f32) -> Shade {
+        let (a, way) = &self.0[(i as usize).min(STEPS)];
+        let one = |c: usize| a[c] + way[c] * k;
+        [one(0), one(1), one(2), one(3)]
+    }
+
     fn get(&self, t: f32) -> Shade {
         let x = t.clamp(0.0, 1.0) * STEPS as f32;
-        let (i, k) = (x as usize, x.fract());
-        let (a, b) = (self.0[i], self.0[(i + 1).min(STEPS)]);
-        std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k)
+        self.at(x as i32, x.fract())
     }
+
+    fn row(&self, t: &[f32], out: &mut [Shade]) {
+        let (mut at, mut part) = ([0i32; TILE_US], [0f32; TILE_US]);
+        for ((t, i), k) in t.iter().zip(&mut at).zip(&mut part) {
+            let x = t.clamp(0.0, 1.0) * STEPS as f32;
+            *i = x as i32;
+            *k = x - *i as f32;
+        }
+        out.iter_mut().zip(&at).zip(&part).for_each(|((o, i), k)| *o = self.at(*i, *k));
+    }
+
+    fn is_opaque(&self) -> bool {
+        self.0.iter().all(|s| s.0[3] == 1.0)
+    }
+}
+
+/// One row of a tile, and what is known about its pixels.
+struct Row {
+    /// How far along the gradient they are.
+    t: [f32; TILE_US],
+    /// How far they are from the line where a turn ends and begins.
+    seam: [f32; TILE_US],
+    noise: [f32; TILE_US],
+    part: [f32; TILE_US],
+}
+
+impl Row {
+    fn new() -> Row {
+        Row { t: [0.0; TILE_US], seam: [f32::MAX; TILE_US], noise: [0.5; TILE_US], part: [1.0; TILE_US] }
+    }
+}
+
+/// What a tile gets.
+#[derive(Clone, Copy)]
+enum Even {
+    /// The same colour all over.
+    Yes(Shade),
+    No,
 }
 
 impl Gradient {
@@ -242,18 +295,63 @@ impl Gradient {
         (self.to.0 - self.from.0).hypot(self.to.1 - self.from.1)
     }
 
-    /// How far along a place is: 0 at the first point, 1 at the second.
-    fn way(&self, x: f32, y: f32) -> f32 {
+    /// How far along the middles of the pixels in a row are: 0 at the first
+    /// point, 1 at the second.
+    fn ways(&self, x: i32, y: i32, row: &mut Row) {
         let (dx, dy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
-        let (px, py) = (x - self.from.0, y - self.from.1);
         let square = (dx * dx + dy * dy).max(1e-6);
-        let (along, across) = ((px * dx + py * dy) / square, (py * dx - px * dy) / square);
+        let py = y as f32 + 0.5 - self.from.1;
+        // Written so that computers do many of them at once.
+        macro_rules! each {
+            ($way:expr) => {
+                for (i, t) in row.t.iter_mut().enumerate() {
+                    let px = (x + i as i32) as f32 + 0.5 - self.from.0;
+                    let (along, across) = ((px * dx + py * dy) / square, (py * dx - px * dy) / square);
+                    *t = $way(along, across);
+                }
+            };
+        }
         match self.style {
-            Style::Linear => along,
-            Style::Reflected => along.abs(),
-            Style::Radial => along.hypot(across),
-            Style::Diamond => along.abs() + across.abs(),
-            Style::Angle => (across.atan2(along) / TAU).rem_euclid(1.0),
+            Style::Linear => each!(|a: f32, _| a),
+            Style::Reflected => each!(|a: f32, _| a.abs()),
+            Style::Radial => each!(|a: f32, b: f32| (a * a + b * b).sqrt()),
+            Style::Diamond => each!(|a: f32, b: f32| a.abs() + b.abs()),
+            Style::Angle => {
+                each!(turn);
+                let long = square.sqrt();
+                for (i, s) in row.seam.iter_mut().enumerate() {
+                    let px = (x + i as i32) as f32 + 0.5 - self.from.0;
+                    let far = (py * dx - px * dy).abs() / long;
+                    // On the other side there is none.
+                    *s = if px * dx + py * dy > 0.0 { far } else { f32::MAX };
+                }
+            }
+        }
+    }
+
+    /// Whether a part of the paper lies past one of the ends.
+    fn even(&self, r: &IRect, table: &Table) -> Even {
+        let (dx, dy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
+        let square = (dx * dx + dy * dy).max(1e-6);
+        let (x0, x1) = (r.x0 as f32 - self.from.0, r.x1 as f32 - self.from.0);
+        let (y0, y1) = (r.y0 as f32 - self.from.1, r.y1 as f32 - self.from.1);
+        let along = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| (x * dx + y * dy) / square);
+        let (low, high) = along.iter().fold((f32::MAX, f32::MIN), |(l, h), a| (l.min(*a), h.max(*a)));
+        // Not closer to an end than numbers can be wrong.
+        const SURE: f32 = 1e-3;
+        // The closest place to the first point.
+        let near = (0f32.clamp(x0, x1).hypot(0f32.clamp(y0, y1))) / square.sqrt();
+        let past = match self.style {
+            Style::Linear if high < -SURE => return Even::Yes(table.get(0.0)),
+            Style::Linear => low,
+            Style::Reflected => low.max(-high),
+            Style::Radial | Style::Diamond => near,
+            Style::Angle => 0.0,
+        };
+        if past > 1.0 + SURE {
+            Even::Yes(table.get(1.0))
+        } else {
+            Even::No
         }
     }
 
@@ -282,47 +380,75 @@ impl Gradient {
         }
         // Erasing goes by opacity. With colours that have all of it, it fades.
         let fades = mode == StrokeMode::Erase && self.ramp.is_opaque();
-        let color = |i: usize| {
-            let t = i as f32 / STEPS as f32;
+        let table = Table::new(|t| {
             let t = if self.reverse { 1.0 - t } else { t };
             let [r, g, b, a] = if fades { [0.0, 0.0, 0.0, 1.0 - t] } else { self.ramp.at(t, p.color, p.background) };
             [r, g, b, a * self.opacity]
-        };
-        let table = Table((0..=STEPS).map(color).collect());
+        });
+        let covers = mode == StrokeMode::Color && masks.is_empty() && table.is_opaque();
         let keys: Vec<_> = tiles_in(area).collect();
         let done: Vec<_> = keys
             .into_par_iter()
             .filter_map(|key| {
                 let tr = tile_rect(key);
                 let r = tr.intersect(&area);
-                let mut px = image.tile(key).map_or_else(|| vec![[0u8; 4]; TILE_LEN], |t| t.px().to_vec());
-                let mut changed = false;
-                for y in r.y0..r.y1 {
-                    let row = ((y - tr.y0) * TILE - tr.x0) as isize;
-                    for x in r.x0..r.x1 {
-                        let part = masks.iter().fold(1.0, |k, m| k * m.get(x, y) as f32 / 255.0);
-                        if part <= 0.0 {
-                            continue;
-                        }
-                        let t = self.way(x as f32 + 0.5, y as f32 + 0.5);
-                        let mut c = table.get(t);
-                        if self.style == Style::Angle {
-                            c = self.soft_seam(&table, c, t, x, y);
-                        }
-                        let a = c[3] * part;
-                        if a <= 0.0 {
-                            continue;
-                        }
-                        let d = &mut px[(row + x as isize) as usize];
-                        let v = mode.apply_f(d.map(|v| v as f32 / 255.0), [c[0], c[1], c[2]], a);
-                        // Past its ends it is even.
-                        let n = if self.dither && t > 0.0 && t < 1.0 { noise(x, y) } else { 0.5 };
-                        let v = v.map(|v| (v * 255.0 + n) as u8);
-                        changed |= v != *d;
-                        *d = v;
+                let old = image.tile(key);
+                if old.is_none() && !matches!(mode, StrokeMode::Color | StrokeMode::Behind) {
+                    return None;
+                }
+                let was = old.map_or(Some([0; 4]), |t| t.color());
+                let even = self.even(&r, &table);
+                if let Even::Yes(c) = even {
+                    let rgb = [c[0], c[1], c[2]];
+                    if c[3] <= 0.0 {
+                        return None;
+                    }
+                    if let Some(d) = was.filter(|_| r == tr && masks.is_empty()) {
+                        // All pixels become the same.
+                        let new = mode.apply(d, rgb, c[3]);
+                        return (new != d).then(|| (key, Arc::new(Tile::solid(new))));
                     }
                 }
-                changed.then(|| (key, Arc::new(Tile::new(px))))
+                let before = old.map(|t| t.px());
+                let mut px = before.as_ref().map_or_else(|| vec![[0u8; 4]; TILE_LEN], |t| t.to_vec());
+                let (mut now, mut new) = (Row::new(), [[0.0; 4]; TILE_US]);
+                let n = r.width() as usize;
+                for y in r.y0..r.y1 {
+                    if !masks.is_empty() && !shares(&masks, r.x0, y, &mut now.part[..n]) {
+                        continue;
+                    }
+                    let from = ((y - tr.y0) * TILE + r.x0 - tr.x0) as usize;
+                    let px = &mut px[from..from + n];
+                    if let Even::Yes(c) = even {
+                        now.part[..n].iter_mut().for_each(|p| *p *= c[3]);
+                        paint::run(mode, px, [c[0], c[1], c[2]], &now.part[..n]);
+                        now.part.fill(1.0);
+                        continue;
+                    }
+                    self.ways(r.x0, y, &mut now);
+                    if self.dither {
+                        noises(r.x0, y, &mut now.noise);
+                        // Past its ends it is even.
+                        for (n, t) in now.noise.iter_mut().zip(&now.t) {
+                            *n = if *t > 0.0 && *t < 1.0 { *n } else { 0.5 };
+                        }
+                    }
+                    let (new, up) = (&mut new[..n], &now.noise[..n]);
+                    table.row(&now.t, new);
+                    if self.style == Style::Angle {
+                        soften(&table, &now, new);
+                    }
+                    if covers {
+                        paint::fresh(px, new, up);
+                        continue;
+                    }
+                    if !masks.is_empty() {
+                        new.iter_mut().zip(&now.part).for_each(|(c, p)| c[3] *= p);
+                    }
+                    paint::shades(mode, px, new, up);
+                }
+                let same = before.map_or_else(|| px.iter().all(|p| *p == [0; 4]), |b| b[..] == px[..]);
+                (!same).then(|| (key, Arc::new(Tile::new(px))))
             })
             .collect();
         if done.is_empty() {
@@ -332,35 +458,203 @@ impl Gradient {
         done.into_iter().for_each(|(key, t)| out.set_tile(key, Some(t)));
         Some(out)
     }
+}
 
-    /// Where the end of a turn meets its beginning, the edge gets smooth.
-    fn soft_seam(&self, table: &Table, c: Shade, t: f32, x: i32, y: i32) -> Shade {
-        let far = (x as f32 + 0.5 - self.from.0).hypot(y as f32 + 0.5 - self.from.1);
-        let off = |t: f32| (t * TAU).sin() * far;
-        let (k, other) = match t {
-            t if t < 0.25 => (0.5 - off(t), 1.0),
-            t if t > 0.75 => (0.5 + off(t), 0.0),
-            _ => return c,
-        };
-        if k <= 0.0 {
-            return c;
-        }
-        let o = table.get(other);
-        std::array::from_fn(|i| c[i] + (o[i] - c[i]) * k.min(0.5))
+/// Where the end of a turn meets its beginning, the edge gets smooth.
+fn soften(table: &Table, row: &Row, new: &mut [Shade]) {
+    for ((c, seam), t) in new.iter_mut().zip(&row.seam).zip(&row.t).filter(|p| *p.0 .1 < 0.5) {
+        let other = table.get(if *t < 0.5 { 1.0 } else { 0.0 });
+        *c = std::array::from_fn(|i| c[i] + (other[i] - c[i]) * (0.5 - seam));
     }
 }
 
+/// The angle of a place, 0 to 1 once around.
+#[inline(always)]
+fn turn(along: f32, across: f32) -> f32 {
+    let (x, y) = (along.abs(), across.abs());
+    let (low, high) = (x.min(y), x.max(y).max(1e-30));
+    let (r, s) = (low / high, (low / high) * (low / high));
+    // The arc tangent up to an eighth of a turn, right to seven digits.
+    const WAY: [f32; 8] = [
+        -0.004_054_554,
+        0.021_862_91,
+        -0.055_912_256,
+        0.096_421_92,
+        -0.139_086_28,
+        0.199_465_65,
+        -0.333_298_6,
+        0.999_999_34,
+    ];
+    let a = r * WAY.iter().fold(0.0, |p, w| p * s + w);
+    let a = if y > x { TAU / 4.0 - a } else { a };
+    let a = if along < 0.0 { TAU / 2.0 - a } else { a };
+    let t = a / TAU;
+    // Just below 0 is not 1 but nearly.
+    if across < 0.0 {
+        (1.0 - t).min(1.0 - f32::EPSILON)
+    } else {
+        t
+    }
+}
+
+/// How much of each pixel in a row is in all of the masks. False if none is.
+fn shares(masks: &[&Mask], x: i32, y: i32, out: &mut [f32]) -> bool {
+    out.fill(1.0);
+    for m in masks {
+        let Some((at, part)) = m.row(x, y, out.len()) else { return false };
+        out[..at].fill(0.0);
+        out[at + part.len()..].fill(0.0);
+        out[at..].iter_mut().zip(part).for_each(|(k, m)| *k = *k * *m as f32 / 255.0);
+    }
+    out.iter().any(|k| *k > 0.0)
+}
+
 /// 0..1, evenly spread among neighbouring pixels.
-fn noise(x: i32, y: i32) -> f32 {
-    let v = 0.067_110_56 * x as f64 + 0.005_837_15 * y as f64;
-    ((52.982_918_9 * v.rem_euclid(1.0)).rem_euclid(1.0) as f32).min(0.999)
+fn noises(x: i32, y: i32, out: &mut [f32]) {
+    let down = 0.005_837_15 * y as f64;
+    // Numbers of this size have no room for a fraction, so adding it rounds.
+    // Computers do that for several at once, which goes for few other ways.
+    const LARGE: f64 = 6_755_399_441_055_744.0;
+    let rest = |v: f64| {
+        let r = v - ((v + LARGE) - LARGE);
+        r + if r < 0.0 { 1.0 } else { 0.0 }
+    };
+    for (i, n) in out.iter_mut().enumerate() {
+        let v = 0.067_110_56 * (x + i as i32) as f64 + down;
+        *n = (rest(52.982_918_9 * rest(v)) as f32).min(0.999);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::Px;
 
     const AREA: IRect = IRect::new(0, 0, 400, 200);
+
+    /// How far along a place is, one at a time.
+    fn way(g: &Gradient, x: f32, y: f32) -> f32 {
+        let (dx, dy) = (g.to.0 - g.from.0, g.to.1 - g.from.1);
+        let (px, py) = (x - g.from.0, y - g.from.1);
+        let square = (dx * dx + dy * dy).max(1e-6);
+        let (along, across) = ((px * dx + py * dy) / square, (py * dx - px * dy) / square);
+        match g.style {
+            Style::Linear => along,
+            Style::Reflected => along.abs(),
+            Style::Radial => along.hypot(across),
+            Style::Diamond => along.abs() + across.abs(),
+            Style::Angle => (across.atan2(along) / TAU).rem_euclid(1.0),
+        }
+    }
+
+    fn noise(x: i32, y: i32) -> f32 {
+        let v = 0.067_110_56 * x as f64 + 0.005_837_15 * y as f64;
+        ((52.982_918_9 * v.rem_euclid(1.0)).rem_euclid(1.0) as f32).min(0.999)
+    }
+
+    /// How it was done before, a pixel at a time.
+    fn plain(g: &Gradient, image: &Image, area: IRect, masks: &[&Mask], p: &StrokeParams) -> Vec<Px> {
+        let fades = p.mode == StrokeMode::Erase && g.ramp.is_opaque();
+        let shade = |i: usize| {
+            let t = i as f32 / STEPS as f32;
+            let t = if g.reverse { 1.0 - t } else { t };
+            let [r, gr, b, a] = if fades { [0.0, 0.0, 0.0, 1.0 - t] } else { g.ramp.at(t, p.color, p.background) };
+            [r, gr, b, a * g.opacity]
+        };
+        let table: Vec<Shade> = (0..=STEPS).map(shade).collect();
+        let get = |t: f32| -> Shade {
+            let x = t.clamp(0.0, 1.0) * STEPS as f32;
+            let (i, k) = (x as usize, x.fract());
+            let (a, b) = (table[i], table[(i + 1).min(STEPS)]);
+            std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k)
+        };
+        let soft = |c: Shade, t: f32, x: i32, y: i32| {
+            let far = (x as f32 + 0.5 - g.from.0).hypot(y as f32 + 0.5 - g.from.1);
+            let off = |t: f32| (t * TAU).sin() * far;
+            let (k, other) = match t {
+                t if t < 0.25 => (0.5 - off(t), 1.0),
+                t if t > 0.75 => (0.5 + off(t), 0.0),
+                _ => return c,
+            };
+            if k <= 0.0 {
+                return c;
+            }
+            let o = get(other);
+            std::array::from_fn(|i| c[i] + (o[i] - c[i]) * k.min(0.5))
+        };
+        let one = |x: i32, y: i32| {
+            let d = image.get(x, y);
+            let part = masks.iter().fold(1.0, |k, m| k * m.get(x, y) as f32 / 255.0);
+            let t = way(g, x as f32 + 0.5, y as f32 + 0.5);
+            let mut c = get(t);
+            if g.style == Style::Angle {
+                c = soft(c, t, x, y);
+            }
+            let a = c[3] * part;
+            if a <= 0.0 {
+                return d;
+            }
+            let v = p.mode.apply_f(d.map(|v| v as f32 / 255.0), [c[0], c[1], c[2]], a);
+            let n = if g.dither && t > 0.0 && t < 1.0 { noise(x, y) } else { 0.5 };
+            v.map(|v| (v * 255.0 + n) as u8)
+        };
+        (area.y0..area.y1).flat_map(|y| (area.x0..area.x1).map(move |x| (x, y))).map(|(x, y)| one(x, y)).collect()
+    }
+
+    #[test]
+    fn whole_rows_give_the_same_as_one_pixel_at_a_time() {
+        let mut rng = crate::brush::Rng::new(11);
+        let area = IRect::new(-140, -30, 420, 300);
+        let mut px: Vec<Px> = vec![[0; 4]; area.area()];
+        // Some of all there is: nothing, one colour, and colours of all kinds.
+        for (i, p) in px.iter_mut().enumerate() {
+            let x = i as i32 % area.width();
+            *p = match x {
+                0..130 => [0; 4],
+                130..300 => [40, 80, 120, 160],
+                _ => {
+                    let a = (rng.unit() * 255.0) as u8;
+                    [a / 3, a / 2, a, a]
+                }
+            };
+        }
+        let base = Image::from_pixels(area, &px);
+        let mask = Mask::polygon(area, &[(-100.0, 0.0), (400.0, 20.0), (150.0, 290.0)]);
+        let ramps = [
+            Ramp::default(),
+            Ramp::new(&[(0.0, Hue::Front, 1.0), (1.0, Hue::Front, 0.0)]),
+            Ramp::new(&[(0.2, Hue::Front, 0.3), (0.5, Hue::Back, 1.0), (0.8, Hue::Own([0.1, 0.9, 0.4]), 0.6)]),
+        ];
+        let mut n = 0;
+        for style in Style::ALL {
+            for mode in StrokeMode::ALL.into_iter().filter(|m| *m != StrokeMode::Smudge) {
+                for ramp in &ramps {
+                    n += 1;
+                    let mut at = || (rng.unit() * 420.0 - 40.0, rng.unit() * 280.0);
+                    let (from, to) = (at(), at());
+                    let g = Gradient {
+                        style,
+                        from,
+                        to,
+                        ramp: ramp.clone(),
+                        reverse: n % 3 == 0,
+                        opacity: if n % 4 == 0 { 0.6 } else { 1.0 },
+                        dither: n % 5 != 0,
+                    };
+                    let p = StrokeParams { color: [0.9, 0.2, 0.4], ..params(mode) };
+                    let masks: &[&Mask] = if n % 2 == 0 { &[&mask] } else { &[] };
+                    let new = g.paint(&base, area, masks.first().copied(), &p).unwrap_or_else(|| base.clone());
+                    let (new, old) = (new.read_rect(area), plain(&g, &base, area, masks, &p));
+                    let far = |(a, b): (&Px, &Px)| (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+                    let off = new.iter().zip(&old).map(far).filter(|d| *d > 0).count();
+                    // What is right between two steps may go to the other one.
+                    let most = new.iter().zip(&old).map(far).max().unwrap();
+                    let few = area.area() / 100;
+                    assert!(off <= few && most <= 1, "{style:?} {mode:?} {n}: {off} pixels, by {most}");
+                }
+            }
+        }
+    }
 
     fn gradient(style: Style, from: (f32, f32), to: (f32, f32)) -> Gradient {
         Gradient { style, from, to, ramp: Ramp::default(), reverse: false, opacity: 1.0, dither: false }

@@ -11,6 +11,7 @@ use crate::held::{self, Held, Shaped, With};
 use crate::keys::{Go, Keymap};
 use crate::motion_tool;
 use crate::nodes::{dropper, handles};
+use crate::outline;
 use crate::paper::room_for;
 use crate::push_tool::{Pushed, Pushing};
 use crate::record::Subject;
@@ -328,6 +329,7 @@ pub struct Canvas {
     pub pushed: Option<Pushed>,
     /// How far the paint of drawings goes.
     pub extents: RefCell<HashMap<u64, IRect>>,
+    outline: outline::Drawn,
 }
 
 impl Default for Canvas {
@@ -354,6 +356,7 @@ impl Default for Canvas {
             prev_time: 0.0,
             shaped: None,
             pushed: None,
+            outline: Default::default(),
             extents: RefCell::default(),
         }
     }
@@ -511,43 +514,6 @@ impl Canvas {
     }
 }
 
-/// Edges between the selected and unselected pixels of a mask, as long as
-/// possible.
-pub fn outline(m: &Mask) -> Vec<[(i32, i32); 2]> {
-    let r = m.bounds();
-    let on = |x: i32, y: i32| m.get(x, y) >= 128;
-    let mut out = Vec::new();
-    for y in r.y0..=r.y1 {
-        let mut start = None;
-        for x in r.x0..=r.x1 {
-            let edge = x < r.x1 && on(x, y - 1) != on(x, y);
-            match (edge, start) {
-                (true, None) => start = Some(x),
-                (false, Some(s)) => {
-                    out.push([(s, y), (x, y)]);
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-    }
-    for x in r.x0..=r.x1 {
-        let mut start = None;
-        for y in r.y0..=r.y1 {
-            let edge = y < r.y1 && on(x - 1, y) != on(x, y);
-            match (edge, start) {
-                (true, None) => start = Some(y),
-                (false, Some(s)) => {
-                    out.push([(x, s), (x, y)]);
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
 /// One pointer event with the state of the pen at that moment.
 struct Move {
     pos: Pos2,
@@ -594,7 +560,7 @@ impl App {
         let seed = self.canvas.next_seed();
         let mut params = self.stroke_params(tool, erase, seed);
         if erase && self.erases_rough(tool) {
-            params.only = Some(Arc::new(self.prefs.rough.lines_of(&target.image)));
+            params.only = Some(self.altered.rough(&target.image, &self.prefs.rough));
         }
         let mut stroke = Stroke::new(self.brush_of(tool), params.clone(), target.image.clone());
         let to_layer = self.canvas.to_layer();
@@ -744,11 +710,16 @@ impl App {
     }
 
     fn redraw_gradient_gesture(&mut self) {
-        let Gesture::Gradient(p) = &self.canvas.gesture else { return };
-        let new = self.redraw_gradient(p);
-        let Gesture::Gradient(p) = &mut self.canvas.gesture else { return };
-        let (old, kept) = (std::mem::replace(&mut p.image, new), p.target.image.clone());
-        self.canvas.retire_image(&old, &kept);
+        if !matches!(self.canvas.gesture, Gesture::Gradient(_)) {
+            return;
+        }
+        let mut gesture = std::mem::replace(&mut self.canvas.gesture, Gesture::None);
+        if let Gesture::Gradient(p) = &mut gesture {
+            if let Some(old) = self.redraw_pulled(p) {
+                self.canvas.retire_image(&old, &p.target.image);
+            }
+        }
+        self.canvas.gesture = gesture;
     }
 
     fn begin_ruled(&mut self, m: &Move, erase: bool, free: bool) {
@@ -824,22 +795,12 @@ impl App {
             (Some(s), Combine::Add | Combine::Subtract) => Some(s.mask.clone()),
             _ => None,
         };
-        let mut out = Mask::new(old.as_ref().map_or(new.rect, |o| new.rect.union(&o.rect)));
-        let r = out.rect;
-        let w = r.width().max(1) as usize;
-        for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
-            let y = r.y0 + y as i32;
-            for (x, d) in row.iter_mut().enumerate() {
-                let x = r.x0 + x as i32;
-                let n = new.get(x, y);
-                let o = old.as_ref().map_or(0, |o| o.get(x, y));
-                *d = match how {
-                    Combine::Replace => n,
-                    Combine::Add => n.max(o),
-                    Combine::Subtract => o.min(255 - n),
-                };
-            }
-        }
+        let out = match (old, how) {
+            (Some(old), Combine::Add) => old.with(&new),
+            (Some(old), Combine::Subtract) => old.without(&new),
+            (None, Combine::Subtract) => return self.set_selection(None),
+            _ => new,
+        };
         self.set_selection(Some(out));
     }
 
@@ -1148,8 +1109,6 @@ impl App {
             Gesture::Push(p) => self.end_push(*p),
             Gesture::Find(f) => self.finish_finding(*f),
             Gesture::Gradient(p) => {
-                let (old, kept) = (p.image.clone(), p.target.image.clone());
-                self.canvas.retire_image(&old, &kept);
                 let view = self.canvas.layer_matrix(self.files.ctx.pixels_per_point());
                 self.end_gradient(*p, view.det().abs().sqrt());
             }
@@ -1529,7 +1488,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         app.redraw_gradient_gesture();
     }
     if let Gesture::Push(p) = &mut app.canvas.gesture {
-        let gone = p.render();
+        let gone = p.render(&app.pusher);
         app.canvas.retire(gone);
     }
     app.show_recording();
@@ -1553,7 +1512,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
     let painter = ui.painter_at(rect);
     // Nothing is left of what is around the paper either.
     let dark = if app.shows_camera() { app.passepartout() } else { 0.0 };
-    painter.rect_filled(rect, 0.0, theme::CANVAS.lerp_to_gamma(Color32::BLACK, dark));
+    painter.rect_filled(rect, 0.0, app.prefs.around.color().lerp_to_gamma(app.outside(), dark));
     // Screen pixels per pixel of the paper, and of the frame.
     let zoom = m.det().abs().sqrt() * ppp;
     let overlay = app.overlay(&ctx, zoom / pose.zoom);
@@ -1671,11 +1630,12 @@ fn view_uniform(
     let frame_zoom = zoom / pose.zoom;
     let size = finished.map_or([w, h], |f| [f.width as f32, f.height as f32]);
     let final_zoom = frame_zoom * w / size[0];
-    let [r, g, b, _] = theme::CANVAS.to_normalized_gamma_f32();
+    let around = if endless { app.outside() } else { app.prefs.around.color() };
+    let [r, g, b, _] = around.to_normalized_gamma_f32();
     // While painting, what is moved past the edge makes the paper larger as soon
     // as it is there.
     let around = match endless {
-        true => [0.0, 0.0, 0.0, app.passepartout()],
+        true => [r, g, b, app.passepartout()],
         false => [r, g, b, if app.painting { 0.0 } else { 0.55 }],
     };
     ViewUniform {
@@ -1825,25 +1785,13 @@ fn overlays(app: &App, ui: &egui::Ui, painter: &egui::Painter, paper: &Affine, r
         let p = m.apply(x, y);
         pos2(p.0, p.1)
     };
-    // Selection: white with black dashes, visible on anything.
-    let dashed = |a: Pos2, b: Pos2, i: usize| {
-        if a.distance(b) > 9.0 {
-            painter.line_segment([a, b], (1.0, Color32::WHITE));
-            painter.extend(Shape::dashed_line(&[a, b], (1.0, Color32::BLACK), 4.0, 4.0));
-        } else {
-            painter
-                .line_segment([a, b], (1.0, if (i / 3).is_multiple_of(2) { Color32::BLACK } else { Color32::WHITE }));
-        }
-    };
     if let Some(s) = app.selection.as_ref().filter(|_| !app.canvas.touched()) {
-        for (i, [a, b]) in s.outline.iter().enumerate() {
-            dashed(at(a.0 as f32, a.1 as f32), at(b.0 as f32, b.1 as f32), i);
-        }
+        app.canvas.outline.paint(painter, s, m);
     }
     match &app.canvas.gesture {
         Gesture::Rect { from, to, .. } => {
             let c = [at(from.0, from.1), at(to.0, from.1), at(to.0, to.1), at(from.0, to.1)];
-            (0..4).for_each(|i| dashed(c[i], c[(i + 1) % 4], 0));
+            (0..4).for_each(|i| outline::dashed(c[i], c[(i + 1) % 4], 0, |s| _ = painter.add(s)));
         }
         Gesture::Lasso { points, .. } => {
             let line: Vec<Pos2> = points.iter().map(|p| at(p.0, p.1)).collect();
@@ -2039,19 +1987,6 @@ mod shade_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn outline_of_a_rectangle_has_four_edges() {
-        let mut m = Mask::new(IRect::from_size(20, 20));
-        for y in 3..9 {
-            for x in 5..11 {
-                m.data[y * 20 + x] = 255;
-            }
-        }
-        let mut o = outline(&m);
-        o.sort();
-        assert_eq!(o, [[(5, 3), (5, 9)], [(5, 3), (11, 3)], [(5, 9), (11, 9)], [(11, 3), (11, 9)]]);
-    }
 
     #[test]
     fn strokes_that_turn_leave_the_guide() {

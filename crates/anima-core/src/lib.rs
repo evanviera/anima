@@ -54,6 +54,7 @@ pub mod keyed;
 pub mod mask;
 pub mod motion;
 pub mod next_shot;
+pub mod paint;
 pub mod palette;
 pub mod pic;
 pub mod preset;

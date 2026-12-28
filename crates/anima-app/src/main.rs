@@ -5,6 +5,7 @@ mod ai;
 mod app;
 #[cfg(target_os = "macos")]
 mod appmenu;
+mod around;
 mod audio;
 mod camera;
 mod canvas;
@@ -33,6 +34,7 @@ mod memory;
 mod menus;
 mod motion_tool;
 mod nodes;
+mod outline;
 mod palettes;
 mod panels;
 mod paper;

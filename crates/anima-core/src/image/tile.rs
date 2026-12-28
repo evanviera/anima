@@ -87,6 +87,17 @@ impl Digest {
         }
         Digest { small, bounds }
     }
+
+    /// Whether there is paint in any of the cells that an area touches.
+    pub fn has_paint(&self, r: IRect) -> bool {
+        let r = r.intersect(&self.bounds);
+        if r.is_empty() {
+            return false;
+        }
+        let (x0, x1) = (r.x0 as usize / CELL, (r.x1 as usize - 1) / CELL);
+        let rows = self.small.chunks_exact(SMALL).take((r.y1 as usize - 1) / CELL + 1).skip(r.y0 as usize / CELL);
+        rows.into_iter().any(|row| row[x0..=x1].iter().any(|p| p[3] > 0))
+    }
 }
 
 /// The pixels of a tile, for as long as somebody needs them.

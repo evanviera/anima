@@ -74,6 +74,7 @@ A release describes its update in `update.json`. The app takes that file only wi
 | Light table, shift and trace | `O`, `Q` |
 | Pan, zoom, rotate the paper | `Space` + drag, wheel, `R` + drag |
 | Show everything / only what is selected | `Home` / `Shift+Home` |
+| Another colour around the canvas / the one before | `Space+F` / `Space+Shift+F` |
 | Push lines into place | `Shift+U` |
 | Perspective: tool / show the guide / draw along it | `Shift+P` / `Ctrl+;` / `Ctrl+Shift+;` |
 | Split the layer / the shot at the playhead | `Shift+K` / `Ctrl+Shift+K` |
@@ -93,6 +94,7 @@ These are the keys of Anima's own layout. For another one press `F1` and choose 
 - **Shift and trace** moves the drawings on the light table, never the drawings themselves. `Shift+Q` switches between shifted and in place.
 - **Colour layers** are in the layer's right-click menu. Marks count from the drawing they are painted on until the next marks. *Carry to the next drawings* moves them along with the areas.
 - A **sound** that is imported into an empty shot sets the length of the shot, so you can hear all of it before the first drawing.
+- **The colour around the canvas** is black, white, blue or one of four greys. Hold `Space` and tap `F` until it is right, or choose it under *View › Colour around the canvas*. The paper keeps its own colour.
 - **While you pick a colour**, a ring around the pointer shows it, and below it the one you had.
 - **Fill** (`G`): keep the pen down after the click and drag to the right to fill more, to the left to fill less.
 - The **colour picker** comes as a square with a hue bar, a triangle or a square in a hue ring, a colour wheel, or sliders. Right-click it, or use the small triangle next to the recent colours or *Brush › Colour picker*, to choose.
@@ -317,7 +319,7 @@ While the camera tool is in hand, the **graph** (`Shift+F6`) shows the camera: p
 
 The camera can also be [moved by hand](#recording-a-move) while the shot plays.
 
-Layers go on past the frame, more than four times as far as it is wide. In HD that is 8192 pixels across, in 4K up to 16384 if your graphics card can do that. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. To see all of a large background at once, go to [Paint](#painting). What the camera does not see is darker, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
+Layers go on past the frame, more than four times as far as it is wide. In HD that is 8192 pixels across, in 4K up to 16384 if your graphics card can do that. When the camera zooms out or moves off the paper, paint, fill, select and transform out there like anywhere else. To see all of a large background at once, go to [Paint](#painting). What the camera does not see is darker, or has a tint of the [colour around the canvas](#the-basics) if you chose one, and what is not painted has the colour of the paper. Pictures larger than the frame keep their full size.
 
 ## Layer motion
 
@@ -556,6 +558,12 @@ ANIMA_HEAVY=$PWD/heavy.anima cargo test --release -p anima-app heavy -- --ignore
 
 ```bash
 cargo run --release -p anima-core --example bench
+```
+
+`tools` measures what each drawing tool needs for one frame, over lines that are there already. Name a tool to try only that one, and `HD` or `4K`:
+
+```bash
+cargo run --release -p anima-core --example tools -- smudge 4K
 ```
 
 `cargo run --release -p anima-core --example tvpinfo -- FILE` (or `psdinfo`) shows what an importer makes of a file.

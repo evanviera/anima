@@ -4,6 +4,7 @@ use super::tip::{Picture, TipBitmap};
 use super::Tip;
 use crate::geom::IRect;
 use rayon::prelude::*;
+use std::f32::consts::TAU;
 
 /// Exact placement of a dab.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,6 +17,36 @@ pub(crate) struct Placement {
     pub roundness: f32,
     pub flip_x: bool,
     pub flip_y: bool,
+}
+
+impl Placement {
+    /// The whole pixel it is at, and the rest. Larger dabs snap to steps too
+    /// small to see, so that stamps get used again.
+    pub fn split(&self) -> ((i32, i32), Placement) {
+        let mut p = *self;
+        let (ox, oy) = (p.cx.floor(), p.cy.floor());
+        p.cx -= ox;
+        p.cy -= oy;
+        if p.is_large() {
+            p.cx = (p.cx * 4.0).round() / 4.0;
+            p.cy = (p.cy * 4.0).round() / 4.0;
+            p.size = (p.size * 8.0).round() / 8.0;
+            p.angle = (p.angle.rem_euclid(TAU) * 180.0).round() / 180.0;
+            p.roundness = (p.roundness * 100.0).round() / 100.0;
+        }
+        ((ox as i32, oy as i32), p)
+    }
+
+    /// Whether it is worth keeping the stamp.
+    pub fn is_large(&self) -> bool {
+        self.size >= 12.0
+    }
+
+    /// The same only for stamps that are the same.
+    pub fn key(&self) -> [u32; 6] {
+        let [x, y, size, angle, round] = [self.cx, self.cy, self.size, self.angle, self.roundness].map(f32::to_bits);
+        [x, y, size, angle, round, self.flip_x as u32 | (self.flip_y as u32) << 1]
+    }
 }
 
 pub(crate) struct Stamp {

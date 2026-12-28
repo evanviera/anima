@@ -3,6 +3,7 @@
 
 use crate::adjust::Effect;
 use crate::app::{App, Form, Mode as Work, Tool};
+use crate::around::{self, Surround};
 use crate::dock;
 use crate::film::{self, Do};
 use crate::graph;
@@ -198,6 +199,10 @@ pub enum Cmd {
     Opacity(u8),
     FillFront,
     FillBack,
+    /// The colour around the canvas.
+    Around(Surround),
+    NextAround,
+    PrevAround,
     /// Something that is done to the film.
     Film(Do),
     /// Something for the graph while the pointer is over it.
@@ -506,6 +511,16 @@ pub const TABLE: &[Section] = &[
             (RotateRight, "Turn right by 15°", &[k(S, Key::PageUp)]),
             (ResetRotation, "Reset rotation", &[k(S, Key::R)]),
             (LookThrough, "Look through the camera", &[k(S, Key::T)]),
+            // With Space held down, see `around`.
+            (NextAround, "Next colour around the canvas", &[]),
+            (PrevAround, "Previous colour around the canvas", &[]),
+            (Around(Surround::Black), "Around the canvas: black", &[]),
+            (Around(Surround::Dark), "Around the canvas: dark grey", &[]),
+            (Around(Surround::Grey), "Around the canvas: grey", &[]),
+            (Around(Surround::Middle), "Around the canvas: medium grey", &[]),
+            (Around(Surround::Light), "Around the canvas: light grey", &[]),
+            (Around(Surround::White), "Around the canvas: white", &[]),
+            (Around(Surround::Blue), "Around the canvas: blue", &[]),
             (ShowGuide, "Show the perspective guide", &[k(C, Key::Semicolon)]),
             (SnapGuide, "Draw along the guide", &[k(CS, Key::Semicolon)]),
             (MatchGuide, "Match the guide to the drawing", &[]),
@@ -805,7 +820,9 @@ impl Cmd {
     }
 
     pub fn shortcut(self, ctx: &egui::Context) -> String {
-        Keymap::get(ctx).main(self).map_or(String::new(), |k| keys::shown(&k, ctx))
+        let map = Keymap::get(ctx);
+        let own = map.main(self).map(|k| keys::shown(&k, ctx));
+        own.or_else(|| around::shown(self, &map, ctx)).unwrap_or_default()
     }
 
     /// The key, for use in a sentence. The name of the command if it has none.
@@ -887,7 +904,9 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Cmd> {
     ctx.input(|i| {
         i.events
             .iter()
-            .filter_map(|e| match e {
+            .enumerate()
+            .filter_map(|(n, e)| match e {
+                _ if let Some(cmd) = around::pressed(i, &map, n) => Some(cmd),
                 egui::Event::Copy => map.find(Key::C, C).or(Some(Copy)),
                 // Windows turns Shift + Delete into this as well.
                 egui::Event::Cut if i.modifiers.shift && !i.modifiers.command => map.find(Key::Delete, S),

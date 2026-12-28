@@ -4,6 +4,7 @@
 
 use crate::adjust::Effect;
 use crate::app::{App, Mode, Tool};
+use crate::around::Surround;
 use crate::commands::Cmd::*;
 use crate::commands::{self, Cmd};
 use crate::dock::Panel as P;
@@ -331,6 +332,21 @@ pub const ANIMATE: &[Menu] = &[
             Do(ResetRotation),
             Line,
             Do(LookThrough),
+            Sub(
+                "Colour around the canvas",
+                &[
+                    Do(NextAround),
+                    Do(PrevAround),
+                    Line,
+                    Do(Around(Surround::Black)),
+                    Do(Around(Surround::Dark)),
+                    Do(Around(Surround::Grey)),
+                    Do(Around(Surround::Middle)),
+                    Do(Around(Surround::Light)),
+                    Do(Around(Surround::White)),
+                    Do(Around(Surround::Blue)),
+                ],
+            ),
             Sub("Perspective guide", &[Do(ShowGuide), Do(SnapGuide), Line, Do(MatchGuide), Do(RemoveGuide)]),
         ],
     ),
@@ -520,6 +536,21 @@ pub const PAINTING: &[Menu] = &[
             Do(RotateRight),
             Do(ResetRotation),
             Line,
+            Sub(
+                "Colour around the canvas",
+                &[
+                    Do(NextAround),
+                    Do(PrevAround),
+                    Line,
+                    Do(Around(Surround::Black)),
+                    Do(Around(Surround::Dark)),
+                    Do(Around(Surround::Grey)),
+                    Do(Around(Surround::Middle)),
+                    Do(Around(Surround::Light)),
+                    Do(Around(Surround::White)),
+                    Do(Around(Surround::Blue)),
+                ],
+            ),
             Sub("Perspective guide", &[Do(ShowGuide), Do(SnapGuide), Line, Do(MatchGuide), Do(RemoveGuide)]),
         ],
     ),

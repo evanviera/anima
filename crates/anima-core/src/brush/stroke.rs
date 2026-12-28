@@ -10,15 +10,17 @@
 //! the last [`Stroke::render`] are recomputed, in parallel.
 
 use super::direct::Direct;
-use super::stamp::{stamp, Placement, Stamp};
+use super::shelf::Shelf;
+use super::stamp::Placement;
 use super::*;
 use crate::blend::{over, BlendMode};
 use crate::color::{hsv_to_rgb, rgb_to_hsv, to_u8, Rgb};
 use crate::image::{tile_rect, tiles_in, Px, Tile, TileKey, TILE, TILE_LEN, TILE_US};
 use crate::mask::Mask;
+use crate::paint::{self, four};
 use crate::recolor::Recolor;
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -99,7 +101,7 @@ impl StrokeMode {
     #[inline]
     pub fn apply(self, dst: Px, rgb: Rgb, a: f32) -> Px {
         const K: f32 = 1.0 / 255.0;
-        self.apply_f(dst.map(|c| c as f32 * K), rgb, a).map(to_u8)
+        four(self.apply_f(four(dst, |c| c as f32 * K), rgb, a), to_u8)
     }
 
     #[inline]
@@ -113,7 +115,7 @@ impl StrokeMode {
                 let k = a * (1.0 - d[3]);
                 [d[0] + rgb[0] * k, d[1] + rgb[1] * k, d[2] + rgb[2] * k, d[3] + k]
             }
-            StrokeMode::Erase => d.map(|c| c * (1.0 - a)),
+            StrokeMode::Erase => four(d, |c| c * (1.0 - a)),
             StrokeMode::Recolor => {
                 let m = |c: f32, s: f32| c + (s * d[3] - c) * a;
                 [m(d[0], rgb[0]), m(d[1], rgb[1]), m(d[2], rgb[2]), d[3]]
@@ -221,7 +223,7 @@ impl StrokeParams {
     pub fn paint(&self, d: Px, rgb: Rgb, a: f32) -> Px {
         match &self.only {
             Some(_) if d[3] == 0 => d,
-            Some(_) => self.paint_f(d.map(|c| c as f32 / 255.0), rgb, a, self.mode).map(to_u8),
+            Some(_) => four(self.paint_f(four(d, |c| c as f32 / 255.0), rgb, a, self.mode), to_u8),
             None => self.mode.apply(d, rgb, a),
         }
     }
@@ -293,7 +295,6 @@ pub struct Stroke {
     main: Emitter,
     dual: Option<Emitter>,
     texture: Option<PreparedTexture>,
-    cache: HashMap<[u32; 7], Arc<Stamp>>,
     written: HashMap<TileKey, u64>,
     retired: Vec<u64>,
     finished: bool,
@@ -337,7 +338,6 @@ impl Stroke {
             main,
             dual,
             texture,
-            cache: HashMap::new(),
             written: HashMap::new(),
             retired: Vec::new(),
             finished: false,
@@ -511,17 +511,18 @@ impl Stroke {
             return (!area.is_empty()).then(|| area.intersect(&clip));
         }
         let tex = self.texture.as_ref().filter(|t| t.src.each_tip);
-        let mut dirty = BTreeSet::new();
+        // The part of each tile where something was added.
+        let mut dirty = BTreeMap::new();
         for e in [Some(&mut self.main), self.dual.as_mut()].into_iter().flatten() {
             let accumulate = self.brush.buildup == Buildup::Accumulate;
-            e.rasterise(&self.brush, clip, accumulate, tex, &mut self.cache, &mut dirty);
+            e.rasterise(&self.brush, clip, accumulate, tex, &mut dirty);
         }
         if dirty.is_empty() {
             return None;
         }
 
         let done: Vec<_> =
-            dirty.into_par_iter().filter_map(|key| self.composite(key, clip).map(|t| (key, t))).collect();
+            dirty.into_par_iter().filter_map(|(key, r)| Some((key, self.composite(key, r, out)?))).collect();
         let mut area = IRect::new(0, 0, 0, 0);
         for (key, tile) in done {
             let id = tile.id();
@@ -537,7 +538,8 @@ impl Stroke {
         std::mem::take(&mut self.retired)
     }
 
-    fn composite(&self, key: TileKey, clip: IRect) -> Option<Tile> {
+    /// Makes one part of a tile anew. The rest of it is as in `last`.
+    fn composite(&self, key: TileKey, r: IRect, last: &Image) -> Option<Tile> {
         let mask = self.main.tiles.get(&key)?;
         let dual = match (&self.dual, &self.brush.dual) {
             (Some(e), Some(d)) => Some((e.tiles.get(&key), d.mode)),
@@ -545,8 +547,8 @@ impl Stroke {
         };
         let tex = self.texture.as_ref().filter(|t| !t.src.each_tip);
         let tr = tile_rect(key);
-        let r = tr.intersect(&clip);
-        let mut px = match self.base.tile(key) {
+        let base = self.base.tile(key).map(|t| t.px());
+        let mut px = match last.tile(key) {
             Some(t) => t.px().to_vec(),
             None => vec![[0u8; 4]; TILE_LEN],
         };
@@ -555,6 +557,11 @@ impl Stroke {
         for y in r.y0..r.y1 {
             let o = ((y - tr.y0) * TILE) as usize + x0;
             let cov = &mut cov[..n];
+            let row = &mut px[o..o + n];
+            match &base {
+                Some(b) => row.copy_from_slice(&b[o..o + n]),
+                None => row.fill([0; 4]),
+            }
             cov.copy_from_slice(&mask.a[o..o + n]);
             if cov.iter().all(|c| *c <= 0.0) {
                 continue;
@@ -587,7 +594,6 @@ impl Stroke {
                     None => continue,
                 }
             }
-            let row = &mut px[o..o + n];
             match &mask.rgb {
                 Some(rgb) => {
                     for ((p, c), rgb) in row.iter_mut().zip(cov.iter()).zip(&rgb[o..o + n]) {
@@ -598,6 +604,10 @@ impl Stroke {
                 }
                 None => {
                     let rgb = self.stroke_color;
+                    if self.params.only.is_none() {
+                        paint::run(self.params.mode, row, rgb, cov);
+                        continue;
+                    }
                     for (p, c) in row.iter_mut().zip(cov.iter()) {
                         if *c > 0.0 {
                             *p = self.params.paint(*p, rgb, *c);
@@ -698,8 +708,9 @@ impl Emitter {
 
     /// Queues the dab(s) for one path position; returns the step to the next.
     fn place(&mut self, s: &InputSample, paint: &Paint) -> f32 {
-        let (brush, shape, dynm) = (paint.brush, self.shape.clone(), self.dynamics);
-        let size = shape.size * self.eval(&dynm.size, s);
+        let (brush, dynm) = (paint.brush, self.dynamics);
+        let Shape { size: full, spacing, angle: lean, roundness, flip_x, flip_y, .. } = self.shape;
+        let size = full * self.eval(&dynm.size, s);
         let copies = match self.scatter {
             Some(sc) => {
                 let k = self.eval(&sc.count_dynamics, s);
@@ -708,11 +719,11 @@ impl Emitter {
             None => 1,
         };
         for i in 0..copies {
-            let size = if i == 0 { size } else { shape.size * self.eval(&dynm.size, s) };
+            let size = if i == 0 { size } else { full * self.eval(&dynm.size, s) };
             let (mut cx, mut cy) = (s.x, s.y);
             if let Some(sc) = self.scatter {
                 let control = Dynamic { jitter: 0.0, ..sc.amount };
-                let reach = sc.amount.jitter * shape.size * self.eval(&control, s);
+                let reach = sc.amount.jitter * full * self.eval(&control, s);
                 let len = self.dir.0.hypot(self.dir.1);
                 let (tx, ty) = if len > 1e-3 { (self.dir.0 / len, self.dir.1 / len) } else { (1.0, 0.0) };
                 let across = self.rng.signed() * reach;
@@ -720,8 +731,8 @@ impl Emitter {
                 cx += tx * along - ty * across;
                 cy += ty * along + tx * across;
             }
-            let angle = self.angle(&dynm.angle, s) - shape.angle.to_radians();
-            let roundness = shape.roundness * self.eval(&dynm.roundness, s);
+            let angle = self.angle(&dynm.angle, s) - lean.to_radians();
+            let roundness = roundness * self.eval(&dynm.roundness, s);
             let flip = |base: bool, jitter: bool, rng: &mut Rng| base ^ (jitter && rng.unit() < 0.5);
             let color = match &brush.color {
                 Some(c) if c.per_tip && !self.is_dual => {
@@ -741,8 +752,8 @@ impl Emitter {
                     size,
                     angle,
                     roundness,
-                    flip_x: flip(shape.flip_x, dynm.flip_x, &mut self.rng),
-                    flip_y: flip(shape.flip_y, dynm.flip_y, &mut self.rng),
+                    flip_x: flip(flip_x, dynm.flip_x, &mut self.rng),
+                    flip_y: flip(flip_y, dynm.flip_y, &mut self.rng),
                 },
                 // The dual tip only shapes the mask; paint amount is the main tip's.
                 flow: if self.is_dual { 1.0 } else { brush.flow * self.eval(&brush.flow_dynamics, s) },
@@ -755,7 +766,7 @@ impl Emitter {
             }
         }
         self.count += 1;
-        (size * shape.spacing).max(MIN_STEP)
+        (size * spacing).max(MIN_STEP)
     }
 
     fn rasterise(
@@ -764,8 +775,7 @@ impl Emitter {
         clip: IRect,
         accumulate: bool,
         tex: Option<&PreparedTexture>,
-        cache: &mut HashMap<[u32; 7], Arc<Stamp>>,
-        dirty: &mut BTreeSet<TileKey>,
+        dirty: &mut BTreeMap<TileKey, IRect>,
     ) {
         let mut dabs = std::mem::take(&mut self.pending);
         dabs.retain(|d| {
@@ -793,7 +803,7 @@ impl Emitter {
                 .count();
             let (batch, tail) = rest.split_at(n);
             rest = tail;
-            self.rasterise_batch(batch, brush, clip, accumulate, tex, wants_rgb, cache, dirty);
+            self.rasterise_batch(batch, brush, clip, accumulate, tex, wants_rgb, dirty);
         }
     }
 
@@ -806,65 +816,21 @@ impl Emitter {
         accumulate: bool,
         tex: Option<&PreparedTexture>,
         wants_rgb: bool,
-        cache: &mut HashMap<[u32; 7], Arc<Stamp>>,
-        dirty: &mut BTreeSet<TileKey>,
+        dirty: &mut BTreeMap<TileKey, IRect>,
     ) {
-        // Split each position into whole pixels and a phase. Larger dabs snap
-        // the phase and shape to steps too small to see so stamps get reused.
         let is_dual = self.is_dual;
-        let split: Vec<_> = dabs
-            .iter()
-            .map(|d| {
-                let mut p = d.place;
-                let (ox, oy) = (p.cx.floor(), p.cy.floor());
-                p.cx -= ox;
-                p.cy -= oy;
-                let cacheable = p.size >= 12.0;
-                if cacheable {
-                    p.cx = (p.cx * 4.0).round() / 4.0;
-                    p.cy = (p.cy * 4.0).round() / 4.0;
-                    p.size = (p.size * 8.0).round() / 8.0;
-                    p.angle = (p.angle.rem_euclid(TAU) * 180.0).round() / 180.0;
-                    p.roundness = (p.roundness * 100.0).round() / 100.0;
-                }
-                let key = [
-                    p.cx.to_bits(),
-                    p.cy.to_bits(),
-                    p.size.to_bits(),
-                    p.angle.to_bits(),
-                    p.roundness.to_bits(),
-                    p.flip_x as u32 | (p.flip_y as u32) << 1,
-                    is_dual as u32,
-                ];
-                (p, (ox as i32, oy as i32), key, cacheable)
-            })
-            .collect();
-        let tip = &self.shape.tip;
-        let stamps: Vec<Arc<Stamp>> = {
-            let cache = &*cache;
-            split
-                .par_iter()
-                .with_min_len(8)
-                .map(|(p, _, key, cacheable)| match cache.get(key).filter(|_| *cacheable) {
-                    Some(s) => s.clone(),
-                    None => Arc::new(stamp(tip, p, brush.antialias, brush.noise && !is_dual)),
-                })
-                .collect()
-        };
-        if cache.len() > 256 {
-            cache.clear();
-        }
-        for ((_, _, key, cacheable), s) in split.iter().zip(&stamps) {
-            if *cacheable && s.data.len() < 1_000_000 {
-                cache.entry(*key).or_insert_with(|| s.clone());
-            }
-        }
+        let (at, places): (Vec<_>, Vec<_>) = dabs.iter().map(|d| d.place.split()).unzip();
+        let shelf = Shelf::of(&self.shape.tip, brush.antialias, brush.noise && !is_dual);
+        let stamps = shelf.all(&places);
 
         // Bin by tile, then let every tile replay its own dabs in order.
         let mut bins: HashMap<TileKey, Vec<u32>> = HashMap::new();
-        for (i, ((_, o, ..), s)) in split.iter().zip(&stamps).enumerate() {
-            for key in tiles_in(s.rect.translate(o.0, o.1).intersect(&clip)) {
+        for (i, (o, s)) in at.iter().zip(&stamps).enumerate() {
+            let r = s.rect.translate(o.0, o.1).intersect(&clip);
+            for key in tiles_in(r) {
                 bins.entry(key).or_default().push(i as u32);
+                let part = r.intersect(&tile_rect(key));
+                dirty.entry(key).and_modify(|d| *d = d.union(&part)).or_insert(part);
             }
         }
         let mut work: Vec<_> = bins
@@ -882,7 +848,7 @@ impl Emitter {
             let mut scratch = [0f32; TILE_US];
             for i in list {
                 let i = *i as usize;
-                let (dab, s, o) = (&dabs[i], &stamps[i], split[i].1);
+                let (dab, s, o) = (&dabs[i], &stamps[i], at[i]);
                 let sr = s.rect.translate(o.0, o.1);
                 let r = sr.intersect(&tr);
                 let n = r.width() as usize;
@@ -914,10 +880,7 @@ impl Emitter {
                 }
             }
         });
-        for (key, _, tile) in work {
-            dirty.insert(key);
-            self.tiles.insert(key, tile);
-        }
+        self.tiles.extend(work.into_iter().map(|(key, _, tile)| (key, tile)));
     }
 }
 

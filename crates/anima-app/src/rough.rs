@@ -57,7 +57,7 @@ pub struct Altered {
 }
 
 impl Altered {
-    fn rough(&self, image: &Image, r: &Rough) -> Arc<Recolor> {
+    pub fn rough(&self, image: &Image, r: &Rough) -> Arc<Recolor> {
         let c = r.color().map_or(1 << 24, |c| u32::from_be_bytes([0, c[0], c[1], c[2]]));
         let key = (image.rev(), (c as u64) << 32 | r.tolerance.to_bits() as u64);
         let mut known = self.rough.borrow_mut();
