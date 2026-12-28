@@ -33,19 +33,28 @@ pub fn to_floats(px: &[Px], out: &mut [f32]) {
     px.as_flattened().iter().zip(out).for_each(|(p, o)| *o = *p as f32 * K);
 }
 
-/// 0..=1 to bytes. `up` is added before the rest is cut off: a half to go to
+/// 0..=1 to a byte. `up` is added before the rest is cut off: a half to go to
 /// the nearest step.
 #[inline(always)]
-fn to_bytes(v: &[f32], up: impl Iterator<Item = f32>, out: &mut [Px]) {
-    let steps = v.iter().zip(up);
-    out.as_flattened_mut().iter_mut().zip(steps).for_each(|(o, (v, up))| {
-        *o = (*v * 255.0 + up).clamp(0.0, 255.0) as i32 as u8;
-    });
+fn to_byte(v: f32, up: f32) -> u8 {
+    (v * 255.0 + up).clamp(0.0, 255.0) as i32 as u8
+}
+
+/// The same for a whole row.
+#[inline(always)]
+fn to_bytes(v: &[f32], up: &[f32], out: &mut [Px]) {
+    let out = out.as_flattened_mut();
+    let n = out.len().min(v.len()).min(up.len());
+    let (v, up, out) = (&v[..n], &up[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = to_byte(v[i], up[i]);
+    }
 }
 
 /// 0..=1 to bytes, to the nearest step.
+#[inline(always)]
 pub fn nearest(v: &[[f32; 4]], out: &mut [Px]) {
-    to_bytes(v.as_flattened(), std::iter::repeat(0.5), out);
+    out.as_flattened_mut().iter_mut().zip(v.as_flattened()).for_each(|(o, v)| *o = to_byte(*v, 0.5));
 }
 
 /// What the simple modes do to one part of a colour. `alpha` is what there is
@@ -79,7 +88,7 @@ pub fn run(mode: StrokeMode, px: &mut [Px], rgb: Rgb, cover: &[f32]) {
                 d[c] = simple::<MODE>(d[c], new[c], a[c], *alpha);
             }
         }
-        to_bytes(&d[..n * 4], std::iter::repeat(0.5), px);
+        nearest(d[..n * 4].as_chunks().0, px);
     }
     debug_assert_eq!(px.len(), cover.len());
     if cover.iter().fold(0.0, |m: f32, a| m.max(*a)) <= 0.0 {
@@ -118,7 +127,7 @@ pub fn shades(mode: StrokeMode, px: &mut [Px], new: &[[f32; 4]], up: &[f32]) {
             // Where nothing is painted nothing changes.
             *up = [if a > 0.0 { *u } else { 0.5 }; 4];
         }
-        to_bytes(&d[..n * 4], ups.iter().copied(), px);
+        to_bytes(&d[..n * 4], &ups, px);
     }
     debug_assert!(px.len() <= LONG && px.len() == new.len() && px.len() == up.len());
     match mode {
@@ -141,7 +150,7 @@ pub fn fresh(px: &mut [Px], new: &[[f32; 4]], up: &[f32]) {
     debug_assert!(px.len() <= LONG && px.len() == new.len() && px.len() == up.len());
     let mut ups = [0.0; FLAT];
     spread(up, &mut ups[..px.len() * 4]);
-    to_bytes(new.as_flattened(), ups.iter().copied(), px);
+    to_bytes(new.as_flattened(), &ups, px);
 }
 
 /// Paints one colour through a mask.

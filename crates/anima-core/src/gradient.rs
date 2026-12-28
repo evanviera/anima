@@ -512,9 +512,11 @@ fn shares(masks: &[&Mask], x: i32, y: i32, out: &mut [f32]) -> bool {
 /// 0..1, evenly spread among neighbouring pixels.
 fn noises(x: i32, y: i32, out: &mut [f32]) {
     let down = 0.005_837_15 * y as f64;
-    // Without calling anything, so that computers do several at once.
+    // Numbers of this size have no room for a fraction, so adding it rounds.
+    // Computers do that for several at once, which goes for few other ways.
+    const LARGE: f64 = 6_755_399_441_055_744.0;
     let rest = |v: f64| {
-        let r = v - v as i32 as f64;
+        let r = v - ((v + LARGE) - LARGE);
         r + if r < 0.0 { 1.0 } else { 0.0 }
     };
     for (i, n) in out.iter_mut().enumerate() {

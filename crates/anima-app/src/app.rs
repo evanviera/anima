@@ -729,6 +729,12 @@ impl App {
     pub fn toast(&mut self, text: impl Into<String>) {
         self.push_toast(text.into(), false);
     }
+    /// For what changes several times in a row: the last message that began
+    /// the same way makes room for this one.
+    pub fn toast_about(&mut self, what: &str, now: &str) {
+        self.toasts.retain(|t| !t.text.starts_with(what));
+        self.toast(format!("{what}: {now}"));
+    }
     pub fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
         log::error!("{text}");

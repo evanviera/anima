@@ -76,7 +76,7 @@ impl App {
 
     pub fn set_around(&mut self, to: Surround) {
         self.prefs.around = to;
-        self.toast(format!("Around the canvas: {}", to.label()));
+        self.toast_about("Around the canvas", to.label());
     }
 }
 

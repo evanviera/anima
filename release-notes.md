@@ -1,11 +1,13 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
-**New shots start ready to draw.** A new shot has the same layers, is one second long, and brings the background over from the shot you are on. A background is any layer with one drawing that is held for the whole shot. It is a copy, so painting on it leaves the other shot as it was.
+**All drawing tools are faster,** most of all over lines that are there already and on large canvases. In 4K a frame needs about this much of the time that it took before:
 
-**Numbers.** A shot between 010 and 020 is 015 now, and a copy gets a number of its own. Shots that are there already keep theirs.
+- Gradients a quarter, and letting go no longer computes them once more
+- Smudge a quarter to a half, push about half
+- Soft lines and ellipses with a large airbrush a third, filled ellipses a tenth
+- Turning and scaling a quarter, bending less than half, distorting by the corners a twentieth
+- Lasso selections a sixth. The dashed line around a selection costs next to nothing, however ragged it is.
 
-**New shots and copies go into the film,** right after the shot they follow.
+They paint the same as before. Where numbers are rounded in another way now, nobody can see it.
 
-**The light table goes on across cuts.** You see how the shot before ends and how the next one begins, on the layer of the same name. Both cameras count, so what matches on the light table matches in the film. *Across cuts* in the settings of the light table turns it off.
-
-**Paint shows the whole canvas.** It is as large as the layers now, not as what the camera sees, so all of a wide background can be painted on at once.
+**Another colour around the canvas:** hold `Space` and tap `F`, as in Photoshop. It goes through black, four greys, white and blue, and with `Shift` back again. It is also under *View › Colour around the canvas*. The paper keeps its own colour.
