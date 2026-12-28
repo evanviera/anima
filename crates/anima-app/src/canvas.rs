@@ -1270,18 +1270,22 @@ fn ghosts(app: &App, idx: usize) -> Vec<Op> {
     let l = &app.shot().layers[idx];
     let fade =
         if app.canvas.at_home { 1.0 } else { motion::of(&app.shot().layers, idx).opacity(app.cursor.frame as i32) };
-    let ghost = |(i, step, strength): (usize, i32, f32)| {
+    let draw = |image, step: i32, opacity| {
         let c = if step < 0 { o.prev_color } else { o.next_color }.map(|c| c as f32 / 255.0);
-        let drawing = Op::Draw(DrawItem {
-            image: app.seen(idx, &l.instances[i].image, None),
-            opacity: strength * l.opacity * fade,
-            blend: BlendMode::Normal,
-            atop: false,
-            tint: [c[0], c[1], c[2], if o.table.tint { 0.85 } else { 0.0 }],
-        });
-        lying(app.pegs.place(&l.instances[i]), vec![drawing])
+        let tint = [c[0], c[1], c[2], if o.table.tint { 0.85 } else { 0.0 }];
+        vec![Op::Draw(DrawItem { image, opacity, blend: BlendMode::Normal, atop: false, tint })]
     };
-    app.neighbours(idx).into_iter().rev().flat_map(ghost).collect()
+    let ghost = |(i, step, strength): (usize, i32, f32)| {
+        let image = app.seen(idx, &l.instances[i].image, None);
+        lying(app.pegs.place(&l.instances[i]), draw(image, step, strength * l.opacity * fade))
+    };
+    // Those of other shots are the furthest.
+    let mut out: Vec<Op> = Vec::new();
+    for b in app.beyond_cuts(idx).into_iter().rev() {
+        out.extend(lying(b.place, draw(b.image.clone(), b.step, b.opacity)));
+    }
+    out.extend(app.neighbours(idx).into_iter().rev().flat_map(ghost));
+    out
 }
 
 /// Puts something where a layer lies.

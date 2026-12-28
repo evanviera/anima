@@ -64,7 +64,7 @@ pub fn tools() -> Vec<Tool> {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "name": { "type": "string", "description": "Left out: the next free one, such as Shot 040" },
+                            "name": { "type": "string", "description": "Left out: the next number, such as Shot 040, or one between the shots around it" },
                             "length": { "type": "integer", "description": "In frames. Two seconds if left out" },
                             "layers": {
                                 "type": "array",
@@ -321,7 +321,7 @@ pub fn add(p: &mut Project, a: AddShots) -> Result<Done, String> {
     let mut at = a.after.map_or(Ok(p.shots.len()), |s| place_after(p, &s))?;
     let first = at;
     for new in a.shots {
-        let name = new.name.map(|n| clean(&n)).filter(|n| !n.is_empty()).unwrap_or_else(|| p.free_shot_name());
+        let name = new.name.map(|n| clean(&n)).filter(|n| !n.is_empty()).unwrap_or_else(|| p.shot_name_at(at));
         let len = new.length.map_or((p.fps * 2.0).round().max(1.0) as u32, |l| l.0);
         let mut shot = Shot::new(name);
         let names = new.layers.filter(|l| !l.is_empty()).unwrap_or_else(|| vec!["Layer 1".into()]);

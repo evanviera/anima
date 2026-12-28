@@ -5,8 +5,10 @@
 use crate::app::App;
 use crate::transform_tool::{Grab, Rig};
 use anima_core::geom::Affine;
-use anima_core::Instance;
+use anima_core::motion::{self, same_place};
+use anima_core::{Image, Instance, Layer};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Pegs {
@@ -47,7 +49,60 @@ impl Pegs {
     }
 }
 
+/// A drawing of the shot before or after this one on the light table.
+pub struct BeyondCut<'a> {
+    pub image: &'a Arc<Image>,
+    /// Steps from here, below 0 for those before.
+    pub step: i32,
+    pub opacity: f32,
+    /// Takes it to where it is seen at the cut, on the layer that is drawn on.
+    pub place: Option<Affine>,
+}
+
 impl App {
+    /// What the light table shows of the shots on both sides, nearest first:
+    /// where the drawings of this one are not enough, those of the layer with
+    /// the same name go on. The cameras of both shots count, so that things
+    /// that match on the light table match in the film.
+    pub fn beyond_cuts(&self, layer: usize) -> Vec<BeyondCut<'_>> {
+        let mut out = Vec::new();
+        if !self.prefs.onion.across {
+            return out;
+        }
+        let t = &self.prefs.onion.table;
+        let (shot, frame, canvas) = (self.shot(), self.cursor.frame, self.project.canvas());
+        let l = &shot.layers[layer];
+        let current = l.resolve(frame).map(|i| l.instances[i].image.rev());
+        let (before, after) = around(l, frame);
+        let fits = |i: &Instance| t.which.includes(i.mark);
+        for (back, own, strengths) in [(true, 0..before, &t.before), (false, after..l.instances.len(), &t.after)] {
+            let used = l.instances[own].iter().filter(|i| fits(i)).count();
+            if strengths.iter().skip(used).all(|o| *o <= 0.0) {
+                continue;
+            }
+            let Some(b) = self.project.beside(self.cursor.shot, self.film.drawn, back) else { continue };
+            let other = &self.project.shots[b.shot];
+            let Some(i) = other.layer_like(&l.name) else { continue };
+            let there = if self.canvas.at_home { None } else { motion::place(&other.layers, i, b.there) };
+            let seen = there
+                .unwrap_or(Affine::IDENTITY)
+                .then(&other.camera.at(b.there as i32).to_frame(canvas, 1.0))
+                .then(&shot.camera.at(b.here as i32).to_paper(canvas, 1.0));
+            let Some(home) = self.place_of(layer).map_or(Some(Affine::IDENTITY), |m| m.invert()) else { continue };
+            let place = Some(seen.then(&home)).filter(|m| !same_place(m, &Affine::IDENTITY));
+            let l = &other.layers[i];
+            let list = l.drawings_from(b.there, back).into_iter().map(|d| &l.instances[d]).filter(|i| fits(i));
+            for (k, (d, strength)) in (used + 1..).zip(list.zip(strengths.iter().skip(used))) {
+                if *strength > 0.0 && !d.image.is_blank() && Some(d.image.rev()) != current {
+                    let step = if back { -(k as i32) } else { k as i32 };
+                    out.push(BeyondCut { image: &d.image, step, opacity: strength * l.opacity, place });
+                }
+            }
+        }
+        out.sort_by_key(|b| b.step.abs());
+        out
+    }
+
     /// Drawings of the current layer that the light table shows: (index,
     /// steps from here, opacity). Nearest first.
     pub fn neighbours(&self, layer: usize) -> Vec<(usize, i32, f32)> {
@@ -55,11 +110,7 @@ impl App {
         let l = &self.shot().layers[layer];
         let frame = self.cursor.frame;
         let n = l.instances.len();
-        let (before, after) = match l.locate(frame) {
-            Some((i, _)) => (i, i + 1),
-            None if frame < l.start => (0, 0),
-            None => (n, n),
-        };
+        let (before, after) = around(l, frame);
         let fits = |i: &usize| t.which.includes(l.instances[*i].mark);
         let current = l.resolve(frame).map(|i| l.instances[i].image.rev());
         let left = (0..before).rev().filter(fits).zip(t.before).enumerate().map(|(k, (i, o))| (i, -(k as i32) - 1, o));
@@ -124,6 +175,16 @@ impl App {
             self.pegs.moved.insert(id, rig);
             self.pegs.on = true;
         }
+    }
+}
+
+/// Drawings up to the first one come before what is at a frame, and those from
+/// the second one on after it.
+fn around(l: &Layer, frame: u32) -> (usize, usize) {
+    match l.locate(frame) {
+        Some((i, _)) => (i, i + 1),
+        None if frame < l.start => (0, 0),
+        None => (l.instances.len(), l.instances.len()),
     }
 }
 

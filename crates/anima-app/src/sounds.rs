@@ -62,7 +62,7 @@ impl App {
         let sound = Sound::new(clip.clone(), self.shot().range().start as i64);
         let end = self.sound_end(&sound);
         // Drawing to a line of dialogue starts with hearing all of it.
-        let fresh = self.shot().marks.is_none() && self.shot().len() as i64 <= end.min(1);
+        let fresh = end > 0 && self.shot().is_fresh(self.project.second());
         self.edit_shot("Import sound", |s, _| {
             s.sounds.push(sound);
             if fresh {

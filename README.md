@@ -10,7 +10,7 @@ A 2D animation program for people who draw every frame. Pixel brushes, layers of
 - **[Pencil](#pencil)** with any of your brushes and hard edges only, and **[gradients](#gradients)** that you can still change after you have drawn them.
 - **[Paint mode](#painting):** a large canvas with the layers of the shot and no timeline, for backgrounds and design. With [adjustments and filters](#adjustments-and-filters), a wand, distort and warp, and a picture to look at beside it.
 - **Shots and layers.** A project is a row of shots. Each shot has its own layers, and each layer is a row of drawings that you can hold, split, reorder, loop and copy, on several layers at once if you like.
-- **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only. Shift and trace. Flipping with a key and the pen.
+- **In-betweening:** mark keys, breakdowns and in-betweens. A light table with a strength for each neighbour, for all drawings or keys only, also across cuts. Shift and trace. Flipping with a key and the pen.
 - **Colour layers:** dab a colour on each area and it fills up to the lines, across gaps, and follows the drawings that come after.
 - **Layer motion:** move, scale, turn and fade whole layers with keys, or [record a move](#recording-a-move) with the pen while the shot plays. Refine the curves in a graph that works like Blender's, and turn the result into drawings when you want to go on by hand.
 - **Camera** for each shot: drag the frame to pan, a corner to zoom, next to a corner to turn, with keys and easing. Paint past the edge of the frame as far as the camera goes.
@@ -285,6 +285,16 @@ From then on commands go for all of them: new, duplicated, split and deleted dra
 - With a folder selected, the transform tool moves everything in it.
 - What was copied from several layers goes back onto as many selected layers, or onto new ones if only one is selected.
 
+## New shots
+
+The plus at the end of the strip adds a shot after the one you are on.
+
+- **It has the same layers, and brings the background along:** every layer with one drawing that is held for the whole shot. This is a copy, so painting on it leaves the other shot as it was. A background that moves stays where it was seen last. All other layers are empty. There is always one to draw on: if every layer is held, the current one starts empty.
+- **It is one second long.** The out mark in the timeline says so. Drag it to change that, or just go on drawing: when the drawings go past it, it moves along.
+- **Numbers:** a shot between 010 and 020 is 015, and a copy gets a number of its own. Shots that are there already keep theirs.
+- **In the film** it comes right after the shot it follows, and so do copies. If the track is locked, the film stays as it is.
+- **The light table goes on across the cut:** before the first drawing you see how the shot before ends, and after the last one how the next shot begins, on the layer of the same name. Both cameras count, so what matches here matches in the film. *Across cuts* in the settings of the light table turns it off.
+
 ## Several shots at once
 
 `Ctrl` + click on a shot adds it to the selection, `Shift` + click selects all up to it. *Select all shots* is in the right-click menu. The current shot, which you see and draw on, always belongs to them.
@@ -406,11 +416,11 @@ The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` dupl
 
 ![The editor with four shots, a title and music](docs/editor.png)
 
-Switch between *Draw* and *Edit* at the top right or with `Shift+Tab`. The first time, all shots are laid out in order with their sounds. There is nothing to render: a clip shows its shot as it is right now, with camera and compositor.
+Switch between *Animate* and *Edit* at the top right or with `Shift+Tab`. The first time, all shots are laid out in order with their sounds. There is nothing to render: a clip shows its shot as it is right now, with camera and compositor.
 
 - **Double-click a clip** to draw on that shot at that frame. `Shift+Tab` brings you back to the same place. While you draw, you see and hear the sound that the film has there.
 - **A clip that was never trimmed stands for the whole shot.** When the shot gets longer or shorter, so does the clip, and what comes after moves along. Once you trim it, your cut stays, and the timeline of the shot shows in blue which frames the film uses. The others are dimmed, but nothing is deleted. *Whole shot* on the right goes back.
-- **Playing in *Draw* keeps to the edit:** a shot plays from its in to its out, and *Play all* leaves out shots that the film does not use. Turn off *As edited* beside *Play all* to play everything there is.
+- **Playing in *Animate* keeps to the edit:** a shot plays from its in to its out, and *Play all* leaves out shots that the film does not use. Turn off *As edited* beside *Play all* to play everything there is.
 - **A clip can be longer than its shot:** it holds the last drawing.
 - **Several edits:** the menu at the right of the timeline duplicates, renames and switches between versions of the film.
 
