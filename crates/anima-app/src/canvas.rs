@@ -27,7 +27,9 @@ use anima_core::geom::Affine;
 use anima_core::guide::{Guide, Point};
 use anima_core::history::Cursor;
 use anima_core::render::{self, Step};
-use anima_core::{motion, BlendMode, IRect, Image, InputSample, Mask, Project, Shot, Stroke, StrokeParams, TILE};
+use anima_core::{
+    motion, BlendMode, IRect, Image, InputSample, Mask, Project, Shot, Stroke, StrokeMode, StrokeParams, TILE,
+};
 use egui::{pos2, vec2, Color32, CursorIcon, Key, PointerButton, Pos2, Rect, Shape, Vec2};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -565,6 +567,7 @@ impl App {
         if erase && self.erases_rough(tool) {
             params.only = Some(self.altered.rough(&target.image, &self.prefs.rough));
         }
+        params.seen = self.sight(params.mode).map(|s| s.on(target.spot(), &target.image));
         let mut stroke = Stroke::new(self.brush_of(tool), params.clone(), target.image.clone());
         let to_layer = self.canvas.to_layer();
         let mut along = self.snapping(tool, keys.ctrl).map(|guide| Along::new(guide, m.paper));
@@ -754,8 +757,16 @@ impl App {
         self.redraw_ruled();
     }
 
+    /// The colour has been used, unless the paint had those of the picture.
     pub fn remember_color(&mut self) {
+        if self.mode_of(self.tool) == StrokeMode::Blend {
+            return;
+        }
         self.prefs.add_color(self.prefs.fg.map(anima_core::color::to_u8));
+    }
+
+    pub fn nothing_to_blend(&mut self) {
+        self.toast("Blend takes its colours from the picture: begin or end on paint");
     }
 
     /// Draws the whole line or shape again.
@@ -1063,6 +1074,11 @@ impl App {
                 p.changed |= p.stroke.render(image).is_some();
                 self.canvas.retired.extend(p.stroke.take_retired());
                 self.canvas.last_point = Some(p.last);
+                if p.stroke.mode() == StrokeMode::Blend && p.image.same_pixels(&p.target.image) {
+                    p.changed = false;
+                    self.canvas.retire_image(&p.image, &p.target.image);
+                    self.nothing_to_blend();
+                }
                 if p.changed {
                     let image = Arc::try_unwrap(p.image).unwrap_or_else(|a| (*a).clone());
                     self.commit_drawing(stroke_label(p.stroke.mode()), &p.target, image);

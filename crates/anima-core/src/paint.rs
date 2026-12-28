@@ -106,7 +106,8 @@ pub fn run(mode: StrokeMode, px: &mut [Px], rgb: Rgb, cover: &[f32]) {
                 *d = mode.apply(*d, rgb, *a);
             }
         }
-        StrokeMode::Smudge => _ = parts.next(), // see `direct`
+        // See `direct` and `between`.
+        StrokeMode::Smudge | StrokeMode::Blend => _ = parts.next(),
     }
 }
 
@@ -142,7 +143,33 @@ pub fn shades(mode: StrokeMode, px: &mut [Px], new: &[[f32; 4]], up: &[f32]) {
                 *d = four(v, |v| (v * 255.0 + up).clamp(0.0, 255.0) as i32 as u8);
             }
         }
-        StrokeMode::Smudge => {}
+        StrokeMode::Smudge | StrokeMode::Blend => {}
+    }
+}
+
+/// Takes each pixel as far as it is covered towards another one, which has its
+/// alpha multiplied in: also less of it can become left. With `lock` only the
+/// colours change. `up` is as in [`shades`].
+pub fn towards(px: &mut [Px], new: &[[f32; 4]], cover: &[f32], lock: bool, up: &[f32]) {
+    fn go<const LOCK: bool>(px: &mut [Px], new: &[[f32; 4]], cover: &[f32], up: &[f32]) {
+        let (mut d, mut ups) = ([0.0; FLAT], [0.0; FLAT]);
+        let n = px.len();
+        to_floats(px, &mut d[..n * 4]);
+        let rows = d[..n * 4].as_chunks_mut::<4>().0.iter_mut().zip(ups.as_chunks_mut::<4>().0);
+        for (((d, ups), s), (a, u)) in rows.zip(new).zip(cover.iter().zip(up)) {
+            // Colour that is half there changes half as much.
+            let (there, part) = if LOCK { (d[3], s[3]) } else { (1.0, 1.0) };
+            for c in 0..4 {
+                d[c] += (s[c] * there - d[c] * part) * a;
+            }
+            *ups = [if *a > 0.0 { *u } else { 0.5 }; 4];
+        }
+        to_bytes(&d[..n * 4], &ups, px);
+    }
+    debug_assert!(px.len() <= LONG && px.len() == new.len() && px.len() == up.len() && px.len() == cover.len());
+    match lock {
+        true => go::<true>(px, new, cover, up),
+        false => go::<false>(px, new, cover, up),
     }
 }
 
@@ -188,7 +215,7 @@ pub(crate) fn covered(mask: &Mask, tr: IRect, p: &StrokeParams) -> Option<(Vec<f
 /// Paints one colour through a mask.
 pub fn through(image: &Image, mask: &Mask, p: &StrokeParams) -> Image {
     let mut out = image.clone();
-    let mode = if p.mode == StrokeMode::Smudge { StrokeMode::Color } else { p.mode };
+    let mode = p.mode.of_one_color();
     let area = mask.rect.intersect(&p.clip);
     out.replace_tiles(area, |key, old| {
         if old.is_none() && matches!(mode, StrokeMode::Erase | StrokeMode::Recolor) {
@@ -238,7 +265,7 @@ mod tests {
                 let clip = IRect::new(0, -20, 420, 290);
                 let p = StrokeParams { mode, hard, selection, ..StrokeParams::new([0.8, 0.3, 0.1], clip) };
                 let new = through(&base, &mask, &p);
-                let mode = if mode == StrokeMode::Smudge { StrokeMode::Color } else { mode };
+                let mode = mode.of_one_color();
                 for (x, y) in (area.y0..area.y1).flat_map(|y| (area.x0..area.x1).map(move |x| (x, y))) {
                     let mut a = if clip.contains(x, y) { mask.get(x, y) as f32 / 255.0 } else { 0.0 };
                     if let Some(s) = &p.selection {

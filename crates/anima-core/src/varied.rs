@@ -5,11 +5,12 @@
 //! area. So nothing swims while the area is still being drawn, and tiles in the
 //! middle of it are made only once.
 
+use crate::between::{self, Across};
 use crate::brush::{Pattern, StrokeMode, StrokeParams};
 use crate::color::{hsv_to_rgb, rgb_to_hsv, to_u8, Rgb};
 use crate::geom::IRect;
 use crate::gradient::noises;
-use crate::image::{tile_rect, Image, Px, Tile, TileKey, TILE, TILE_LEN};
+use crate::image::{tile_rect, Image, Px, Tile, TileKey, TILE, TILE_LEN, TILE_US};
 use crate::mask::Mask;
 use crate::paint::{self, covered};
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,9 @@ pub struct Varied {
     even: Option<Rgb>,
     /// The ones that were needed so far, painted all over.
     tiles: Mutex<HashMap<TileKey, Arc<Tile>>>,
+    /// What the texture says about each of their pixels, for colours that are
+    /// not the same everywhere.
+    ways: Mutex<HashMap<TileKey, Arc<Vec<[i8; 4]>>>>,
 }
 
 /// A pattern, and what is ordinary about it.
@@ -267,6 +271,7 @@ impl Varied {
             turn,
             even: None,
             tiles: Mutex::default(),
+            ways: Mutex::default(),
             how,
         };
         out.even = match out.how.texture {
@@ -280,10 +285,15 @@ impl Varied {
     /// The colour where the texture says this.
     #[inline]
     fn color(&self, way: Way) -> Rgb {
-        let mut hsv = self.hsv;
+        self.vary(self.color, self.hsv, way)
+    }
+
+    /// The same for any colour.
+    #[inline]
+    fn vary(&self, color: Rgb, mut hsv: [f32; 3], way: Way) -> Rgb {
         if self.how.background > 0.0 {
             let t = self.how.background * (way[3] * 0.5 + 0.5);
-            hsv = rgb_to_hsv(std::array::from_fn(|i| mix(self.color[i], self.background[i], t)));
+            hsv = rgb_to_hsv(std::array::from_fn(|i| mix(color[i], self.background[i], t)));
         }
         let [h, s, v] = hsv;
         // Grey has no hue that could come out.
@@ -503,7 +513,7 @@ impl Varied {
     /// Paints the area in the mask with this. Tiles in the middle of it are the
     /// very same ones each time.
     pub fn paint(&self, image: &Image, mask: &Mask, opacity: f32, p: &StrokeParams) -> Image {
-        let mode = if p.mode == StrokeMode::Smudge { StrokeMode::Color } else { p.mode };
+        let mode = p.mode.of_one_color();
         if let (Some(color), true) = (self.even, opacity >= 1.0) {
             return paint::through(image, mask, &StrokeParams { color, ..p.clone() });
         }
@@ -536,6 +546,61 @@ impl Varied {
                     *n = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, *a];
                 }
                 paint::shades(mode, px, &new, &up);
+            }
+            Some(Arc::new(Tile::new(px)))
+        });
+        out
+    }
+
+    fn known_ways(&self, key: TileKey) -> Arc<Vec<[i8; 4]>> {
+        let known = || self.ways.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = known().get(&key) {
+            return w.clone();
+        }
+        let ways = self.ways(tile_rect(key));
+        let new = Arc::new(ways.iter().map(|w| w.map(|v| (v * 127.0).round() as i8)).collect());
+        known().entry(key).or_insert(new).clone()
+    }
+
+    /// Paints the area in colours that go from one place to another. They vary
+    /// in the same way as a single one would.
+    pub fn paint_across(&self, image: &Image, mask: &Mask, opacity: f32, p: &StrokeParams, a: &Across) -> Image {
+        let plain = self.how.texture == Texture::Plain;
+        let soft = matches!(self.how.texture, Texture::Clouds | Texture::Wash);
+        let noise = soft || a.ends.has_steps(a.len());
+        let mut out = image.clone();
+        out.replace_tiles(mask.rect.intersect(&p.clip), |key, old| {
+            let tr = tile_rect(key);
+            let (mut cover, _) = covered(mask, tr, p)?;
+            if opacity < 1.0 {
+                cover.iter_mut().for_each(|c| *c *= opacity.max(0.0));
+            }
+            let mut px = old.map_or_else(|| vec![[0; 4]; TILE_LEN], |t| t.px().to_vec());
+            let ways = (!plain).then(|| self.known_ways(key));
+            let (mut t, mut new, mut up) = ([0.0; TILE_US], [[0.0; 4]; TILE_US], [0.5; TILE_US]);
+            let rows = px.chunks_exact_mut(TILE_US).zip(cover.chunks_exact(TILE_US)).enumerate();
+            for (row, (px, cover)) in rows {
+                if cover.iter().all(|c| *c <= 0.0) {
+                    continue;
+                }
+                let at = (tr.x0, tr.y0 + row as i32);
+                a.ways(at, &mut t);
+                let Some(ways) = &ways else {
+                    between::lay(&a.ends, at, px, &t, cover, p.lock_alpha, noise);
+                    continue;
+                };
+                a.ends.row(&t, &mut new);
+                let ways = &ways[row * TILE_US..][..TILE_US];
+                for ((c, way), _) in new.iter_mut().zip(ways).zip(cover).filter(|c| c.0 .0[3] > 0.0 && *c.1 > 0.0) {
+                    let rgb = [c[0] / c[3], c[1] / c[3], c[2] / c[3]];
+                    let [r, g, b] = self.vary(rgb, rgb_to_hsv(rgb), way.map(|v| v as f32 * (1.0 / 127.0)));
+                    *c = [r * c[3], g * c[3], b * c[3], c[3]];
+                }
+                match noise {
+                    true => between::rounding(at, &[0.5; TILE_US], true, &mut up),
+                    false => up.fill(0.5),
+                }
+                paint::towards(px, &new, cover, p.lock_alpha, &up);
             }
             Some(Arc::new(Tile::new(px)))
         });
@@ -648,6 +713,36 @@ mod tests {
             let p = StrokeParams { mode, color: [0.2, 0.3, 0.9], ..params() };
             let v = Varied::new(&Variation::default(), &p, 1, None).paint(&base, &mask, 1.0, &p);
             assert!(v.same_pixels(&paint::through(&base, &mask, &p)), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn it_goes_from_one_colour_to_another() {
+        use crate::between::Ends;
+        let mask = Mask::full(AREA);
+        let ends = Ends([0.8, 0.2, 0.2, 1.0], [0.1, 0.2, 0.4, 0.5]);
+        let a = Across { from: (100.0, 0.0), to: (400.0, 0.0), ends };
+        let of = |t| Varied::new(&how(t), &params(), 7, pattern());
+        let plain = of(Texture::Plain).paint_across(&Image::new(), &mask, 1.0, &params(), &a);
+        for x in 0..AREA.x1 {
+            let t = ((x as f32 + 0.5 - 100.0) / 300.0).clamp(0.0, 1.0);
+            let is = plain.get(x, 200);
+            for c in 0..4 {
+                let want = (ends.0[c] + (ends.1[c] - ends.0[c]) * t) * 255.0;
+                assert!((is[c] as f32 - want).abs() <= 1.0, "{is:?} at {x}, not {want}");
+            }
+        }
+        for t in Texture::ALL.into_iter().filter(|t| t.has_size()) {
+            let v = of(t).paint_across(&Image::new(), &mask, 1.0, &params(), &a);
+            assert_eq!((v.get(10, 10)[3], v.get(500, 10)[3]), (255, 128), "{t:?}");
+            // It varies around it, on both sides.
+            for r in [IRect::new(0, 0, 100, 384), IRect::new(400, 0, 512, 384)] {
+                let mean = |i: &Image| i.read_rect(r).iter().map(|p| p[1] as f64).sum::<f64>() / r.area() as f64;
+                assert!((mean(&v) - mean(&plain)).abs() < 45.0, "{t:?}: {} for {}", mean(&v), mean(&plain));
+                assert!(!v.read_rect(r).iter().zip(plain.read_rect(r)).all(|(a, b)| *a == b), "{t:?}");
+            }
+            let p = StrokeParams { lock_alpha: true, ..params() };
+            assert!(of(t).paint_across(&Image::new(), &mask, 1.0, &p, &a).is_blank());
         }
     }
 

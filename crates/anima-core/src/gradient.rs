@@ -371,7 +371,7 @@ impl Gradient {
         if self.len() < 0.5 {
             return None;
         }
-        let mode = if p.mode == StrokeMode::Smudge { StrokeMode::Color } else { p.mode };
+        let mode = p.mode.of_one_color();
         let masks: Vec<&Mask> = p.selection.as_deref().into_iter().chain(inside).collect();
         let mut area = masks.iter().fold(area.intersect(&p.clip), |a, m| a.intersect(&m.rect));
         if !matches!(mode, StrokeMode::Color | StrokeMode::Behind) {
@@ -627,7 +627,7 @@ mod tests {
         ];
         let mut n = 0;
         for style in Style::ALL {
-            for mode in StrokeMode::ALL.into_iter().filter(|m| *m != StrokeMode::Smudge) {
+            for mode in StrokeMode::ALL.into_iter().filter(|m| *m == m.of_one_color()) {
                 for ramp in &ramps {
                     n += 1;
                     let mut at = || (rng.unit() * 420.0 - 40.0, rng.unit() * 280.0);

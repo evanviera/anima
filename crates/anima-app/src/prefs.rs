@@ -253,6 +253,9 @@ pub struct Prefs {
     pub gradient: crate::gradients::GradientPrefs,
     pub lasso: crate::lasso_fill::LassoPrefs,
     pub hard: Hard,
+    /// Blending takes its colours from all that can be seen, not only from the
+    /// layer it paints on.
+    pub blend_all: bool,
     pub rough: Rough,
     pub layers: Presets,
     pub new: NewProject,
@@ -312,6 +315,7 @@ impl Default for Prefs {
             gradient: Default::default(),
             lasso: Default::default(),
             hard: Hard::default(),
+            blend_all: true,
             rough: Rough::default(),
             layers: Presets::default(),
             new: NewProject::default(),

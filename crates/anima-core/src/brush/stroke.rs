@@ -13,6 +13,7 @@ use super::direct::Direct;
 use super::shelf::Shelf;
 use super::stamp::{grain, Placement};
 use super::*;
+use crate::between::{self, Color, Ends, Seen};
 use crate::blend::{over, BlendMode};
 use crate::color::{hsv_to_rgb, rgb_to_hsv, to_u8, Rgb};
 use crate::image::{tile_rect, tiles_in, Px, Tile, TileKey, TILE, TILE_LEN, TILE_US};
@@ -73,10 +74,13 @@ pub enum StrokeMode {
     Light,
     /// Drag the paint that is there along.
     Smudge,
+    /// Go from the colour under the start of the stroke to the one under its
+    /// end. See [`crate::between`].
+    Blend,
 }
 
 impl StrokeMode {
-    pub const ALL: [StrokeMode; 7] = [
+    pub const ALL: [StrokeMode; 8] = [
         StrokeMode::Color,
         StrokeMode::Behind,
         StrokeMode::Erase,
@@ -84,6 +88,7 @@ impl StrokeMode {
         StrokeMode::Shade,
         StrokeMode::Light,
         StrokeMode::Smudge,
+        StrokeMode::Blend,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -94,6 +99,16 @@ impl StrokeMode {
             StrokeMode::Shade => "Shade",
             StrokeMode::Light => "Light",
             StrokeMode::Smudge => "Smudge",
+            StrokeMode::Blend => "Blend",
+        }
+    }
+
+    /// The same for paint of one colour that does not come from a stroke: there
+    /// is nothing that it could take from the picture then.
+    pub fn of_one_color(self) -> StrokeMode {
+        match self {
+            StrokeMode::Smudge | StrokeMode::Blend => StrokeMode::Color,
+            m => m,
         }
     }
 
@@ -125,7 +140,7 @@ impl StrokeMode {
                 // Atop keeps the silhouette: only colour may change.
                 over(d, [rgb[0] * a, rgb[1] * a, rgb[2] * a, a], mode, true)
             }
-            StrokeMode::Smudge => d, // see `direct`
+            StrokeMode::Smudge | StrokeMode::Blend => d, // see `direct` and `between`
         }
     }
 }
@@ -144,6 +159,9 @@ pub struct StrokeParams {
     pub only: Option<Arc<Recolor>>,
     /// Every pixel is painted fully or not at all, whatever the brush.
     pub hard: bool,
+    /// Where a stroke that blends takes its colours from. Without this it is
+    /// the drawing that is painted on.
+    pub seen: Option<Seen>,
     pub seed: u64,
 }
 
@@ -214,6 +232,7 @@ impl StrokeParams {
             lock_alpha: false,
             only: None,
             hard: false,
+            seen: None,
             seed: 1,
         }
     }
@@ -259,13 +278,39 @@ struct Dab {
     ceiling: f32,
     depth: f32,
     color: Rgb,
+    way: Way,
 }
+
+/// How far along the path pixels are. That goes on within a dab, so that all
+/// dabs over a pixel agree about it, also those that were scattered.
+#[derive(Clone, Copy)]
+struct Way {
+    /// A place on the path, and how long the path is up to there.
+    at: (f32, f32),
+    len: f32,
+    /// How much that changes with each step in x and y. Where the path turns
+    /// sharply this is less, up to nothing.
+    slope: (f32, f32),
+}
+
+/// After this many pixels it is known where a path is going.
+const SURE: f32 = 4.0;
 
 /// Coverage of one tile.
 struct MaskTile {
     a: Vec<f32>,
     /// Present only when the brush varies its colour.
     rgb: Option<Vec<Rgb>>,
+    /// How far along the path each pixel is, for strokes that blend.
+    way: Option<Vec<f32>>,
+}
+
+/// What a tip keeps for each pixel besides the coverage.
+#[derive(Clone, Copy, PartialEq)]
+enum Keeps {
+    Nothing,
+    Color,
+    Way,
 }
 
 /// Walks the stroke path and drops dabs for one tip (main or dual).
@@ -278,10 +323,59 @@ struct Emitter {
     count: u32,
     dir: (f32, f32),
     start: Option<(f32, f32)>, // initial direction, initial rotation
+    /// How long the path is up to the dab that is being placed.
+    way: f32,
+    /// Where the path has been going lately, weighted by length, and the weight.
+    course: ((f32, f32), f32),
     needs_direction: bool,
     is_dual: bool,
     pending: Vec<Dab>,
     tiles: HashMap<TileKey, MaskTile>,
+}
+
+/// What a stroke that goes from one colour of the picture to another one knows.
+struct Blending {
+    seen: Seen,
+    /// The size of the spots that the colours come from.
+    reach: f32,
+    from: Option<((f32, f32), Color)>,
+    to: Option<((f32, f32), Color)>,
+    /// How long the path was, and the colours, when it was last painted.
+    shown: Option<(f32, Ends)>,
+}
+
+impl Blending {
+    fn new(params: &StrokeParams, base: &Arc<Image>, size: f32) -> Self {
+        let seen = params.seen.clone().unwrap_or_else(|| Seen::drawing(base));
+        Blending { seen, reach: (size * 0.08).clamp(1.5, 8.0), from: None, to: None, shown: None }
+    }
+
+    /// The pen is here now.
+    fn pen(&mut self, at: (f32, f32)) {
+        if self.to.is_none_or(|t| t.0 != at) {
+            self.to = Some((at, self.seen.at(at, self.reach)));
+            self.from = self.from.or(self.to);
+        }
+    }
+
+    /// Takes over what will be painted next. Tells whether all of the stroke
+    /// looks different then.
+    fn update(&mut self, len: f32) -> bool {
+        let (Some(from), Some(to)) = (self.from, self.to) else { return false };
+        let new = (len, Ends(from.1, to.1));
+        let old = self.shown.replace(new);
+        old.is_some_and(|old| old.1 != new.1 || (old.0 != new.0 && !new.1.is_even()))
+    }
+
+    /// Paints a row of pixels that begins at a place.
+    fn row(&self, at: (i32, i32), px: &mut [Px], way: &[f32], cover: &[f32], lock: bool) {
+        let Some((len, ends)) = &self.shown else { return };
+        let mut t = [0.0; TILE_US];
+        let t = &mut t[..px.len()];
+        let k = if *len > 0.0 { 1.0 / len } else { 0.0 };
+        t.iter_mut().zip(way).for_each(|(t, w)| *t = (w * k).clamp(0.0, 1.0));
+        between::lay(ends, at, px, t, cover, lock, ends.has_steps(*len));
+    }
 }
 
 struct Paint<'a> {
@@ -311,13 +405,18 @@ pub struct Stroke {
     finished: bool,
     path: Path,
     direct: Option<Direct>,
+    blending: Option<Blending>,
 }
 
 impl Stroke {
     /// `base` is the drawing as it was before the stroke.
     pub fn new(brush: &Brush, params: StrokeParams, base: Arc<Image>) -> Self {
-        let pencil = params.hard.then(|| brush.pencil());
-        let brush = pencil.as_ref().unwrap_or(brush);
+        let mut brush = if params.hard { brush.pencil() } else { brush.clone() };
+        let blends = params.mode == StrokeMode::Blend;
+        if blends {
+            // The only colours are those of the picture.
+            (brush.color, brush.blend, brush.own_colors) = (None, BlendMode::Normal, false);
+        }
         let mut rng = Rng::new(params.seed);
         let stroke_color = match &brush.color {
             Some(c) if !c.per_tip => jitter_color(c, &params, 1.0, &mut rng),
@@ -343,7 +442,7 @@ impl Stroke {
             )
         });
         let texture = brush.texture.as_ref().map(PreparedTexture::new);
-        let cut = if params.hard { densest(brush, texture.as_ref()) * 0.5 } else { 0.0 };
+        let cut = if params.hard { densest(&brush, texture.as_ref()) * 0.5 } else { 0.0 };
         Stroke {
             stroke_color,
             cut,
@@ -360,7 +459,8 @@ impl Stroke {
             finished: false,
             path: Path::default(),
             direct: (params.mode == StrokeMode::Smudge || brush.stamps_picture()).then(Direct::default),
-            brush: brush.clone(),
+            blending: blends.then(|| Blending::new(&params, &base, brush.shape.size)),
+            brush,
             params,
             base,
         }
@@ -411,6 +511,10 @@ impl Stroke {
             }
             _ => s,
         };
+        // Where it all begins counts, and only the last place after that.
+        if let (Some(b), None) = (&mut self.blending, self.raw) {
+            b.pen((s.x, s.y));
+        }
         self.raw = Some(s);
         self.smooth = Some(out);
         self.curve_to(out);
@@ -529,12 +633,32 @@ impl Stroke {
             }
             return (!area.is_empty()).then(|| area.intersect(&clip));
         }
+        if self.blending.is_some() {
+            if self.main.way < SURE && !self.finished {
+                // Nobody sees that it waits: the paint is still like what it
+                // lies on.
+                return None;
+            }
+            self.main.settle();
+        }
         let tex = self.texture.as_ref().filter(|t| t.src.each_tip);
         // The part of each tile where something was added.
         let mut dirty = BTreeMap::new();
         for e in [Some(&mut self.main), self.dual.as_mut()].into_iter().flatten() {
             let accumulate = self.brush.buildup == Buildup::Accumulate;
-            e.rasterise(&self.brush, clip, accumulate, tex, &mut dirty);
+            let keeps = match &self.brush.color {
+                _ if e.is_dual => Keeps::Nothing,
+                _ if self.blending.is_some() => Keeps::Way,
+                Some(c) if c.per_tip => Keeps::Color,
+                _ => Keeps::Nothing,
+            };
+            e.rasterise(&self.brush, clip, accumulate, tex, keeps, &mut dirty);
+        }
+        if let (Some(b), Some(raw)) = (&mut self.blending, self.raw) {
+            b.pen((raw.x, raw.y));
+            if b.update(self.main.way) {
+                dirty.extend(self.main.tiles.keys().map(|key| (*key, tile_rect(*key).intersect(&clip))));
+            }
         }
         if dirty.is_empty() {
             return None;
@@ -618,6 +742,10 @@ impl Stroke {
                     None => continue,
                 }
             }
+            if let (Some(b), Some(way)) = (&self.blending, &mask.way) {
+                b.row((r.x0, y), row, &way[o..o + n], cov, self.params.lock_alpha);
+                continue;
+            }
             let blend = self.brush.blend;
             if blend != BlendMode::Normal && matches!(self.params.mode, StrokeMode::Color | StrokeMode::Recolor) {
                 for (i, (p, c)) in row.iter_mut().zip(cov.iter()).enumerate().filter(|(_, (_, c))| **c > 0.0) {
@@ -674,6 +802,8 @@ impl Emitter {
             count: 0,
             dir: (0.0, 0.0),
             start: None,
+            way: 0.0,
+            course: ((0.0, 0.0), 0.0),
             needs_direction,
             is_dual: false,
             pending: Vec::new(),
@@ -692,13 +822,36 @@ impl Emitter {
         let k = if self.dir == (0.0, 0.0) { 1.0 } else { 1.0 - (-len / 5.0).exp() };
         self.dir.0 += (dx - self.dir.0) * k;
         self.dir.1 += (dy - self.dir.1) * k;
+        // The larger the brush, the more a wobble would show at its sides.
+        let long = (self.shape.size * 0.25).max(5.0);
+        let k = (-len / long).exp();
+        let ((x, y), weight) = self.course;
+        let new = long * (1.0 - k);
+        self.course = ((x * k + dx * new, y * k + dy * new), weight * k + new);
 
-        let mut at = 0.0;
+        let (mut at, from) = (0.0, self.way);
         while self.until_next <= len - at {
             at += self.until_next;
+            self.way = from + at;
             self.until_next = self.place(&a.lerp(b, at / len), paint);
         }
         self.until_next -= len - at;
+        self.way = from + len;
+    }
+
+    fn slope(&self) -> (f32, f32) {
+        let ((x, y), weight) = self.course;
+        if weight > 0.0 {
+            (x / weight, y / weight)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// The first dabs go where the path turned out to go.
+    fn settle(&mut self) {
+        let sure = self.pending.iter().find(|d| d.way.len >= SURE).map_or(self.slope(), |d| d.way.slope);
+        self.pending.iter_mut().filter(|d| d.way.len < SURE).for_each(|d| d.way.slope = sure);
     }
 
     /// Control value in 0..=1; anything the device cannot provide reads 1.
@@ -753,6 +906,7 @@ impl Emitter {
             }
             None => 1,
         };
+        let way = Way { at: (s.x, s.y), len: self.way, slope: self.slope() };
         for i in 0..copies {
             let size = if i == 0 { size } else { full * self.eval(&dynm.size, s) };
             let (mut cx, mut cy) = (s.x, s.y);
@@ -795,6 +949,7 @@ impl Emitter {
                 ceiling: if self.is_dual { 1.0 } else { self.eval(&brush.opacity_dynamics, s) },
                 depth,
                 color,
+                way,
             };
             if dab.flow > 0.0 && dab.ceiling > 0.0 && dab.place.size > 0.0 {
                 self.pending.push(dab);
@@ -810,6 +965,7 @@ impl Emitter {
         clip: IRect,
         accumulate: bool,
         tex: Option<&PreparedTexture>,
+        keeps: Keeps,
         dirty: &mut BTreeMap<TileKey, IRect>,
     ) {
         let mut dabs = std::mem::take(&mut self.pending);
@@ -823,7 +979,6 @@ impl Emitter {
             );
             !r.intersect(&clip).is_empty()
         });
-        let wants_rgb = !self.is_dual && brush.color.is_some_and(|c| c.per_tip);
         let mut rest = &dabs[..];
         while !rest.is_empty() {
             // Bounded batches keep peak memory flat with huge brushes.
@@ -838,7 +993,7 @@ impl Emitter {
                 .count();
             let (batch, tail) = rest.split_at(n);
             rest = tail;
-            self.rasterise_batch(batch, brush, clip, accumulate, tex, wants_rgb, dirty);
+            self.rasterise_batch(batch, brush, clip, accumulate, tex, keeps, dirty);
         }
     }
 
@@ -850,7 +1005,7 @@ impl Emitter {
         clip: IRect,
         accumulate: bool,
         tex: Option<&PreparedTexture>,
-        wants_rgb: bool,
+        keeps: Keeps,
         dirty: &mut BTreeMap<TileKey, IRect>,
     ) {
         let is_dual = self.is_dual;
@@ -874,7 +1029,8 @@ impl Emitter {
             .map(|(key, list)| {
                 let tile = self.tiles.remove(&key).unwrap_or_else(|| MaskTile {
                     a: vec![0.0; TILE_LEN],
-                    rgb: wants_rgb.then(|| vec![[0.0; 3]; TILE_LEN]),
+                    rgb: (keeps == Keeps::Color).then(|| vec![[0.0; 3]; TILE_LEN]),
+                    way: (keeps == Keeps::Way).then(|| vec![0.0; TILE_LEN]),
                 });
                 (key, list, tile)
             })
@@ -911,6 +1067,18 @@ impl Emitter {
                             if t > 0.0 {
                                 let k = t.max(t / (*a + t)).min(1.0);
                                 (0..3).for_each(|i| c[i] += (dab.color[i] - c[i]) * k);
+                            }
+                        }
+                    }
+                    if let Some(way) = &mut tile.way {
+                        let Way { at: (px, py), len, slope: (gx, gy) } = dab.way;
+                        let from = len + gx * (r.x0 as f32 + 0.5 - px) + gy * (y as f32 + 0.5 - py);
+                        let row = way[d..d + n].iter_mut().zip(m).zip(a.iter()).enumerate();
+                        for (i, ((w, m), a)) in row {
+                            let t = m * dab.flow;
+                            if t > 0.0 {
+                                let k = t.max(t / (*a + t)).min(1.0);
+                                *w += (from + gx * i as f32 - *w) * k;
                             }
                         }
                     }
@@ -1422,5 +1590,208 @@ mod tests {
             starts.windows(2).map(|w| w[1] - w[0]).collect::<std::collections::BTreeSet<_>>().len()
         };
         assert!(gaps(false, &mut b) <= 2 && gaps(true, &mut b) > 2);
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+
+    const CLIP: IRect = IRect::new(0, 0, 640, 300);
+    const RED: Px = [200, 20, 10, 255];
+    const BLUE: Px = [10, 40, 220, 255];
+
+    /// Red on the left, blue on the right, black in the middle and nothing in
+    /// between.
+    fn page() -> Arc<Image> {
+        let of = |x: i32| match x {
+            20..=140 => RED,
+            300..=320 => [0, 0, 0, 255],
+            460..=560 => BLUE,
+            _ => [0; 4],
+        };
+        let px: Vec<Px> = (0..CLIP.area() as i32).map(|i| of(i % CLIP.width())).collect();
+        Arc::new(Image::from_pixels(CLIP, &px))
+    }
+
+    fn params() -> StrokeParams {
+        StrokeParams { mode: StrokeMode::Blend, ..StrokeParams::new([0.0, 1.0, 0.0], CLIP) }
+    }
+
+    fn solid(size: f32) -> Brush {
+        Brush { buildup: Buildup::Max, smoothing: 0.0, ..Brush::new("t", "", Shape::round(size, 1.0, 0.1)) }
+    }
+
+    fn straight(x0: f32, x1: f32, y: f32) -> Path {
+        Path::line((0..=80).map(|i| (x0 + (x1 - x0) * i as f32 / 80.0, y)))
+    }
+
+    fn close(a: Px, b: [f32; 4], by: f32) -> bool {
+        (0..4).all(|i| (a[i] as f32 - b[i]).abs() <= by)
+    }
+
+    fn between(a: Px, b: Px, t: f32) -> [f32; 4] {
+        std::array::from_fn(|i| a[i] as f32 + (b[i] as f32 - a[i] as f32) * t.clamp(0.0, 1.0))
+    }
+
+    #[test]
+    fn it_goes_evenly_from_the_first_colour_to_the_last() {
+        let out = Stroke::replay(&straight(100.0, 500.0, 150.0), &solid(60.0), params(), &page()).unwrap();
+        for y in [125, 150, 175] {
+            for x in 85..515 {
+                let want = between(RED, BLUE, (x as f32 + 0.5 - 100.0) / 400.0);
+                // Nothing is left of the black and the gaps on the way.
+                assert!(close(out.get(x, y), want, 1.5), "{:?} at {x} {y}, not {want:?}", out.get(x, y));
+            }
+        }
+        assert_eq!((out.get(85, 150), out.get(515, 150)), (RED, BLUE), "the ends are just like what they lie on");
+        assert_eq!(out.get(310, 60), [0, 0, 0, 255], "only under the brush");
+    }
+
+    #[test]
+    fn it_goes_by_the_length_of_the_path() {
+        // To the right, down and back to the left, where the picture is red
+        // again further down.
+        let mut page = Image::clone(&page());
+        let blue = Image::from_pixels(IRect::new(180, 230, 260, 290), &vec![BLUE; 80 * 60]);
+        blue.tiles().for_each(|(k, t)| {
+            let mut px = page.tile(k).map_or_else(|| vec![[0; 4]; TILE_LEN], |t| t.px().to_vec());
+            px.iter_mut().zip(t.px().iter()).filter(|p| p.1[3] > 0).for_each(|(p, q)| *p = *q);
+            page.set_tile(k, Some(Arc::new(Tile::new(px))));
+        });
+        let corners = [(100.0, 60.0), (420.0, 60.0), (420.0, 260.0), (220.0, 260.0)];
+        let mut points = Vec::new();
+        for w in corners.windows(2) {
+            points.extend((0..40).map(|i| i as f32 / 40.0).map(|t| {
+                let (a, b): ((f32, f32), (f32, f32)) = (w[0], w[1]);
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            }));
+        }
+        points.push(corners[3]);
+        let out = Stroke::replay(&Path::line(points), &solid(24.0), params(), &Arc::new(page)).unwrap();
+        // 320 to the right, 200 down, 200 back.
+        for (x, y, way) in [(180, 60, 80.0), (340, 60, 240.0), (420, 160, 420.0), (340, 260, 600.0), (240, 260, 700.0)]
+        {
+            let want = between(RED, BLUE, way / 720.0);
+            assert!(close(out.get(x, y), want, 4.0), "{:?} at {x} {y}, not {want:?}", out.get(x, y));
+        }
+    }
+
+    #[test]
+    fn where_there_is_no_paint_it_fades() {
+        // From blue to where there is nothing.
+        let path = straight(500.0, 220.0, 150.0);
+        let out = Stroke::replay(&path, &solid(40.0), params(), &page()).unwrap();
+        for x in [470, 400, 310, 250] {
+            let want = between(BLUE, [0; 4], (500.0 - x as f32) / 280.0);
+            assert!(close(out.get(x, 150), want, 1.5), "{:?} at {x}, not {want:?}", out.get(x, 150));
+        }
+        assert_eq!(out.get(215, 150), [0; 4]);
+        // The silhouette stays if it has to.
+        let locked = StrokeParams { lock_alpha: true, ..params() };
+        let out = Stroke::replay(&straight(100.0, 500.0, 150.0), &solid(40.0), locked, &page()).unwrap();
+        assert_eq!((out.get(220, 150), out.get(400, 150)), ([0; 4], [0; 4]));
+        assert!(close(out.get(310, 150), between(RED, BLUE, 210.5 / 400.0), 1.5), "{:?}", out.get(310, 150));
+        // Where there is nothing at both ends, nothing is made.
+        let blank = Arc::new(Image::new());
+        assert!(Stroke::replay(&path, &solid(40.0), params(), &blank).is_none_or(|i| i.is_blank()));
+    }
+
+    #[test]
+    fn one_colour_stays_one_colour() {
+        for x in [125.0, 60.0] {
+            let out = Stroke::replay(&straight(60.0, x, 150.0), &solid(30.0), params(), &page()).unwrap();
+            assert!(out.read_rect(IRect::new(20, 0, 135, 300)).iter().all(|p| *p == RED), "red on red cannot be seen");
+        }
+        // All the way over the black to the same colour again.
+        let one = |i: &Image, x: i32, c: Px| {
+            let area = IRect::new(x, 0, x + 40, 300);
+            crate::paint::through(
+                i,
+                &Mask::full(area),
+                &StrokeParams::new([c[0], c[1], c[2]].map(|v| v as f32 / 255.0), CLIP),
+            )
+        };
+        let page = Arc::new(one(&one(&page(), 60, RED), 480, RED));
+        let out = Stroke::replay(&straight(80.0, 500.0, 150.0), &solid(30.0), params(), &page).unwrap();
+        assert!(out.read_rect(IRect::new(80, 140, 500, 160)).iter().all(|p| *p == RED));
+    }
+
+    #[test]
+    fn every_brush_gives_the_same_clean_colours() {
+        let noisy = ColorDynamics { hue: 1.0, brightness: 0.5, saturation: 0.5, per_tip: true, ..Default::default() };
+        let mut brushes = builtin();
+        brushes.iter_mut().for_each(|b| b.set_size(50.0));
+        let flag = Image::from_pixels(IRect::from_size(20, 20), &[[0, 255, 0, 255]; 400]);
+        brushes.push(Brush::from_drawing("flag", &flag).unwrap());
+        brushes.push(Brush { color: Some(noisy), ..solid(40.0) });
+        brushes.push(Brush { blend: BlendMode::Multiply, ..solid(40.0) });
+        // On paper of a colour of its own, so that one can tell how much of
+        // each pixel is painted.
+        let white = Arc::new(crate::paint::through(&page(), &Mask::full(CLIP), &StrokeParams::new([1.0; 3], CLIP)));
+        for b in brushes {
+            let params = StrokeParams { seen: Some(Seen::drawing(&page())), ..params() };
+            let out = Stroke::replay(&straight(80.0, 520.0, 150.0), &b, params, &white).unwrap();
+            let mut painted = 0;
+            for x in 100..500 {
+                let want = between(RED, BLUE, (x as f32 + 0.5 - 80.0) / 440.0);
+                for y in 100..200 {
+                    let is = out.get(x, y);
+                    let part = (255.0 - is[1] as f32) / (255.0 - want[1]);
+                    if part > 0.4 {
+                        painted += 1;
+                        let mixed = std::array::from_fn(|i| 255.0 + (want[i] - 255.0) * part);
+                        assert!(close(is, mixed, 7.0), "{}: {is:?} at {x} {y}, not {mixed:?}", b.name);
+                    }
+                }
+            }
+            assert!(painted > 100 || b.opacity * b.flow < 0.5, "{}: only {painted}", b.name);
+        }
+    }
+
+    #[test]
+    fn it_is_the_same_while_it_is_drawn_and_later() {
+        let mut b = solid(40.0);
+        (b.smoothing, b.flow, b.shape) = (0.6, 0.6, Shape::round(40.0, 0.4, 0.1));
+        b.dynamics.size = Dynamic::pressure(0.2);
+        let base = page();
+        let selection = Mask::polygon(CLIP, &[(70.0, 20.0), (600.0, 90.0), (500.0, 280.0), (90.0, 260.0)]);
+        let params = StrokeParams { selection: Some(Arc::new(selection)), ..params() };
+        let mut stroke = Stroke::new(&b, params.clone(), base.clone());
+        let (mut out, mut gone) = (Image::clone(&base), Vec::new());
+        let mut middle = Vec::new();
+        for i in 0..=90 {
+            let t = i as f32 / 90.0;
+            let (x, y) = (100.0 + 410.0 * t, 150.0 + 60.0 * (t * 9.0).sin());
+            stroke.push(InputSample {
+                x,
+                y,
+                pressure: 0.4 + 0.6 * t,
+                pen: true,
+                time: i as f64 * 0.01,
+                ..Default::default()
+            });
+            stroke.render(&mut out);
+            gone.extend(stroke.take_retired());
+            middle.push(out.get(180, 190));
+        }
+        let still = out.rev();
+        assert!(stroke.render(&mut out).is_none() && out.rev() == still, "nothing to do while the pen rests");
+        stroke.finish();
+        stroke.render(&mut out);
+        gone.extend(stroke.take_retired());
+        assert!(out.tiles().all(|(_, t)| !gone.contains(&t.id())));
+        middle.dedup();
+        assert!(middle.len() > 20, "all of it changes while the pen moves");
+        let again = Stroke::replay(&stroke.take_path(), &b, params, &base).unwrap();
+        assert!(again.read_rect(CLIP) == out.read_rect(CLIP));
+    }
+
+    #[test]
+    fn hard_edges_stay_hard() {
+        let hard = StrokeParams { hard: true, ..params() };
+        let out = Stroke::replay(&straight(100.0, 500.0, 150.3), &solid(17.0), hard, &page()).unwrap();
+        assert!(out.read_rect(CLIP).iter().all(|p| p[3] == 0 || p[3] == 255));
+        assert!(close(out.get(400, 150), between(RED, BLUE, 0.75), 2.0));
     }
 }

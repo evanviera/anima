@@ -1,5 +1,16 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
+**Blend** is a new mode for the brush, the pencil, the line and the lasso fill (`F9`; `F2` goes back to normal painting). Press down on one colour of your picture and lift the pen on another one, and the stroke is a clean gradient between the two.
+
+- All of the stroke changes while you draw. What lies between the two colours does not count and is painted over.
+- Every brush keeps its texture, opacity and pressure, and bristles give a clean gradient as well.
+- Where there is no paint, the stroke fades to nothing, and paint that is under it on the same layer fades with it.
+- The colours come from everything you see. Turn *Look at all layers* off to take them only from the current layer.
+
+Repeating a lasso fill with `Enter` while several layers are selected fills only on the current one now.
+
+## If you come from 0.9
+
 **Project files are much smaller**, and not a pixel is different. A project of 114 MB takes 34 MB now. How much it is for yours depends on the drawings: airbrush shrinks the most, dense paint the least.
 
 - Saving is about twice as fast. The first save of an older project packs everything once, in the background, and takes longer.
@@ -13,9 +24,7 @@ For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple.
 - Voice recordings and sounds that are in your projects already stay in there. *Move out to a file…* takes them out, and so does importing the original again.
 - If the same file lies next to the project, Anima uses that one from now on. So keep it.
 
-**Projects saved with this version cannot be opened by older ones**, which will say so. Your older projects open as before.
-
-## If you come from 0.9
+**Projects saved with 0.11 or newer cannot be opened by older versions**, which will say so. Your older projects open as before.
 
 **Lasso fill** (`Shift+L`): draw around an area and it fills with your colour while the pen moves. The colour can vary over the area, in the way of clouds, strokes, grain or any pattern of your brushes, and with every drawing. The right button cuts out. With the TVPaint keys it is `H`.
 

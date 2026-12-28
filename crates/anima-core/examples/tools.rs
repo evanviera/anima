@@ -4,6 +4,7 @@
 //! graphics card has to be sent, and a number that is only the same as long as
 //! every pixel is. The budget is 16.6 ms at 60 Hz and 8.3 ms at 120 Hz.
 
+use anima_core::between::{Across, Ends};
 use anima_core::fill::{flood_in, FillOptions};
 use anima_core::geom::Affine;
 use anima_core::gradient::{Gradient, Hue, Ramp, Style};
@@ -174,6 +175,12 @@ fn strokes(r: &Report, area: IRect, base: &Arc<Image>) {
     one("brush in a selection 30 px", &ink, 80.0, &|p| p.selection = Some(whole.clone()));
     one("brush behind 30 px", &ink, 80.0, &|p| p.mode = StrokeMode::Behind);
     one("brush shade 30 px", &ink, 80.0, &|p| p.mode = StrokeMode::Shade);
+    let blend = |p: &mut StrokeParams| p.mode = StrokeMode::Blend;
+    for (size, speed) in [(30.0, 80.0), (120.0, 80.0), (300.0, 80.0), (300.0, 250.0)] {
+        one(&format!("blend {size} px, {speed} px a frame"), &sized(ink.clone(), size), speed, &blend);
+    }
+    let bristle = brush::builtin().into_iter().find(|b| b.name == "Bristle").unwrap();
+    one("blend Bristle 120 px", &sized(bristle, 120.0), 80.0, &blend);
     one("pencil 3 px", &sized(Brush::new("p", "", brush::Shape::round(3.0, 1.0, 0.1)), 3.0), 80.0, &|p| p.hard = true);
 }
 
@@ -253,6 +260,11 @@ fn shapes(r: &Report, area: IRect, base: &Arc<Image>) {
         let v = Varied::new(&Variation { texture, ..Default::default() }, &params, 1, None);
         r.frames(&format!("lasso fill, {}", texture.label()), 24, base, |f| {
             Arc::new(v.paint(base, &Mask::enclosed(area, &round(f, 1500)), 1.0, &params))
+        });
+        r.frames(&format!("blend in a lasso fill, {}", texture.label()), 24, base, |f| {
+            let ends = Ends([0.8, 0.2, 0.2, 1.0], [0.2, 0.3, 0.01 * f as f32, 1.0]);
+            let a = Across { from: (w * 0.1, h * 0.1), to: (w * 0.8, h * 0.8), ends };
+            Arc::new(v.paint_across(base, &Mask::enclosed(area, &round(f, 1500)), 1.0, &params, &a))
         });
     }
 }

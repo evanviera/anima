@@ -280,7 +280,7 @@ impl Held {
 /// How strokes look at the moment. With other settings a shape would not stay
 /// the same.
 #[derive(Clone, PartialEq)]
-struct Paint(Tool, [f32; 3], [f32; 4], StrokeMode, String);
+struct Paint(Tool, [f32; 3], [f32; 4], (StrokeMode, bool), String);
 
 /// The last shape, for as long as nothing else was done.
 #[derive(Clone)]
@@ -298,7 +298,8 @@ const NEAR: f32 = 13.0;
 impl App {
     fn paint_now(&self) -> Paint {
         let b = self.active_brush();
-        Paint(self.tool, self.prefs.fg, [b.shape.size, b.opacity, b.flow, b.shape.angle], self.mode, b.name.clone())
+        let (how, mode) = ([b.shape.size, b.opacity, b.flow, b.shape.angle], (self.mode, self.prefs.blend_all));
+        Paint(self.tool, self.prefs.fg, how, mode, b.name.clone())
     }
 
     /// Forgets the last shape as soon as something else has been done.

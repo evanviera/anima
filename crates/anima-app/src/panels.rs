@@ -165,7 +165,9 @@ pub fn options_bar(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("options").exact_size(32.0).frame(frame).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             // Shorter where the window is narrow.
-            ui.spacing_mut().slider_width = ((ui.available_width() - 715.0) / 4.0).clamp(30.0, 90.0);
+            let (rest, sliders) = if app.tool == Tool::LassoFill { (860.0, 3.0) } else { (715.0, 4.0) };
+            let rest = if app.mode_of(app.tool) == StrokeMode::Blend { rest + 150.0 } else { rest };
+            ui.spacing_mut().slider_width = ((ui.available_width() - rest) / sliders).clamp(30.0, 90.0);
             match app.tool {
                 Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::Smudge | Tool::Line => brush_options(app, ui),
                 Tool::Shape => shape_options(app, ui),
@@ -287,8 +289,9 @@ fn push_options(app: &mut App, ui: &mut Ui) {
 
 pub fn mode_menu(app: &mut App, ui: &mut Ui) {
     ui.label(egui::RichText::new("Mode").color(theme::DIM));
-    egui::ComboBox::from_id_salt("mode").width(84.0).selected_text(app.mode.label()).show_ui(ui, |ui| {
-        for m in StrokeMode::ALL {
+    let (now, blends) = (app.mode_of(app.tool), app.can_blend(app.tool));
+    egui::ComboBox::from_id_salt("mode").width(84.0).height(300.0).selected_text(now.label()).show_ui(ui, |ui| {
+        for m in StrokeMode::ALL.into_iter().filter(|m| blends || *m != StrokeMode::Blend) {
             let what = match m {
                 StrokeMode::Color => "Paint normally",
                 StrokeMode::Behind => "Paint under what is already on the layer",
@@ -297,11 +300,21 @@ pub fn mode_menu(app: &mut App, ui: &mut Ui) {
                 StrokeMode::Shade => "Darken existing paint",
                 StrokeMode::Light => "Lighten existing paint",
                 StrokeMode::Smudge => "Drag existing paint along, with the shape of this brush",
+                StrokeMode::Blend => {
+                    "From the colour where you press down to the one where you lift the pen, and nothing in between"
+                }
             };
             let tip = Cmd::Mode(m).explain(what, ui.ctx());
-            ui.selectable_value(&mut app.mode, m, m.label()).on_hover_text(tip);
+            if ui.selectable_label(now == m, m.label()).on_hover_text(tip).clicked() {
+                app.mode = m;
+            }
         }
     });
+    if now == StrokeMode::Blend {
+        ui.checkbox(&mut app.prefs.blend_all, "Look at all layers").on_hover_text(
+            "Take the two colours from everything you see. Otherwise only from this layer. The paint goes on this layer in any case.",
+        );
+    }
 }
 
 fn shape_options(app: &mut App, ui: &mut Ui) {

@@ -34,6 +34,7 @@ pub mod abr;
 mod adobe;
 pub mod api;
 mod bake;
+pub mod between;
 mod bits;
 pub mod blend;
 pub mod brush;

@@ -6,6 +6,7 @@ use crate::app::{App, Target, Tool};
 use crate::prefs;
 use crate::select::fill_mode;
 use crate::timing::plural;
+use anima_core::between::Seen;
 use anima_core::brush::Path;
 use anima_core::color::to_u8;
 use anima_core::fill::{flood_in, FillOptions};
@@ -15,6 +16,7 @@ use anima_core::image::TILE;
 use anima_core::push::{seen_from, Push, Shove};
 use anima_core::recolor::Recolor;
 use anima_core::regions::{self, Areas, Request};
+use anima_core::render::Step;
 use anima_core::transform::{paste, Bend, Change};
 use anima_core::{motion, paint, render, Brush, IRect, Image, Mask, Project, Stroke, StrokeMode, StrokeParams};
 use rayon::prelude::*;
@@ -117,6 +119,49 @@ fn outline(points: &[(f32, f32)]) -> Path {
     Path::line(out)
 }
 
+/// All that can be seen at a frame. Layers in `live` have another drawing, and
+/// `back` is the way to a layer that has been moved.
+fn all_seen(
+    p: &Project,
+    shot: usize,
+    frame: u32,
+    at_home: bool,
+    live: &[(usize, &Arc<Image>)],
+    back: Option<&Affine>,
+) -> Vec<Step> {
+    let shot = &p.shots[shot];
+    let layers = if at_home { motion::at_home(&shot.layers) } else { shot.layers.clone() };
+    let colored = |i| regions::colored(&shot.layers, i, frame, p.stage(shot));
+    let steps = render::steps(&layers, frame, live, &colored);
+    match back {
+        Some(back) => render::seen_from(&steps, back),
+        None => steps,
+    }
+}
+
+/// Where a blend looks for its colours.
+pub struct Sight {
+    project: Arc<Project>,
+    shot: usize,
+    at_home: bool,
+    /// Not only on the drawing that it paints on.
+    all_layers: bool,
+}
+
+impl Sight {
+    /// What there is for a drawing at a spot, before anything is painted.
+    pub fn on(&self, at: Spot, image: &Arc<Image>) -> Seen {
+        let layers = &self.project.shots[self.shot].layers;
+        let place = motion::place(layers, at.0, at.1).filter(|_| !self.at_home);
+        let back = place.map(|m| m.invert());
+        if !self.all_layers || back == Some(None) {
+            return Seen::drawing(image);
+        }
+        let back = back.flatten();
+        Seen::new(all_seen(&self.project, self.shot, at.1, self.at_home, &[(at.0, image)], back.as_ref()))
+    }
+}
+
 /// Finds areas on a layer and paints them.
 pub struct Fill {
     pub project: Arc<Project>,
@@ -147,14 +192,8 @@ impl Fill {
     /// The area around a pixel.
     pub fn find(&self, frame: u32, image: &Image, x: i32, y: i32) -> Option<Mask> {
         let (p, f) = (&self.project, &self.options);
-        let shot = &p.shots[self.shot];
         let (back, stage) = self.stage(frame, self.ends)?;
-        let layers = if self.at_home { motion::at_home(&shot.layers) } else { shot.layers.clone() };
-        let colored = |i| regions::colored(&shot.layers, i, frame, p.stage(shot));
-        let mut steps = render::steps(&layers, frame, &[], &colored);
-        if let Some(back) = back {
-            steps = render::seen_from(&steps, &back);
-        }
+        let steps = all_seen(p, self.shot, frame, self.at_home, &[], back.as_ref());
         let mut area = stage;
         if !stage.contains(x, y) {
             // Out there the paint around it is the only border.
@@ -201,6 +240,29 @@ impl Fill {
 }
 
 impl App {
+    /// Whether what a tool paints can go from one colour of the picture to
+    /// another one. Shapes and gradients have colours of their own, and on
+    /// colour layers each area has just one.
+    pub fn can_blend(&self, tool: Tool) -> bool {
+        let paints = matches!(tool, Tool::Brush | Tool::Pencil | Tool::Line | Tool::LassoFill);
+        paints && self.layer().coloring.is_none()
+    }
+
+    /// The mode for a tool. It is the same one for all of them, but not all of
+    /// them can do everything.
+    pub fn mode_of(&self, tool: Tool) -> StrokeMode {
+        match self.mode {
+            StrokeMode::Blend if !self.can_blend(tool) => StrokeMode::Color,
+            m => m,
+        }
+    }
+
+    /// Where paint in this mode takes its colours from, if it does.
+    pub fn sight(&self, mode: StrokeMode) -> Option<Sight> {
+        let (project, at_home, all_layers) = (self.project.clone(), self.canvas.at_home, self.prefs.blend_all);
+        (mode == StrokeMode::Blend).then(|| Sight { project, shot: self.cursor.shot, at_home, all_layers })
+    }
+
     /// Colour, mode and limits for painting on the current layer.
     pub fn stroke_params(&self, tool: Tool, erase: bool, seed: u64) -> StrokeParams {
         let l = self.layer();
@@ -211,7 +273,7 @@ impl App {
             Tool::LassoFill => self.prefs.lasso.hard,
             _ => false,
         };
-        let mode = match self.mode {
+        let mode = match self.mode_of(tool) {
             _ if erase => StrokeMode::Erase,
             _ if tool == Tool::Smudge => StrokeMode::Smudge,
             StrokeMode::Color | StrokeMode::Behind if l.alpha_lock => StrokeMode::Recolor,
@@ -226,6 +288,7 @@ impl App {
             lock_alpha: l.alpha_lock,
             only: None,
             hard,
+            seen: None,
             seed,
         }
     }
@@ -273,7 +336,12 @@ impl App {
                     };
                     return (label, Box::new(erase));
                 }
-                (label, Box::new(move |_, i| Stroke::replay(&path, &brush, params.clone(), i)))
+                let sight = self.sight(params.mode);
+                let paint = move |at, i: &Arc<Image>| {
+                    let seen = sight.as_ref().map(|s| s.on(at, i));
+                    Stroke::replay(&path, &brush, StrokeParams { seen, ..params.clone() }, i)
+                };
+                (label, Box::new(paint))
             }
             Action::Shape { points, filled, erase } => {
                 let params = self.stroke_params(Tool::Shape, *erase, seed);
@@ -379,6 +447,7 @@ impl App {
             *action,
             Action::Stroke { .. }
                 | Action::Shape { .. }
+                | Action::Lasso { .. }
                 | Action::Fill { .. }
                 | Action::FillAll { .. }
                 | Action::Gradient { .. }
@@ -448,6 +517,7 @@ pub fn stroke_label(mode: StrokeMode) -> &'static str {
     match mode {
         StrokeMode::Erase => "Erase",
         StrokeMode::Smudge => "Smudge",
+        StrokeMode::Blend => "Blend",
         _ => "Brush stroke",
     }
 }
@@ -479,5 +549,43 @@ mod tests {
             assert_eq!(i.get(x, y)[3], 255, "{x} {y}");
         }
         assert_eq!(i.get(50, 50)[3], 0);
+    }
+    #[test]
+    fn a_blend_sees_what_the_user_sees() {
+        use anima_core::doc::{Instance, Layer};
+        use anima_core::motion::Pose;
+        let solid = |c: [f32; 3], r: IRect| {
+            let mask = Mask::full(r);
+            Arc::new(paint::through(&Image::new(), &mask, &StrokeParams::new(c, IRect::from_size(200, 100))))
+        };
+        let layer = |name: &str, drawings: Vec<Arc<Image>>| {
+            Layer::with_instances(name, 0, drawings.into_iter().map(|i| Instance::new(i, 1)).collect())
+        };
+        let (left, right) = (IRect::new(0, 0, 100, 100), IRect::new(100, 0, 200, 100));
+        // Another colour in the second frame, and a layer on top that has been
+        // moved to the right.
+        let low = layer("low", vec![solid([1.0, 0.0, 0.0], left), solid([0.0, 1.0, 0.0], left)]);
+        let mut top = layer("top", vec![solid([0.0, 0.0, 1.0], left), solid([0.0, 0.0, 1.0], left)]);
+        top.motion.set_pose(0, &Pose { x: 100.0, ..Pose::default() });
+        let mut p = Project::new("p", 200, 100, 24.0);
+        p.shot_mut(0).layers = vec![Arc::new(low), Arc::new(top)];
+        let project = Arc::new(p);
+        let drawing = |at: Spot| project.shots[0].layers[at.0].instances[at.1 as usize].image.clone();
+        let look = |at: Spot, x: f32, all_layers: bool, at_home: bool| {
+            let sight = Sight { project: project.clone(), shot: 0, at_home, all_layers };
+            sight.on(at, &drawing(at)).at((x, 50.0), 3.0)
+        };
+        let (red, green, blue, none) = ([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4]);
+        let (low, top) = (Spot(0, 0), Spot(1, 0));
+        assert_eq!((look(low, 50.0, true, false), look(low, 150.0, true, false)), (red, blue));
+        assert_eq!((look(low, 50.0, false, false), look(low, 150.0, false, false)), (red, none));
+        assert_eq!(look(Spot(0, 1), 50.0, true, false), green, "each frame has its own colours");
+        // On the moved layer the same places are elsewhere.
+        assert_eq!((look(top, -50.0, true, false), look(top, 50.0, true, false)), (red, blue));
+        assert_eq!((look(top, 50.0, true, true), look(top, 150.0, true, true)), (blue, none), "nothing is moved");
+        // What is being painted on counts, not what the project still has.
+        let sight = Sight { project: project.clone(), shot: 0, at_home: false, all_layers: true };
+        let new = solid([1.0, 1.0, 1.0], right);
+        assert_eq!(sight.on(low, &new).at((50.0, 50.0), 3.0), none);
     }
 }
