@@ -822,6 +822,7 @@ impl App {
             Cmd::Around(a) => self.prefs.around == a,
             Cmd::NodeEditor => self.nodes.open,
             Cmd::Groups => self.groups_open,
+            Cmd::Notes => self.film.notes.open,
             Cmd::ReplaceColors => self.swap.is_some(),
             Cmd::RoughEraser => self.tool == Tool::Eraser && self.prefs.rough.erase,
             Cmd::Lines => self.lines.on(),
@@ -864,6 +865,7 @@ impl App {
             Cmd::Deselect | Cmd::InvertSelection | Cmd::Selected(_) => self.selection.is_some(),
             Cmd::Confirm => self.canvas.touched(),
             Cmd::ClearMarks => self.shot().marks.is_some(),
+            Cmd::Letters => self.has_letters(),
             Cmd::DeleteShot => self.project.shots.len() > 1,
             Cmd::PrevShot => self.cursor.shot > 0,
             Cmd::NextShot => self.cursor.shot + 1 < self.project.shots.len(),
@@ -968,10 +970,14 @@ impl App {
                 | Cmd::StillLayers
                 | Cmd::MotionGraph
                 | Cmd::Groups
+                | Cmd::Notes
                 | Cmd::ReplaceColors
                 | Cmd::Dock
                 | Cmd::Panel(_)
         );
+        if self.run_writing(cmd) {
+            return;
+        }
         if self.film.on && self.run_editing(cmd, ctx) {
             return;
         }
@@ -1320,6 +1326,8 @@ impl App {
                 self.canvas.at_home = !self.canvas.at_home;
             }
             Cmd::Groups => self.groups_open = !self.groups_open,
+            Cmd::Notes => self.film.notes.open = !self.film.notes.open,
+            Cmd::Letters => self.show_letters(),
             Cmd::LookThrough => {
                 if !self.camera_in_use() {
                     self.tool = Tool::Camera;
@@ -1401,6 +1409,7 @@ impl App {
         if !self.painting {
             groups::window(self, ctx);
         }
+        film::notes::window(self, ctx);
         swap::window(self, ctx);
         adjust::window(self, ctx);
         select::window(self, ctx);
@@ -1443,6 +1452,7 @@ impl eframe::App for App {
         // Neither has to wait until somebody looks at the window again.
         self.finish_jobs(ctx);
         self.watch_scenes();
+        self.watch_letters();
         self.serve_ai(ctx);
         #[cfg(target_os = "macos")]
         if crate::quit::asked() {
@@ -1503,6 +1513,7 @@ impl eframe::App for App {
             self.history.seal();
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            self.finish_note();
             if self.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask_then(After::Quit);

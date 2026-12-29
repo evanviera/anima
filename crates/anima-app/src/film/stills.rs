@@ -41,8 +41,13 @@ impl Default for Stills {
 }
 
 /// The same for the same source.
-fn name(s: &Source) -> u64 {
+pub(super) fn name(s: &Source) -> u64 {
     match s {
+        Source::Part(p) => {
+            let mut h = DefaultHasher::new();
+            (p.scene.id, p.which.key, p.which.nth).hash(&mut h);
+            h.finish()
+        }
         Source::Shot(id) => *id,
         Source::Sound(c) => c.id,
         Source::Picture(f) => f.id,

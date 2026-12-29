@@ -706,6 +706,8 @@ impl App {
                 e if sound::EXTENSIONS.contains(&e) => sounds.push(path),
                 e if e == file::EXTENSION || TVPAINT.contains(&e) || is_storyboard(&path) => projects.push(path),
                 e if PHOTOSHOP.contains(&e) || PICTURES.contains(&e) => layers.push(path),
+                anima_core::film::letter::EXTENSION => self
+                    .toast("A film has sent this to one of its scenes. Open that scene, and Anima shows what is in it"),
                 _ => self.error(format!("Anima cannot open {}", path.display())),
             }
         }

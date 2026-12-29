@@ -7,6 +7,7 @@
 //! is not there. When the file has changed, [`Linked::refresh`] gets the new
 //! version, and the film shows that.
 
+use super::part::{Alone, Part, Piece, Which};
 use super::{Cut, Source};
 use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::{file, sound::Clip};
@@ -50,24 +51,27 @@ pub struct Extent {
     /// The frames that are played, in its own frames, and how many there are.
     pub range: Range<u32>,
     pub len: u32,
+    /// Its clips, one after the other.
+    pub pieces: Arc<[Piece]>,
 }
 
 impl Default for Extent {
     fn default() -> Self {
-        Extent { size: (1920, 1080), fps: 24.0, range: 0..1, len: 1 }
+        Extent { size: (1920, 1080), fps: 24.0, range: 0..1, len: 1, pieces: Arc::new([]) }
     }
 }
 
 impl Extent {
-    fn of(p: &Project, cut: &Cut) -> Extent {
-        let range = cut.range();
+    fn of(l: &Loaded) -> Extent {
+        let (p, range) = (&l.project, l.cut.range());
         let end = range.end.clamp(1, MAX_FRAME);
         let range = range.start.min(end - 1)..end;
-        Extent { size: (p.width, p.height), fps: p.fps, len: cut.len().clamp(1, MAX_FRAME), range }
+        let len = l.cut.len().clamp(1, MAX_FRAME);
+        Extent { size: (p.width, p.height), fps: p.fps, len, range, pieces: l.pieces.clone() }
     }
 
     /// Frames of the scene per frame of a film.
-    fn rate(&self, fps: f32) -> f64 {
+    pub fn rate(&self, fps: f32) -> f64 {
         self.fps.max(0.1) as f64 / fps.max(0.1) as f64
     }
 
@@ -82,6 +86,13 @@ impl Extent {
         let (from, len) = (self.range.start as f64, self.range.len() as f64);
         let rate = self.rate(fps);
         (from / rate, (len / rate).round().clamp(1.0, MAX_FRAME as f64) as u32)
+    }
+
+    /// The same of one of its clips: the frame of its shot that it begins with,
+    /// its length, both in frames of a film, and how fast it runs.
+    pub fn part(&self, which: &Which, fps: f32) -> Option<(f64, u32, f64)> {
+        let (p, rate) = (Piece::find(&self.pieces, which)?, self.rate(fps));
+        Some((p.from / rate, (p.len as f64 / rate).round().clamp(1.0, MAX_FRAME as f64) as u32, p.speed))
     }
 }
 
@@ -106,6 +117,17 @@ pub struct Loaded {
     pub project: Arc<Project>,
     /// Its film, which is what is seen.
     pub cut: Arc<Cut>,
+    /// The clips of it, and each of them without the others.
+    pub pieces: Arc<[Piece]>,
+    pub(super) alone: Arc<[Alone]>,
+}
+
+impl Loaded {
+    fn new(project: Project) -> Loaded {
+        let cut = project.film();
+        let (pieces, alone): (Vec<_>, Vec<_>) = cut.pieces(&project).into_iter().unzip();
+        Loaded { project: Arc::new(project), cut, pieces: pieces.into(), alone: alone.into() }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -195,8 +217,7 @@ impl Linked {
         let mut state = self.state().clone();
         if let Some(l) = &mut state.loaded {
             if !l.project.scenes().is_empty() {
-                let p = l.project.frozen();
-                *l = Loaded { cut: p.film(), project: Arc::new(p) };
+                *l = Loaded::new(l.project.frozen());
             }
         }
         Linked { id: new_id(), name: self.name.clone(), path: self.path.clone(), state: state.into(), busy: ().into() }
@@ -218,9 +239,9 @@ impl Linked {
         // Its film may have to make room for them.
         let mut p = (*project).clone();
         if inside && p.follow_shots() {
-            let loaded = Loaded { cut: p.film(), project: Arc::new(p) };
+            let loaded = Loaded::new(p);
             let mut s = self.state();
-            (s.extent, s.loaded) = (Extent::of(&loaded.project, &loaded.cut), Some(loaded));
+            (s.extent, s.loaded) = (Extent::of(&loaded), Some(loaded));
             drop(s);
             CHANGES.fetch_add(1, Relaxed);
         }
@@ -289,9 +310,9 @@ impl Linked {
             keep(&mut p, &old.project, &same);
         }
         p.follow_shots();
-        let loaded = Loaded { cut: p.film(), project: Arc::new(p) };
+        let loaded = Loaded::new(p);
         let mut s = self.state();
-        s.extent = Extent::of(&loaded.project, &loaded.cut);
+        s.extent = Extent::of(&loaded);
         (s.loaded, s.version, s.files) = (Some(loaded), version, files);
         (s.trouble, s.again) = (None, None);
         drop(s);
@@ -409,14 +430,31 @@ impl Project {
     pub fn scenes(&self) -> Vec<&Arc<Linked>> {
         let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
         let mut out: Vec<&Arc<Linked>> = Vec::new();
-        for s in film.chain(&self.media) {
-            if let Source::Linked(l) = s {
-                if out.iter().all(|o| o.id != l.id) {
-                    out.push(l);
-                }
+        for l in film.chain(&self.media).filter_map(Source::scene) {
+            if out.iter().all(|o| o.id != l.id) {
+                out.push(l);
             }
         }
         out
+    }
+
+    /// The part of [`Project::replace_media`] that is about scenes that were
+    /// broken up.
+    pub(super) fn replace_scene(&mut self, old: &Arc<Linked>, new: &Arc<Linked>) {
+        let of = |s: &Source| matches!(s, Source::Part(p) if p.scene.id == old.id);
+        for n in self.notes.iter_mut().filter(|n| n.is_about(old)) {
+            Arc::make_mut(n).scene = Some(new.clone());
+        }
+        let uses = |c: &Cut| c.apart(old.id).is_some() || c.strips().any(|(_, s)| of(&s.source));
+        for cut in self.cuts.iter_mut().filter(|c| uses(c)) {
+            let cut = Arc::make_mut(cut);
+            for s in cut.tracks_mut().flat_map(|t| &mut t.strips).filter(|s| of(&s.source)) {
+                let Source::Part(p) = &s.source else { continue };
+                let part = Part::new(new.clone(), p.which.clone());
+                Arc::make_mut(s).source = Source::Part(Arc::new(part));
+            }
+            cut.apart.iter_mut().filter(|a| a.scene.id == old.id).for_each(|a| a.scene = new.clone());
+        }
     }
 
     /// All of them as far as they were read, with those inside of them.
@@ -480,7 +518,7 @@ impl Project {
     /// not what is in their files now: which one, and why.
     pub fn scenes_in_trouble(&self) -> Vec<(Arc<Linked>, String)> {
         let film = self.film();
-        let shown = |l: &Arc<Linked>| film.strips().any(|(_, s)| s.source == Source::Linked(l.clone()));
+        let shown = |l: &Arc<Linked>| film.strips().any(|(_, s)| s.source.scene().is_some_and(|o| o.id == l.id));
         let mut out = Vec::new();
         for l in self.scenes().into_iter().filter(|l| shown(l)) {
             out.extend(l.trouble().map(|e| (l.clone(), e)));
@@ -491,7 +529,7 @@ impl Project {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::doc::{Instance, Layer, Shot};
     use crate::film::{final_px, movie::Progress, Moment, Movie, Place, Strip, Trim};
@@ -500,15 +538,15 @@ mod tests {
     use crate::{IRect, Image};
 
     /// A folder that goes away at the end, with the copies of what is in it.
-    struct Folder(PathBuf);
+    pub struct Folder(PathBuf);
 
     impl Folder {
-        fn new(name: &str) -> Folder {
+        pub fn new(name: &str) -> Folder {
             let dir = std::env::temp_dir().join(format!("anima-linked-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Folder(dir)
         }
-        fn at(&self, name: &str) -> PathBuf {
+        pub fn at(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
     }
@@ -522,17 +560,17 @@ mod tests {
         }
     }
 
-    const W: u32 = 64;
-    const H: u32 = 32;
+    pub const W: u32 = 64;
+    pub const H: u32 = 32;
 
     /// A drawing that is different for each `n` and not the same everywhere.
-    fn drawing(n: u32) -> Instance {
+    pub fn drawing(n: u32) -> Instance {
         let r = IRect::new(4, 4, 40, 28);
         let px: Vec<Px> = (0..r.area()).map(|i| [(i % 200) as u8, n as u8 * 5, 7, 255]).collect();
         Instance::new(Arc::new(Image::from_pixels(r, &px)), 1)
     }
 
-    fn shot(name: &str, first: u32, len: u32) -> Arc<Shot> {
+    pub fn shot(name: &str, first: u32, len: u32) -> Arc<Shot> {
         let mut s = Shot::new(name);
         let list = (0..len).map(|i| drawing(first + i)).collect();
         s.layers = vec![Arc::new(Layer::with_instances("L", 0, list))];
@@ -540,25 +578,25 @@ mod tests {
     }
 
     /// A scene with two shots of these lengths, all frames of it different.
-    fn scene(a: u32, b: u32) -> Project {
+    pub fn scene(a: u32, b: u32) -> Project {
         let mut p = Project::new("scene", W, H, 24.0);
         p.shots = vec![shot("a", 0, a), shot("b", a, b)];
         p
     }
 
-    fn save(p: &Project, path: &Path) {
+    pub fn save(p: &Project, path: &Path) {
         // Files may keep the time only roughly.
         std::thread::sleep(Duration::from_millis(12));
         file::save(p, path).unwrap();
     }
 
-    fn link(p: &mut Project, path: &Path) -> Arc<Linked> {
+    pub fn link(p: &mut Project, path: &Path) -> Arc<Linked> {
         let Source::Linked(l) = p.add_media(Source::read(path).unwrap()) else { panic!("it is a project") };
         l
     }
 
     /// A film with nothing but these in a row.
-    fn film(sources: &[&Arc<Linked>]) -> Project {
+    pub fn film(sources: &[&Arc<Linked>]) -> Project {
         let mut p = Project::new("film", W, H, 24.0);
         let mut cut = Cut::new("Edit 1");
         for l in sources {
@@ -569,11 +607,11 @@ mod tests {
         p
     }
 
-    fn lengths(p: &Project) -> Vec<(u32, u32)> {
+    pub fn lengths(p: &Project) -> Vec<(u32, u32)> {
         p.film().strips().map(|(_, s)| (s.start, s.len)).collect()
     }
 
-    fn px(p: &Project, frame: u32) -> Vec<Px> {
+    pub fn px(p: &Project, frame: u32) -> Vec<Px> {
         final_px(p, &p.film(), frame, true)
     }
 

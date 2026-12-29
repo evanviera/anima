@@ -38,6 +38,14 @@ pub fn new_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A number that nothing else has in any project, not even one of somebody
+/// else. It is kept in files. Never 0.
+pub fn new_key() -> u64 {
+    // Its keys are random, and different each time.
+    use std::hash::BuildHasher;
+    std::hash::RandomState::new().hash_one((std::process::id(), new_id())).max(1)
+}
+
 /// What a layer shows before its first / after its last drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Behavior {
@@ -511,6 +519,9 @@ fn relink(l: &mut Layer, ids: &HashMap<u64, u64>) {
 #[derive(Clone, Debug)]
 pub struct Shot {
     pub id: u64,
+    /// What it is known by in other projects that show it, whatever happens to
+    /// its name and its place. See [`new_key`].
+    pub key: u64,
     pub name: String,
     /// Bottom to top, with at least one paint layer. A folder comes right
     /// after (above) its contents.
@@ -531,6 +542,7 @@ impl Shot {
         let layers = vec![Arc::new(Layer::new("Layer 1"))];
         Shot {
             id: new_id(),
+            key: new_key(),
             name: name.into(),
             layers,
             marks: None,
@@ -543,7 +555,8 @@ impl Shot {
 
     pub fn duplicate(&self) -> Shot {
         let layers = duplicate_layers(&self.layers).into_iter().map(Arc::new).collect();
-        Shot { id: new_id(), layers, sounds: self.sounds.iter().map(Sound::copy).collect(), ..self.clone() }
+        let sounds = self.sounds.iter().map(Sound::copy).collect();
+        Shot { id: new_id(), key: new_key(), layers, sounds, ..self.clone() }
     }
 
     /// Frames from 0 to the end of the longest layer, or to a later mark out.
@@ -964,6 +977,7 @@ impl Shot {
         camera.shift(-(frame as i32));
         let mut tail = Shot {
             id: new_id(),
+            key: new_key(),
             name: self.name.clone(),
             layers: b,
             marks: None,
@@ -1001,6 +1015,10 @@ pub struct Project {
     pub cut: usize,
     /// Files that were imported for the film.
     pub media: Vec<crate::film::Source>,
+    /// What there is to say about shots, those of scenes included.
+    pub notes: Vec<Arc<crate::film::Note>>,
+    /// What was said to letters from films that show this project.
+    pub answers: Vec<crate::film::Answer>,
 }
 
 /// Longest side of the largest sheet that can be shown.
@@ -1044,6 +1062,8 @@ impl Project {
             cuts: Vec::new(),
             cut: 0,
             media: Vec::new(),
+            notes: Vec::new(),
+            answers: Vec::new(),
         }
     }
 

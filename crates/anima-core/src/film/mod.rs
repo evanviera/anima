@@ -10,8 +10,11 @@
 
 mod edit;
 pub mod fonts;
+pub mod letter;
 pub mod linked;
 pub mod movie;
+pub mod note;
+mod part;
 mod picture;
 #[cfg(test)]
 mod tests;
@@ -19,8 +22,12 @@ mod title;
 pub mod xml;
 
 pub use edit::{Edge, Trim};
-pub use linked::{Extent, Linked};
+pub use letter::{Answer, Draft, Letter, Take};
+pub use linked::{Extent, Linked, Loaded};
 pub use movie::Movie;
+pub use note::{Note, Pin, Stroke};
+pub(crate) use part::key_of;
+pub use part::{Apart, Part, Piece, Which};
 pub use picture::{final_px, Moment};
 pub use title::{Align, Title};
 
@@ -44,6 +51,8 @@ pub enum Source {
     Movie(Arc<Movie>),
     /// The film of another project.
     Linked(Arc<Linked>),
+    /// One clip of that.
+    Part(Arc<Part>),
     Title(Arc<Title>),
 }
 
@@ -55,6 +64,7 @@ impl PartialEq for Source {
             (Source::Picture(a), Source::Picture(b)) => a.id == b.id,
             (Source::Movie(a), Source::Movie(b)) => a.id == b.id,
             (Source::Linked(a), Source::Linked(b)) => a.id == b.id,
+            (Source::Part(a), Source::Part(b)) => a == b,
             (Source::Title(a), Source::Title(b)) => a == b,
             _ => false,
         }
@@ -62,6 +72,15 @@ impl PartialEq for Source {
 }
 
 impl Source {
+    /// The project that this is in, if it is not this one.
+    pub fn scene(&self) -> Option<&Arc<Linked>> {
+        match self {
+            Source::Linked(l) => Some(l),
+            Source::Part(p) => Some(&p.scene),
+            _ => None,
+        }
+    }
+
     /// Reads a movie, a sound, a picture or a project.
     pub fn read(path: &std::path::Path) -> Result<Source, String> {
         let ending = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -173,24 +192,31 @@ impl Strip {
                 let (from, len) = l.extent().span(p.fps);
                 return Strip { from, whole: true, ..Strip::new(source.clone(), 0, len) };
             }
+            Source::Part(o) => match o.scene.extent().part(&o.which, p.fps) {
+                Some((from, len, speed)) => {
+                    return Strip { from, speed, whole: true, ..Strip::new(source.clone(), 0, len) };
+                }
+                None => still_len(p.fps),
+            },
             Source::Picture(_) | Source::Title(_) => still_len(p.fps),
         };
         Strip::new(source.clone(), 0, len)
     }
 
     /// The part of its source that a strip has as long as it is whole: from
-    /// where on, and how long.
-    pub fn whole_of(&self, p: &Project) -> Option<(f64, u32)> {
+    /// where on, how long, and how fast.
+    pub fn whole_of(&self, p: &Project) -> Option<(f64, u32, f64)> {
         match &self.source {
-            Source::Shot(id) => p.shot_by_id(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start)),
-            Source::Linked(l) => Some(l.extent().span(p.fps)),
+            Source::Shot(id) => p.shot_by_id(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start, 1.0)),
+            Source::Linked(l) => Some(l.extent().span(p.fps)).map(|(from, len)| (from, len, 1.0)),
+            Source::Part(o) => o.scene.extent().part(&o.which, p.fps),
             _ => None,
         }
     }
 
     /// There is something that it can stand for as a whole.
     pub fn can_be_whole(&self) -> bool {
-        matches!(self.source, Source::Shot(_) | Source::Linked(_))
+        matches!(self.source, Source::Shot(_) | Source::Linked(_) | Source::Part(_))
     }
 
     /// Sets the speed of a strip that is not on a track yet. The part of the
@@ -270,6 +296,7 @@ impl Strip {
             }
             Source::Movie(m) => Some(0.0..m.frames(p.fps) as f64),
             Source::Linked(l) => Some(0.0..l.extent().frames(p.fps)),
+            Source::Part(o) => Some(0.0..o.available()? / o.scene.extent().rate(p.fps)),
             Source::Picture(_) | Source::Title(_) => None,
         }
     }
@@ -302,6 +329,7 @@ impl Strip {
             Source::Picture(f) => &f.name,
             Source::Movie(m) => &m.name,
             Source::Linked(l) => &l.name,
+            Source::Part(o) => &o.label,
             Source::Title(t) => t.first_line(),
         }
     }
@@ -402,6 +430,8 @@ pub struct Cut {
     pub markers: Vec<Marker>,
     /// First and last frame that are played and exported, if not everything.
     pub marks: Option<(u32, u32)>,
+    /// Scenes that were broken up.
+    pub apart: Vec<Apart>,
 }
 
 /// What a clip shows of its shot, in frames of the shot.
@@ -423,6 +453,7 @@ impl Cut {
             audio: vec![Track::new("A1")],
             markers: Vec::new(),
             marks: None,
+            apart: Vec::new(),
         }
     }
 
@@ -650,7 +681,10 @@ impl Project {
     /// Brings strips that stand for whole shots and scenes up to date with
     /// them. What comes after them moves along. True if anything had to change.
     pub fn follow_shots(&mut self) -> bool {
-        let fits = |s: &Strip| !s.whole || s.whole_of(self).is_none_or(|w| w == (s.from, s.len));
+        let fits = |s: &Strip| {
+            let lasts = || s.whole_of(self).is_none_or(|w| w == (s.from, s.len, s.speed));
+            !s.is_renamed() && if s.whole { lasts() } else { !s.agrees(self) }
+        };
         let late: Vec<bool> = self.cuts.iter().map(|c| !c.strips().all(|(_, s)| fits(s))).collect();
         for (i, _) in late.iter().enumerate().filter(|l| *l.1) {
             let mut cut = (*self.cuts[i]).clone();
@@ -665,7 +699,7 @@ impl Project {
     /// was read again takes the place of the old one everywhere, as its file has.
     pub fn add_media(&mut self, source: Source) -> Source {
         let source = match source {
-            Source::Shot(_) | Source::Title(_) => return source,
+            Source::Shot(_) | Source::Title(_) | Source::Part(_) => return source,
             Source::Sound(s) => Source::Sound(self.known_clip(s)),
             Source::Picture(f) => {
                 let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
@@ -747,6 +781,9 @@ impl Project {
                     Arc::make_mut(s).source = new.clone();
                 }
             }
+        }
+        if let (Source::Linked(a), Source::Linked(b)) = (old, new) {
+            self.replace_scene(a, b);
         }
         self.media.iter_mut().filter(|m| *m == old).for_each(|m| *m = new.clone());
         let mut seen = false;

@@ -82,6 +82,11 @@ pub enum Do {
     AddAudio,
     Version,
     Send,
+    BreakUp,
+    Together,
+    AddNew,
+    Note,
+    Tell,
     Snap,
     Linked,
     ZoomIn,
@@ -215,10 +220,19 @@ impl App {
             Do::Insert | Do::Overwrite | Do::Append => self.film.source.is_some() || !self.film.bin.picked.is_empty(),
             Do::PrevMarker | Do::NextMarker => !cut.markers.is_empty(),
             Do::AddMissing => !self.missing_shots().is_empty(),
-            Do::Send => !cut.is_empty(),
+            Do::Send | Do::Note => !cut.is_empty(),
+            Do::BreakUp => self.scenes_among(|s| matches!(s, Source::Linked(l) if !l.extent().pieces.is_empty())),
+            Do::Together => self.scenes_among(|s| matches!(s, Source::Part(_))),
+            Do::AddNew => self.talks().list.iter().any(|t| !t.new.is_empty()),
+            Do::Tell => !self.project.scenes().is_empty(),
             Do::PasteInsert => self.film.can_paste(),
             _ => true,
         }
+    }
+
+    fn scenes_among(&self, f: impl Fn(&Source) -> bool) -> bool {
+        let cut = self.cut();
+        self.subjects().iter().filter_map(|id| cut.strip(*id)).any(|s| f(&s.source))
     }
 
     fn linked_selection(&self) -> bool {
@@ -231,7 +245,7 @@ impl App {
         match &s.source {
             Source::Shot(id) => self.project.shot_by_id(*id).is_some_and(|s| !s.sounds.is_empty()),
             Source::Movie(m) => m.sound.is_some(),
-            Source::Linked(l) => self.scene_mix(l).is_some_and(|m| !m.is_empty()),
+            Source::Linked(_) | Source::Part(_) => self.scene_mix(&s.source).is_some_and(|m| !m.is_empty()),
             Source::Sound(_) => true,
             _ => false,
         }
@@ -603,6 +617,11 @@ impl App {
                 self.toast(format!("This is “{name}” now. The other one stays as it was"));
             }
             Do::Send => self.send_film(),
+            Do::BreakUp => self.break_up(),
+            Do::Together => self.put_together(),
+            Do::AddNew => self.add_new_parts(None),
+            Do::Note => self.write_note(),
+            Do::Tell => self.tell_scenes(),
             Do::Snap => self.prefs.film.snap = !self.prefs.film.snap,
             Do::Linked => self.prefs.film.linked = !self.prefs.film.linked,
             Do::ZoomIn => self.film.view.zoom_by(1.4, self.film.frame),

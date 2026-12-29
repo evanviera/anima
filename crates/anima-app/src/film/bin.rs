@@ -243,7 +243,12 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
         match super::scenes::trouble(l) {
             Some(why) => badge(why, theme::DANGER, true),
             None if l.is_waiting() => badge("loading", theme::ACCENT, true),
-            None => {}
+            None if new => {}
+            None => {
+                if let Some((text, color)) = app.badge_of(l) {
+                    badge(&text, color, true);
+                }
+            }
         }
     }
     let name = Rect::from_min_max(pos2(r.left(), picture.bottom()), r.max);

@@ -1556,6 +1556,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Rect {
         job.prefetch = app.upcoming();
     }
     painter.add(egui_wgpu::Callback::new_paint_callback(rect, CanvasCallback { job, film, view, finished }));
+    if !shown {
+        crate::film::notes::over_canvas(app, ui, rect, &m);
+    }
     overlays(app, ui, &painter, &m, &response, keys);
     status(app, ui, rect, shown);
     paint_corner_buttons(app, ui, rect);

@@ -429,7 +429,7 @@ fn color_of(s: &Strip, video: bool) -> Color32 {
         (_, _) if !video => SOUND,
         (Source::Shot(_), _) => SHOT,
         (Source::Movie(_), _) => MOVIE,
-        (Source::Linked(_), _) => SCENE,
+        (Source::Linked(_) | Source::Part(_), _) => SCENE,
         (Source::Picture(_), _) => PICTURE,
         (Source::Title(_), _) => TITLE,
         (Source::Sound(_), _) => SOUND,
@@ -575,7 +575,7 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
     let have = s.available(project);
 
     let time = |x: f32| s.position((x / g.cell) as f64) / fps;
-    let mix = if let Source::Linked(l) = &s.source { app.scene_mix(l) } else { None };
+    let mix = app.scene_mix(&s.source);
     let loud = |a: f64, b: f64| {
         let (a, b) = (a.min(b).max(0.0), a.max(b));
         match &mix {
@@ -728,6 +728,13 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
     }
     let (w, line) = if selected { (2.0, theme::ACCENT) } else { (1.0, theme::LINE) };
     p.rect_stroke(r, 3.0, Stroke::new(w, line), StrokeKind::Inside);
+    for f in app.talks().flags.iter().filter(|f| f.strip == s.id) {
+        super::notes::flag(
+            &p,
+            pos2(g.x(f.frame as f64) + (g.cell / 2.0).min(5.0), r.top() + NAME),
+            (r.height() - NAME).min(18.0),
+        );
+    }
 }
 
 /// How an edge is shown that is selected or under the pointer.

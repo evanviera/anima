@@ -483,9 +483,32 @@ If each scene of your film is a project of its own, make one more project for th
 - **Nothing is copied into the film.** It only remembers where the scenes are, so it stays small and opens fast.
 - **When somebody saves a scene, the film shows it** within a few seconds. A clip that was never trimmed gets longer or shorter with its scene, and what comes after moves along. Undo does not bring back an old version of a scene.
 - **The film never changes the file of a scene.** You can cut, trim, punch in, dissolve and set the volume as with any other clip. To work on a scene itself, right-click it and choose *Open the scene itself…*.
-- **A scene is one clip,** with the pictures and sounds of its own edit. If its film has an in and an out, the clip begins and ends there. Lines show where its shots change.
+- **A scene is one clip** at first, with the pictures and sounds of its own edit. If its film has an in and an out, the clip begins and ends there. Lines show where its shots change.
 - **Scenes with another size or frame rate** are fitted in. Anima tells you when you import one.
 - **Scenes can have scenes in them,** for a reel of its own for example.
+
+#### Working on the shots of a scene
+
+*Clip › Break up into its shots* (`Ctrl+B`) turns a scene in the film into one clip for each of its shots. Now you can trim them, move them, leave some out or put another scene in between. The clips still show the scene: what is drawn there shows up here.
+
+- **When the scene changes, the clips follow.** Those you never trimmed get longer or shorter with their shots. Those you did trim stay as they are.
+- **New shots in the scene** are not put into your cut without asking. The scene says *1 new shot*, and *Add* puts it where it is in the scene.
+- *Clip › Put back as one clip* makes one clip of it again, cut the way the scene is.
+
+#### Notes
+
+*Clip › Note about this shot…* (`Shift+N`) lets you write what should be different, and draw on the picture to show it. The picture itself is locked, so nobody draws on a scene by accident. A note stays with its drawing, wherever the shot goes, and is in no export.
+
+It works in any project: notes about its own shots are seen over the canvas while you draw, until you tick them off. *View › Notes…* lists them.
+
+#### Sending it back to the scenes
+
+*File › Send to the scenes…* tells the people who draw the scenes what you did: which shots are longer, shorter, moved or left out, and your notes. For every scene you see what will be sent, and you can add a few words.
+
+- **The scene itself is not touched.** What you send is a small file next to it, `SC010 from Feature.animacut`. Sending again replaces it.
+- **Who draws the scene decides.** When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before stays, all drawings stay, and it is one step to undo. *Ask something…* sends a question back.
+- **You see the answer** in the film, as soon as they have saved the scene: *Taken*, or what they want to know.
+- Both can go on working meanwhile. If the scene has changed since you sent the cut, what is new there stays in.
 
 This works well in a shared folder such as Google Drive. The film plays from its own copy of each scene, so nobody is kept from saving, and it goes on when you are offline. A scene that is only half synced is not taken: the last good version stays until the new one is complete. The copies are in the settings folder and take as much room as the scenes themselves; those that were not needed for 45 days are deleted.
 

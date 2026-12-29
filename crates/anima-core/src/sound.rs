@@ -328,7 +328,43 @@ pub struct Mix {
     parts: Vec<Part>,
 }
 
+/// How the film of a scene runs in ours: second `x` of ours is second
+/// `begin + (x - at) * speed` of the scene.
+struct Inner {
+    at: f64,
+    begin: f64,
+    speed: f64,
+}
+
+impl Inner {
+    fn when(&self, t: f64) -> f64 {
+        self.at + (t - self.begin) / self.speed
+    }
+}
+
 impl Mix {
+    /// Adds what is heard in a scene during some seconds of our film.
+    fn add_inner(&mut self, scene: Mix, inner: &Inner, seconds: Range<f64>, gain: f32, curve: &Option<Curve>) {
+        let (when, speed) = (|t| inner.when(t), inner.speed);
+        for part in scene.parts {
+            let ends = [when(part.from), when(part.to)];
+            let turned = |c: Curve| Curve { from: when(c.from), rate: c.rate * speed, points: c.points };
+            let part = Part {
+                at: inner.at,
+                begin: part.begin + (inner.begin - part.at) * part.speed,
+                speed: part.speed * speed,
+                from: ends[0].min(ends[1]).max(seconds.start),
+                to: ends[0].max(ends[1]).min(seconds.end),
+                gain: part.gain * gain,
+                curves: part.curves.into_iter().map(turned).chain(curve.clone()).collect(),
+                clip: part.clip,
+            };
+            if part.gain > 0.0 && part.from < part.to {
+                self.parts.push(part);
+            }
+        }
+    }
+
     fn add(&mut self, sounds: &[Sound], fps: f64, offset: i64, from: f64, to: f64) {
         for s in sounds.iter().filter(|s| !s.muted && s.volume > 0.0) {
             let at = (s.start + offset) as f64 / fps;
@@ -371,26 +407,22 @@ impl Mix {
             }
             Source::Linked(l) => {
                 let Some(l) = l.loaded() else { return };
-                // Second `x` of the film is second `begin + (x - at) * speed` of
-                // the scene.
-                let (at, begin, speed) = (s.start as f64 / fps, s.from / fps, s.speed);
-                let when = |t: f64| at + (t - begin) / speed;
-                let (from, to) = (from as f64 / fps, to as f64 / fps);
-                for part in Mix::film(&l.project, &l.cut).parts {
-                    let ends = [when(part.from), when(part.to)];
-                    let turned = |c: Curve| Curve { from: when(c.from), rate: c.rate * speed, points: c.points };
-                    let part = Part {
-                        at,
-                        begin: part.begin + (begin - part.at) * part.speed,
-                        speed: part.speed * speed,
-                        from: ends[0].min(ends[1]).max(from),
-                        to: ends[0].max(ends[1]).min(to),
-                        gain: part.gain * gain,
-                        curves: part.curves.into_iter().map(turned).chain(curve.clone()).collect(),
-                        clip: part.clip,
-                    };
-                    if part.gain > 0.0 && part.from < part.to {
-                        self.parts.push(part);
+                let inner = Inner { at: s.start as f64 / fps, begin: s.from / fps, speed: s.speed };
+                self.add_inner(Mix::film(&l.project, &l.cut), &inner, from as f64 / fps..to as f64 / fps, gain, &curve);
+            }
+            Source::Part(o) => {
+                let Some(l) = o.scene.loaded() else { return };
+                let (at, seconds) = (s.start as f64 / fps, from as f64 / fps..to as f64 / fps);
+                // The film of the scene as long as it shows this clip, and only
+                // the clip where the scene leaves out what is seen here.
+                let own = s.from * l.project.fps.max(1.0) as f64 / fps;
+                for r in o.heard(&l, own, s.speed) {
+                    let inner = Inner { at, begin: r.begin, speed: r.speed };
+                    let ends = [inner.when(r.heard.start), inner.when(r.heard.end)];
+                    let start = ends[0].min(ends[1]).max(seconds.start);
+                    let end = ends[0].max(ends[1]).min(seconds.end);
+                    if start < end {
+                        self.add_inner(Mix::film(&l.project, &r.cut), &inner, start..end, gain, &curve);
                     }
                 }
             }
