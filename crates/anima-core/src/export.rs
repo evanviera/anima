@@ -76,16 +76,18 @@ pub(crate) struct Movies<'a>(pub &'a Project);
 impl Drop for Movies<'_> {
     fn drop(&mut self) {
         self.0.movies().iter().for_each(|m| m.close());
+        self.0.loaded_scenes().iter().for_each(|l| l.project.movies().iter().for_each(|m| m.close()));
     }
 }
 
 /// How many frames to work out side by side. Looks need a lot of memory for
 /// each of them, and use all processors for one frame anyway.
 pub(crate) fn at_once(p: &Project, range: Range, most: usize) -> usize {
-    let plain = p.shots.iter().all(|s| comp::is_plain(p, s));
+    let mut plain = p.shots.iter().all(|s| comp::is_plain(p, s));
     if plain && range != Range::Film {
         return most;
     }
+    plain &= p.loaded_scenes().iter().all(|l| l.project.shots.iter().all(|s| comp::is_plain(&l.project, s)));
     let frame = p.width as usize * p.height as usize * 16;
     most.min(((1usize << 30) / (frame * if plain { 4 } else { 8 })).clamp(1, 8))
 }
@@ -387,7 +389,7 @@ pub fn import_sequence(paths: &[PathBuf], canvas: IRect, sheet: IRect, start: u3
 }
 
 /// Sort key that puts `a2` before `a10`.
-fn natural_key(s: &str) -> Vec<(u64, String)> {
+pub fn natural_key(s: &str) -> Vec<(u64, String)> {
     let mut out = Vec::new();
     let mut chars = s.chars().peekable();
     while chars.peek().is_some() {

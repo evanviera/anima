@@ -491,6 +491,8 @@ impl App {
     }
 
     fn after_step(&mut self, before: anima_core::IRect) {
+        // A scene may have another length than it had then.
+        self.follow_scenes();
         self.after_change();
         if before != self.project.canvas() {
             // The project has another size again.
@@ -1440,6 +1442,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // Neither has to wait until somebody looks at the window again.
         self.finish_jobs(ctx);
+        self.watch_scenes();
         self.serve_ai(ctx);
         #[cfg(target_os = "macos")]
         if crate::quit::asked() {

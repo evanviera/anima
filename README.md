@@ -437,7 +437,7 @@ The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` dupl
 
 **Node groups** make one node out of several. Select them and press `Ctrl+G`; `Tab` goes in and out. Each shot that uses the group can set its values in its own way, while a change inside goes to all of them. A group can be kept for all your projects. `Ctrl+Alt+G` takes it apart.
 
-**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies in the edit are left as they are. *Look › Save for all projects* puts any look among the presets.
+**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are. *Look › Save for all projects* puts any look among the presets.
 
 **The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
 
@@ -472,9 +472,26 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Punch in:** take the tool and draw a frame on the picture. The clip zooms to it; with a frame for the start and one for the end it becomes a slow push. This belongs to the clip and leaves the camera of the shot alone.
 
-**Movies and sounds** stay where they are on your disk. Movies need [ffmpeg](https://ffmpeg.org). Stills and voice recordings are stored in the project.
+**Movies, sounds and other projects** stay where they are on your disk. Movies need [ffmpeg](https://ffmpeg.org). Stills and voice recordings are stored in the project.
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
+
+### A film of many projects
+
+If each scene of your film is a project of its own, make one more project for the film and link the scenes to it. In *Edit*, choose *Import…* and take as many `.anima` files as you like, or drop them on the window. They are under *Scenes* on the left; *Add new* puts all of them into the film, by name.
+
+- **Nothing is copied into the film.** It only remembers where the scenes are, so it stays small and opens fast.
+- **When somebody saves a scene, the film shows it** within a few seconds. A clip that was never trimmed gets longer or shorter with its scene, and what comes after moves along. Undo does not bring back an old version of a scene.
+- **The film never changes the file of a scene.** You can cut, trim, punch in, dissolve and set the volume as with any other clip. To work on a scene itself, right-click it and choose *Open the scene itself…*.
+- **A scene is one clip,** with the pictures and sounds of its own edit. If its film has an in and an out, the clip begins and ends there. Lines show where its shots change.
+- **Scenes with another size or frame rate** are fitted in. Anima tells you when you import one.
+- **Scenes can have scenes in them,** for a reel of its own for example.
+
+This works well in a shared folder such as Google Drive. The film plays from its own copy of each scene, so nobody is kept from saving, and it goes on when you are offline. A scene that is only half synced is not taken: the last good version stays until the new one is complete. The copies are in the settings folder and take as much room as the scenes themselves; those that were not needed for 45 days are deleted.
+
+If a scene was moved, right-click it and choose *Find the file…*; others in the same folder are found with it. When everything moves together, as on somebody else's computer, Anima finds the scenes by itself.
+
+An export first gets the newest version of every scene. If one of them cannot be shown at all, Anima says so and exports nothing, rather than a film with a hole in it.
 
 ## Resizing a project
 
@@ -495,6 +512,7 @@ Anima is made for 4K drawings on many layers. It adapts to how much memory your 
 - **Playback gets smooth after the first round.** Finished frames stay on the graphics card until something in them changes. Heavy shots can be slower the first time through.
 - **Files are small.** Drawings are packed more tightly in a saved project, without any loss, and what looks the same is only stored once.
 - **Autosave only writes what is new**, so it does not get slower as the project grows.
+- **A long film can be many projects:** see [A film of many projects](#a-film-of-many-projects). Of a scene that is linked, only the drawings that are on screen are read.
 - **Layers that cannot be seen cost nothing:** hidden ones, and those covered by solid paint.
 
 To save memory, set the canvas no larger than you need, and close other programs that use the graphics card.

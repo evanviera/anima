@@ -198,6 +198,11 @@ fn threads() -> usize {
 }
 
 impl Monitor {
+    /// The same frames may look different now.
+    pub fn forget(&mut self) {
+        self.stamps.clear();
+    }
+
     /// Takes what the workers have finished.
     pub fn begin(&mut self, ctx: &egui::Context) {
         self.wants.clear();
@@ -665,17 +670,20 @@ fn paint_picture(ui: &Ui, r: Rect, picture: Option<egui::TextureId>) {
     }
 }
 
-/// Says so if a movie is not ready to be shown yet.
+/// Says so if a movie or a scene is not ready to be shown yet.
 fn waiting(ui: &Ui, r: Rect, project: &Project, cut: &Cut, frame: u32) {
     let seen = cut.active(true).filter_map(|t| t.at(frame));
-    let list = seen.filter_map(|s| match &s.source {
-        Source::Movie(m) => Some((m, m.progress())),
-        _ => None,
-    });
-    let say = list.filter_map(|(m, p)| match p {
-        Progress::Failed => Some(format!("“{}” cannot be read", m.name)),
-        Progress::Working(k) if Moment::new(project, cut, frame).waits() => {
-            Some(format!("Preparing “{}”: {:.0} %", m.name, k * 100.0))
+    let say = seen.filter_map(|s| match &s.source {
+        Source::Movie(m) => match m.progress() {
+            Progress::Failed => Some(format!("“{}” cannot be read", m.name)),
+            Progress::Working(k) if Moment::new(project, cut, frame).waits() => {
+                Some(format!("Preparing “{}”: {:.0} %", m.name, k * 100.0))
+            }
+            _ => None,
+        },
+        Source::Linked(l) if l.is_waiting() => Some(format!("Loading “{}”", l.name)),
+        Source::Linked(l) if l.loaded().is_none() => {
+            Some(format!("“{}” cannot be shown: {}", l.name, l.trouble().unwrap_or_default()))
         }
         _ => None,
     });
@@ -720,7 +728,9 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     paint_picture(ui, r, picture);
     waiting(ui, r, &project, &cut, frame);
     if cut.is_empty() {
-        text(ui, r.center(), Align2::CENTER_CENTER, "Drag shots from the left into the timeline", 14.0, theme::DIM);
+        let what = if project.scenes().is_empty() { "shots" } else { "scenes" };
+        let hint = format!("Drag {what} from the left into the timeline");
+        text(ui, r.center(), Align2::CENTER_CENTER, hint, 14.0, theme::DIM);
         return;
     }
 
@@ -777,6 +787,10 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     if b.double_clicked() {
         match b.interact_pointer_pos().and_then(under) {
             Some((_, s)) if matches!(s.source, Source::Shot(_)) => app.draw_on(s.id, None),
+            Some((_, s)) if matches!(s.source, Source::Linked(_)) => {
+                let n = s.source_frame(frame as i64 - s.start as i64).max(0) as u32;
+                app.open_source(s.source.clone(), n);
+            }
             Some((_, s)) => app.film.inspector.type_title = is_title(s),
             None => {}
         }

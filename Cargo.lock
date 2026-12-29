@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "anima-app"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anima-core",
  "base64",
@@ -120,6 +120,7 @@ dependencies = [
  "raw-window-handle",
  "rayon",
  "rfd",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2",
@@ -130,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "anima-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64",
  "epaint_default_fonts",

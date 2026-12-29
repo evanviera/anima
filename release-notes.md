@@ -1,5 +1,19 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
+**A film can be made of many projects.** If every scene is an `.anima` file of its own, make one more project for the film, switch to *Edit* and import the scenes there. They are only linked: nothing is copied into the film, and when somebody saves a scene, the film shows the new version a few seconds later.
+
+- *Add new* on the left puts all scenes into the film, by name. Each is one clip with its pictures and sounds, which you cut, trim, punch in and mix like any other clip.
+- A clip that was never trimmed gets longer or shorter with its scene, and what comes after moves along.
+- The film never changes the file of a scene. To work on one, right-click it and choose *Open the scene itself…*.
+- Made for shared folders such as Google Drive: the film plays from its own copy of each scene, also when you are offline, and waits until a new version has arrived completely.
+- An export gets the newest version of every scene first.
+- Dropping an `.anima` file on the window in *Edit* links it now. In *Animate* it is opened, as before.
+- Projects with linked scenes cannot be opened by older versions. All others can still be opened by 0.11 and 0.12.
+
+**No more faint line around drawings** on coloured paper. It was there in previews, and in exports of shots with a camera move.
+
+## If you come from 0.11
+
 **Blend** is a new mode for the brush, the pencil, the line and the lasso fill (`F9`; `F2` goes back to normal painting). Press down on one colour of your picture and lift the pen on another one, and the stroke is a clean gradient between the two.
 
 - All of the stroke changes while you draw. What lies between the two colours does not count and is painted over.

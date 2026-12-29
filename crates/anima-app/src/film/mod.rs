@@ -9,6 +9,7 @@ mod drag;
 mod inspector;
 mod monitor;
 mod record;
+mod scenes;
 mod stills;
 mod timeline;
 
@@ -17,6 +18,7 @@ pub use timeline::{peak, wave_of, SOUND, WAVE};
 pub use bin::is_media;
 pub use commands::{Do, Speed};
 pub use inspector::speed_dialog;
+pub use scenes::{open_dialog as open_scene_dialog, trouble as trouble_of_scene};
 
 use crate::app::App;
 use crate::audio;
@@ -26,7 +28,7 @@ use crate::keys::Keymap;
 use crate::theme::Icon;
 use crate::{panels, prefs};
 use anima_core::export::Progress;
-use anima_core::film::{movie, Cut, Edge, Place, Source, Strip, Track, Use};
+use anima_core::film::{linked, movie, Cut, Edge, Place, Source, Strip, Track, Use};
 use anima_core::sound::Mix;
 use anima_core::Project;
 use serde::{Deserialize, Serialize};
@@ -182,6 +184,7 @@ pub struct Film {
     pub view: timeline::View,
     pub monitor: monitor::Monitor,
     pub stills: stills::Stills,
+    pub watch: scenes::Watch,
     pub inspector: inspector::State,
     /// Copied clips with their tracks.
     clip: Vec<(Place, Strip)>,
@@ -212,6 +215,7 @@ impl Default for Film {
             view: Default::default(),
             monitor: Default::default(),
             stills: Default::default(),
+            watch: Default::default(),
             inspector: Default::default(),
             clip: Vec::new(),
             cache: RefCell::new((Weak::new(), Arc::new(Cut::new("")))),
@@ -266,6 +270,7 @@ fn alone(p: &Project, source: &Source) -> Cut {
     let len = match source {
         // Also what the marks leave out.
         Source::Shot(id) => p.shot_by_id(*id).map_or(1, |s| s.len()),
+        Source::Linked(l) => l.extent().frames(p.fps).round().max(1.0) as u32,
         _ => strip.len,
     };
     let track = if matches!(source, Source::Sound(_)) { &mut cut.audio } else { &mut cut.video };
@@ -431,7 +436,10 @@ impl App {
         let seen = Some(self.film.frame).filter(|f| s.range().contains(f));
         let frame = seen.or(pointed).unwrap_or(s.start).clamp(s.start, s.end() - 1);
         let Some((_, shot, frame)) = self.shot_in(s, frame) else {
-            return self.toast("Only shots can be drawn on");
+            return self.toast(match &s.source {
+                Source::Linked(l) => format!("“{}” is a project of its own. Right-click it to open that", l.name),
+                _ => "Only shots can be drawn on".into(),
+            });
         };
         self.set_editing(false);
         self.film.drawn = Some(id);
@@ -442,11 +450,15 @@ impl App {
     /// Gets sounds and movies ready to be played.
     pub fn prepare_film(&mut self) {
         self.prepare_sounds();
-        let (cache, fps) = (movie_cache(), self.project.fps);
-        for m in self.project.movies() {
-            let ctx = self.files.ctx.clone();
-            m.prepare(fps, &cache, move || ctx.request_repaint());
-        }
+        let cache = movie_cache();
+        let prepare = |p: &Project| {
+            for m in p.movies() {
+                let ctx = self.files.ctx.clone();
+                m.prepare(p.fps, &cache, move || ctx.request_repaint());
+            }
+        };
+        prepare(&self.project);
+        self.project.loaded_scenes().iter().for_each(|l| prepare(&l.project));
     }
 
     // ---- Playing --------------------------------------------------------------
@@ -582,6 +594,11 @@ impl App {
         let of = Arc::downgrade(&self.project);
         let marks = match &source {
             Source::Shot(id) => self.project.shot_by_id(*id).and_then(|s| s.marks),
+            Source::Linked(_) => {
+                let r = Strip::all_of(&self.project, &source).used();
+                let (a, b) = (r.start.round() as u32, r.end.round() as u32);
+                Some((a, b.max(a + 1) - 1)).filter(|m| *m != (0, cut.len().max(1) - 1))
+            }
             _ => None,
         };
         let frame = frame.min(cut.len().max(1) - 1);
@@ -681,9 +698,13 @@ pub fn movie_cache() -> std::path::PathBuf {
     prefs::dir().join("movies")
 }
 
-/// Removes small copies nobody has needed for a long time.
+/// Removes copies nobody has needed for a long time.
 pub fn tidy_cache() {
-    std::thread::spawn(|| movie::tidy(&movie_cache()));
+    linked::keep_copies_in(scenes::copies());
+    std::thread::spawn(|| {
+        movie::tidy(&movie_cache());
+        linked::tidy();
+    });
 }
 
 /// All of Edit mode. Returns where messages go.
@@ -730,12 +751,16 @@ impl App {
             kind: PickKind::Folder,
             filters: Vec::new(),
             then: Box::new(move |app, mut paths| {
-                let (p, cut) = (app.project.clone(), app.cut());
-                let name = if p.cuts.len() > 1 { format!("{base} {}", cut.name) } else { base };
+                let (p, own) = (app.project.clone(), app.path.clone());
+                let name = if p.cuts.len() > 1 { format!("{base} {}", app.cut().name) } else { base };
                 let dir = paths.remove(0);
                 let progress = Arc::new(Progress::default());
                 app.files.task("Getting the film ready".into(), Some(progress.clone()), move || {
-                    let r = anima_core::film::xml::send(&p, &cut, &dir, &name, &progress);
+                    let r = p.to_export(own.as_deref()).and_then(|(p, notes)| {
+                        let mut sent = anima_core::film::xml::send(&p, &p.film(), &dir, &name, &progress)?;
+                        sent.notes.splice(0..0, notes);
+                        Ok(sent)
+                    });
                     Box::new(move |app| match r {
                         Ok(sent) => {
                             app.dialog = Some(Dialog::Notes { title: "Ready to import".into(), lines: said(sent) })

@@ -72,7 +72,9 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "add_clips",
             title: "Add clips to the film",
-            about: "Puts shots, titles, or files with sound, movies or pictures into the film. For an animatic, give \
+            about: "Puts shots, titles, or files with sound, movies or pictures into the film. The file can also be \
+                    another Anima project, such as one of the scenes of a longer film. It is only linked: the film \
+                    shows what is in that file, also after it was changed, and never changes it. For an animatic, give \
                     all shots in their order: clips without \"at\" come one after the other at the end. Clips without \
                     a track go on the lowest one that is free there, so nothing is covered. This changes the film \
                     only. To change a drawing or a shot use the other actions.",
@@ -85,10 +87,10 @@ pub fn tools() -> Vec<Tool> {
                         "properties": with(json!({
                             "shot": { "type": "string", "description": "Id or name of a shot. Give exactly one of shot, title and file" },
                             "title": title,
-                            "file": { "type": "string", "description": "Full path of a sound, movie or picture file on the user's computer" },
+                            "file": { "type": "string", "description": "Full path of a sound, movie, picture or .anima file on the user's computer" },
                             "at": { "type": "integer", "description": "Frame of the film where it begins" },
                             "track": { "type": "string", "description": "Such as V1 or A2. The next new one is made if needed" },
-                            "length": { "type": "integer", "description": "Frames. All there is of the source if left out, and then a shot's clip gets longer and shorter with the shot. Three seconds for titles and pictures" },
+                            "length": { "type": "integer", "description": "Frames. All there is of the source if left out, and then the clip of a shot or of another project gets longer and shorter with it. Three seconds for titles and pictures" },
                             "source_start": { "type": "integer", "description": "First frame of the source that is used. 1 if left out" },
                         })),
                         "additionalProperties": false,
@@ -250,6 +252,7 @@ fn clip(p: &Project, cut: &Cut, s: &Strip) -> Value {
         Source::Sound(_) => ("sound", None),
         Source::Picture(_) => ("picture", None),
         Source::Movie(_) => ("movie", None),
+        Source::Linked(_) => ("scene", None),
         Source::Title(_) => ("title", None),
     };
     let mut v =
@@ -263,6 +266,12 @@ fn clip(p: &Project, cut: &Cut, s: &Strip) -> Value {
     if let Source::Sound(c) = &s.source {
         if let (Some(path), Some(_)) = (c.path(), c.lost()) {
             v["file_not_found"] = json!(path);
+        }
+    }
+    if let Source::Linked(l) = &s.source {
+        v["file"] = json!(l.path);
+        if let Some(why) = l.trouble() {
+            v["not_up_to_date"] = json!(why);
         }
     }
     let first = s.source_frame(0);

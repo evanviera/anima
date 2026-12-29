@@ -17,7 +17,7 @@ use crate::geom::IRect;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-pub use tile::{set_raw_limit, usage, Digest, Look, Pixels, Tile, CELL, SMALL};
+pub use tile::{set_raw_limit, usage, Digest, Look, Pixels, Shelf, Tile, CELL, SMALL};
 
 /// Premultiplied RGBA.
 pub type Px = [u8; 4];
@@ -56,6 +56,11 @@ impl Default for Image {
 impl Image {
     pub fn new() -> Self {
         Self { rev: tile::next_id(), tiles: BTreeMap::new() }
+    }
+
+    /// Of tiles that are known not to be blank, without looking at them.
+    pub fn from_tiles(tiles: impl IntoIterator<Item = (TileKey, Arc<Tile>)>) -> Self {
+        Self { rev: tile::next_id(), tiles: tiles.into_iter().collect() }
     }
 
     /// Changes whenever the pixels change. Clones share it.

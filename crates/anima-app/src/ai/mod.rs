@@ -150,6 +150,9 @@ impl App {
             }
             Some(_) => {
                 let files = api::files_in(&c.tool, &args);
+                if files.iter().any(|f| self.is_own_file(std::path::Path::new(f))) {
+                    return c.answer(Answer::Now(Err("A film cannot be a scene of itself".into())));
+                }
                 if files.is_empty() {
                     let r = self.change_for_ai(&c.client, &c.tool, args, &HashMap::new());
                     return c.answer(Answer::Now(r.map(Into::into)));

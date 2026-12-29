@@ -221,6 +221,7 @@ impl Sender<'_> {
             Source::Shot(id) => format!("sound of {id}"),
             Source::Sound(c) => format!("sound {}", c.id),
             Source::Movie(m) => format!("sound of {}", m.id),
+            Source::Linked(l) => format!("sound of {}", l.id),
             _ => return None,
         };
         let (strip, from, key) = if plain && s.from >= need.0 as f64 {
