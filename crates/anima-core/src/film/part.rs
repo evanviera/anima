@@ -248,14 +248,14 @@ impl Strip {
 }
 
 impl Alone {
-    pub(super) fn of(strip: Strip, from: f64, speed: f64, looks: Looks) -> Alone {
+    pub(super) fn of(strip: Strip, from: f64, speed: f64) -> Alone {
         let strip = Strip { len: MAX_FRAME, ..strip };
-        let mut cut = Cut { audio: Vec::new(), looks, ..Cut::new("") };
+        let mut cut = Cut { audio: Vec::new(), ..Cut::new("") };
         cut.video[0].strips.push(Arc::new(strip));
         Alone { strip: None, cut: Arc::new(cut), from, speed }
     }
 
-    fn new(p: &Project, s: Option<&Strip>, looks: Looks) -> Alone {
+    fn new(p: &Project, s: Option<&Strip>) -> Alone {
         let Some(s) = s else {
             return Alone { strip: None, cut: Arc::new(Cut::new("")), from: 0.0, speed: 1.0 };
         };
@@ -267,9 +267,9 @@ impl Alone {
             all.move_start(before);
             all.start = 0;
             let (from, speed) = (all.from, all.speed);
-            return Alone { strip: Some(s.id), ..Alone::of(all, from, speed, looks) };
+            return Alone { strip: Some(s.id), ..Alone::of(all, from, speed) };
         }
-        Alone { strip: Some(s.id), ..Alone::of(all, 0.0, 1.0, looks) }
+        Alone { strip: Some(s.id), ..Alone::of(all, 0.0, 1.0) }
     }
 }
 
@@ -328,7 +328,7 @@ impl Cut {
                 _ => (before, 1.0, None),
             };
             let piece = Piece { which, at: r.start, len: r.end - r.start, from, speed, all };
-            (piece, Alone::new(p, s.map(|s| &**s), self.looks))
+            (piece, Alone::new(p, s.map(|s| &**s)))
         };
         runs.into_iter().map(piece).collect()
     }

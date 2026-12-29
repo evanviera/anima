@@ -85,6 +85,12 @@ fn picture(px: Vec<Px>, w: usize, h: usize) -> egui::ColorImage {
     egui::ColorImage::new([w, h], pixels)
 }
 
+/// The frame that stands for a shot in its small picture.
+pub fn middle(shot: &Shot) -> u32 {
+    let r = shot.range();
+    r.start + (r.end - r.start) / 2
+}
+
 impl Thumbs {
     pub fn new(ctx: egui::Context) -> Thumbs {
         let (tx, rx) = channel();
@@ -169,9 +175,7 @@ impl Thumbs {
                 let (project, shot, tx, ctx) = (project.clone(), shot.clone(), self.tx.clone(), self.ctx.clone());
                 crate::files::workers().spawn(move || {
                     let (w, h) = size_for(project.canvas(), 96);
-                    let r = shot.range();
-                    let frame = r.start + (r.end - r.start) / 2;
-                    let px = render::shot_thumbnail(&project, &shot, frame, w, h);
+                    let px = render::shot_thumbnail(&project, &shot, middle(&shot), w, h);
                     let _ = tx.send((Key::Shot(shot.id), picture(px, w, h)));
                     ctx.request_repaint();
                 });

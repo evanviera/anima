@@ -5,6 +5,7 @@ use crate::files::{Pick, PickKind};
 use crate::film;
 use crate::prefs::NewProject;
 use crate::{ai, motion_tool, presets, resizing, shortcuts, theme, timing, update};
+use anima_core::comp::Looks;
 use anima_core::export::{self, Progress, Range, Still};
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
@@ -311,7 +312,10 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
             ui.weak("From in to out. Clear the marks for all of it.");
         }
         if e.what == What::Film && app.leaves_out_looks() {
-            ui.weak("Some scenes are shown without their looks here, and are exported like that.");
+            ui.label(match app.cut().looks {
+                Looks::All => "Some clips are shown without their final look, and are exported like that.",
+                _ => "The final look is turned off in the edit, so the film is exported without it.",
+            });
         }
     }
     if matches!(e.format, Format::Png | Format::Frame) {

@@ -25,7 +25,9 @@ pub struct Moment<'a> {
     pub scale: f32,
     /// With the paper of the shots.
     pub paper: bool,
-    /// The looks that everything here is shown with at most.
+    /// The looks that everything here is shown with at most. Those that the
+    /// film says, but in a scene those of the film around it: whether whoever
+    /// works on the scene has them turned off just now does not matter.
     pub looks: Looks,
     /// On black, not on nothing.
     pub black: bool,
@@ -109,7 +111,7 @@ impl<'a> Moment<'a> {
             frame,
             scale: 1.0,
             paper: true,
-            looks: Looks::All,
+            looks: cut.looks,
             black: true,
             full: false,
             cancel: None,
@@ -148,8 +150,7 @@ impl<'a> Moment<'a> {
     }
 
     fn looks(&self, s: &Strip) -> Looks {
-        let all = if s.source.scene().is_some() { self.cut.looks } else { Looks::All };
-        self.looks.max(s.looks).max(all)
+        self.looks.max(s.looks)
     }
 
     /// Nothing below can be seen.

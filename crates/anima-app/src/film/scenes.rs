@@ -192,28 +192,30 @@ impl App {
     /// The looks that a source is seen with in the film.
     pub fn looks_of(&self, s: &Source) -> Looks {
         let cut = self.cut();
-        if s.scene().is_some() {
-            cut.looks_for(s).max(cut.looks)
-        } else {
-            Looks::All
-        }
+        cut.looks_for(s).max(cut.looks)
     }
 
-    /// Some scenes in the film are not shown with all looks they have.
+    /// Whether anything can have a look here. What scenes have is up to them.
+    pub fn has_looks(&self) -> bool {
+        let p = &self.project;
+        p.look_of_film().is_some() || p.shots.iter().any(|s| p.look_of(s).is_some()) || !p.scenes().is_empty()
+    }
+
+    /// Something in the film is not shown with all looks it has.
     pub fn leaves_out_looks(&self) -> bool {
         let cut = self.cut();
-        let less = |s: &Strip| s.source.scene().is_some() && s.looks.max(cut.looks) != Looks::All;
+        let less = |s: &Strip| s.can_be_whole() && s.looks.max(cut.looks) != Looks::All;
         let some = cut.active(true).flat_map(|t| &t.strips).any(|s| s.on && less(s));
-        some
+        some && self.has_looks()
     }
 
-    /// What all scenes in the film are shown with.
-    pub fn set_scene_looks(&mut self, looks: Looks) {
-        self.edit_cut("Looks of the scenes", 0, |_, c| c.looks = looks);
+    /// What everything in the film is shown with, shots and scenes.
+    pub fn set_film_looks(&mut self, looks: Looks) {
+        self.edit_cut("Final look", 0, |_, c| c.looks = looks);
         self.toast(match looks {
-            Looks::All => "The scenes are shown with their looks",
-            Looks::Shot => "The scenes are shown without their looks for the whole film, also when you export",
-            Looks::None => "The scenes are shown without any looks, also when you export",
+            Looks::All => "The film is shown with its final look",
+            Looks::Shot => "The film is shown with the looks of the shots only, also when you export",
+            Looks::None => "The film is shown without its final look, also when you export",
         });
     }
 
@@ -247,12 +249,12 @@ impl App {
 /// already cannot be chosen.
 pub fn choose_looks(ui: &mut Ui, id: &str, now: Looks, most: Looks) -> Option<Looks> {
     let name = |l: Looks| match l {
-        Looks::All => "As in the scene",
-        Looks::Shot => "Not that of its film",
+        Looks::All => "All",
+        Looks::Shot => "Only of the shots",
         Looks::None => "None",
     };
     let tip = |l: Looks| match l {
-        Looks::All => "With all looks that it has in its own file",
+        Looks::All => "Shots with their own looks, and the look for the whole film on top",
         Looks::Shot => "Shots keep their own looks. The look for the whole film, like a grade or grain, is left out",
         Looks::None => "Only what is drawn, the way the camera sees it. The fastest to play",
     };
@@ -262,7 +264,7 @@ pub fn choose_looks(ui: &mut Ui, id: &str, now: Looks, most: Looks) -> Option<Lo
         for l in [Looks::All, Looks::Shot, Looks::None] {
             let button = egui::Button::selectable(l == now.max(most), name(l));
             let r = ui.add_enabled(l >= most, button).on_hover_text(tip(l));
-            if r.on_disabled_hover_text("Left out for all scenes in this film").clicked() && l != now {
+            if r.on_disabled_hover_text("Left out for the whole film").clicked() && l != now {
                 new = Some(l);
             }
         }

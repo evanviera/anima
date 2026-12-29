@@ -437,7 +437,7 @@ The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` dupl
 
 **Node groups** make one node out of several. Select them and press `Ctrl+G`; `Tab` goes in and out. Each shot that uses the group can set its values in its own way, while a change inside goes to all of them. A group can be kept for all your projects. `Ctrl+Alt+G` takes it apart.
 
-**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are: scenes bring their own looks, which you can [turn off](#a-film-of-many-projects). *Look › Save for all projects* puts any look among the presets.
+**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are: scenes bring their own looks. In the editor you can [turn all looks off](#the-final-look-while-you-edit). *Look › Save for all projects* puts any look among the presets.
 
 **The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
 
@@ -476,6 +476,14 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
+### The final look while you edit
+
+`Shift+Y`, the button at the end of the row under the picture, or *View › Final look* turns the look of the whole film off and on again: of your own shots, of [linked scenes](#a-film-of-many-projects), and the look for the whole film on top. What is left is what is drawn, the way the camera sees it. That is quicker to play and to cut, and good for grading the film somewhere else.
+
+- **Only a part of it:** with nothing selected, *Looks* on the right can also leave out just the look for the whole film, like a grade or grain, and keep those of the shots. A selected clip has the same choice for itself.
+- **An export looks like what you see,** also what you send to Premiere or Resolve. The export window tells you if something is turned off.
+- It is part of the edit, so it is saved, and undo brings it back. The final picture in *Animate* (`Y`) has nothing to do with it.
+
 ### A film of many projects
 
 If each scene of your film is a project of its own, make one more project for the film and link the scenes to it. In *Edit*, choose *Import…* and take as many `.anima` files as you like, or drop them on the window. They are under *Scenes* on the left; *Add new* puts all of them into the film, by name.
@@ -486,7 +494,7 @@ If each scene of your film is a project of its own, make one more project for th
 - **A scene is one clip** at first, with the pictures and sounds of its own edit. If its film has an in and an out, the clip begins and ends there. Lines show where its shots change.
 - **Scenes with another size or frame rate** are fitted in. Anima tells you when you import one.
 - **Scenes can have scenes in them,** for a reel of its own for example.
-- **Scenes come with their final look.** *View › Scenes with their looks* turns that off for all of them, to cut faster or to grade the film somewhere else. With nothing selected, *Looks* under *Scenes* on the right can also leave out only the look for the whole film and keep that of each shot. A single clip has the same choice when it is selected. An export looks like what you see. The files of the scenes are not changed.
+- **Scenes come with their final look,** which you can [turn off](#the-final-look-while-you-edit) together with that of your own shots. The files of the scenes are not changed. If somebody has it turned off while working on a scene, the film still shows that scene as it was made.
 
 #### Working on the shots of a scene
 

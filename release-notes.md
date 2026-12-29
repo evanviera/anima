@@ -10,7 +10,7 @@ For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple.
 
 **Notes about a shot** (`Shift+N` in *Edit*): write what should be different, and draw over the picture to show it. The picture itself is locked. A note stays with its drawing and is in no export. While drawing, notes are seen over the canvas until you tick them off, and *View › Notes…* lists them.
 
-**Scenes without their final look.** *View › Scenes with their looks* turns the looks of all linked scenes off, to cut faster or to grade the film elsewhere. You can also leave out only the look for the whole film, or choose for a single clip. An export looks like what you see, and the scenes themselves stay as they are.
+**The final look on and off** (`Shift+Y` in *Edit*, or the button under the picture): shows the film without any looks, both your own shots and linked scenes, to cut faster or to grade it elsewhere. On the right you can also leave out only the look for the whole film, or choose for a single clip. An export looks like what you see, also in Premiere and Resolve, and the scenes themselves stay as they are.
 
 **Better in long films**
 

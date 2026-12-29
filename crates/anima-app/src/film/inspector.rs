@@ -356,7 +356,7 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
                 }
             });
         }
-        if s.source.scene().is_some() {
+        if s.can_be_whole() && app.can(Cmd::Film(Do::Looks)) {
             row(ui, "Looks", |ui| {
                 if let Some(looks) = choose_looks(ui, "clip-looks", s.looks, cut.looks) {
                     app.edit_selected("Looks", 0, |s| s.looks = looks);
@@ -540,23 +540,25 @@ fn film(app: &mut App, ui: &mut Ui) {
             }
         });
     }
-    let talks = app.talks();
-    let say = |t: &&super::letters::Talk| t.is_news() || !t.new.is_empty() || t.status().is_some();
-    let list: Vec<_> = talks.list.iter().filter(say).collect();
-    if scenes > 0 {
-        section(ui, "Scenes");
+    if app.can(Cmd::Film(Do::Looks)) {
         row(ui, "Looks", |ui| {
-            if let Some(looks) = choose_looks(ui, "scene-looks", cut.looks, Looks::All) {
-                app.set_scene_looks(looks);
+            if let Some(looks) = choose_looks(ui, "film-looks", cut.looks, Looks::All) {
+                app.set_film_looks(looks);
             }
         });
         ui.add_space(4.0);
+    }
+    let talks = app.talks();
+    let say = |t: &&super::letters::Talk| t.is_news() || !t.new.is_empty() || t.status().is_some();
+    let list: Vec<_> = talks.list.iter().filter(say).collect();
+    let news = talks.list.iter().any(|t| t.is_news());
+    if news || !list.is_empty() {
+        section(ui, "Scenes");
         for t in list {
             ui.label(egui::RichText::new(&t.scene.name).strong());
             super::letters::about(app, ui, &t.scene);
             ui.add_space(6.0);
         }
-        let news = talks.list.iter().any(|t| t.is_news());
         if news && ui.add_sized([ui.available_width(), 26.0], egui::Button::new("Send to the scenes…")).clicked() {
             app.run(Cmd::Film(Do::Tell), ui.ctx());
         }

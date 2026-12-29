@@ -581,6 +581,9 @@ fn transport(app: &mut App, ui: &mut Ui, r: Rect, source: bool) {
         list.extend([(Do::Insert, Icon::Insert), (Do::Overwrite, Icon::Overwrite)]);
     } else {
         list.push((Do::Loop, Icon::Loop));
+        if app.can(crate::commands::Cmd::Film(Do::Looks)) {
+            list.push((Do::Looks, Icon::Final));
+        }
     }
     let width = list.len() as f32 * 26.0;
     let left = (r.center().x - width / 2.0).max(field.right() + 4.0);
@@ -593,7 +596,7 @@ fn transport(app: &mut App, ui: &mut Ui, r: Rect, source: bool) {
     row.spacing_mut().item_spacing.x = 2.0;
     for (d, icon) in list {
         let cmd = crate::commands::Cmd::Film(d);
-        let on = app.is_on_film(d) && d == Do::Loop;
+        let on = app.is_on_film(d) && matches!(d, Do::Loop | Do::Looks);
         if theme::icon_button(&mut row, icon, 24.0, on, &cmd.tip(ui.ctx())).clicked() {
             app.film.on_source = source;
             app.run(cmd, ui.ctx());

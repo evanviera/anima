@@ -632,7 +632,7 @@ pub const TABLE: &[Section] = &[
             (Film(Do::Import), "Import sounds, pictures, movies and scenes…", &[k(C, Key::I)]),
             (Film(Do::Send), "Send to Premiere / Resolve…", &[]),
             (Film(Do::Tell), "Send to the scenes…", &[]),
-            (Film(Do::Looks), "Scenes with their looks", &[]),
+            (Film(Do::Looks), "Final look", &[k(S, Key::Y)]),
             (Film(Do::AddNew), "Add what is new in the scenes", &[]),
             (Film(Do::Version), "Duplicate this edit", &[]),
             (Film(Do::Linked), "Linked clips are selected together", &[]),

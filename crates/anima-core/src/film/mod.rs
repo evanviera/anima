@@ -436,7 +436,7 @@ pub struct Cut {
     pub marks: Option<(u32, u32)>,
     /// Scenes that were broken up.
     pub apart: Vec<Apart>,
-    /// The looks that scenes are shown with at most, all of them. A clip can
+    /// The looks that all shots and scenes are shown with at most. A clip can
     /// leave out more.
     pub looks: Looks,
 }

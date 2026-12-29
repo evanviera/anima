@@ -227,7 +227,8 @@ impl App {
             Do::BreakUp => self.scenes_among(|s| matches!(s, Source::Linked(l) if !l.extent().pieces.is_empty())),
             Do::Together => self.scenes_among(|s| matches!(s, Source::Part(_))),
             Do::AddNew => self.talks().list.iter().any(|t| !t.new.is_empty()),
-            Do::Tell | Do::Looks => !self.project.scenes().is_empty(),
+            Do::Tell => !self.project.scenes().is_empty(),
+            Do::Looks => self.has_looks() || cut.looks != Looks::All,
             Do::PasteInsert => self.film.can_paste(),
             _ => true,
         }
@@ -639,7 +640,7 @@ impl App {
             Do::AddNew => self.add_new_parts(None),
             Do::Note => self.write_note(),
             Do::Tell => self.tell_scenes(),
-            Do::Looks => self.set_scene_looks(match self.cut().looks {
+            Do::Looks => self.set_film_looks(match self.cut().looks {
                 Looks::None => Looks::All,
                 _ => Looks::None,
             }),

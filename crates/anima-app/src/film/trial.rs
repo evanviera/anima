@@ -415,7 +415,7 @@ fn notes_about_what_was_cut_out_can_still_be_found() {
 }
 
 #[test]
-fn the_looks_of_the_scenes_can_be_turned_off() {
+fn the_final_look_can_be_turned_off_for_everything() {
     let dir = Folder::new("looks");
     let mut t = Trial::new(scenes(&dir, 2));
     let looks = |t: &Trial| (t.app.cut().looks, t.app.leaves_out_looks());
@@ -424,7 +424,20 @@ fn the_looks_of_the_scenes_can_be_turned_off() {
     assert_eq!(looks(&t), (Looks::None, true));
     t.run(Do::Looks);
     assert_eq!(looks(&t), (Looks::All, false));
-    assert!(!Trial::new(shots(1, 24)).app.can(Cmd::Film(Do::Looks)), "there are no scenes");
+    // The same for a film without scenes, as soon as there is a look.
+    let mut t = Trial::new(shots(2, 24));
+    assert!(!t.app.can(Cmd::Film(Do::Looks)) && !t.app.leaves_out_looks(), "there is no look");
+    t.app.edit("Look", |p, _| {
+        let look = Arc::new(anima_core::comp::Look::new("Grade"));
+        p.film_look = Some(look.id);
+        p.looks.push(look);
+    });
+    assert!(t.app.can(Cmd::Film(Do::Looks)) && looks(&t) == (Looks::All, false));
+    t.run(Do::Looks);
+    let source = t.app.cut().video[0].strips[0].source.clone();
+    assert_eq!((looks(&t), t.app.looks_of(&source)), ((Looks::None, true), Looks::None));
+    t.run(Do::Looks);
+    assert_eq!((looks(&t), t.app.looks_of(&source)), ((Looks::All, false), Looks::All));
 }
 
 #[test]

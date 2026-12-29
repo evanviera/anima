@@ -631,7 +631,7 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<S
         let first = ((seen.left() - area.left()) / w).floor().max(0.0) as i32;
         let last = ((seen.right() - area.left()) / w).ceil() as i32;
         let end = have.as_ref().map_or(1, |h| h.end.max(1.0) as i64);
-        let looks = if s.source.scene().is_some() { s.looks.max(cut.looks) } else { s.looks };
+        let looks = s.looks.max(cut.looks);
         for i in first..last.min(first + 60) {
             let x = area.left() + i as f32 * w;
             let n = ((x - r.left()) / g.cell).max(0.0) as i64;

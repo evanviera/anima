@@ -5,6 +5,7 @@ use crate::app::App;
 use crate::commands::{self, Cmd};
 use crate::files::{Pick, PickKind, PICTURES};
 use crate::theme::{self, Icon};
+use anima_core::comp::Looks;
 use anima_core::film::linked::same_file;
 use anima_core::film::movie::{self, Progress};
 use anima_core::film::{Place, Source, Strip};
@@ -201,10 +202,15 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
     let picture = r.with_max_y(r.bottom() - 17.0);
     let (project, ctx) = (app.project.clone(), ui.ctx().clone());
     let texture = match s {
-        Source::Shot(id) => project.shot_by_id(*id).and_then(|shot| app.thumbs.shot(&project, shot, false)),
+        Source::Shot(id) if app.looks_of(s) == Looks::All => {
+            project.shot_by_id(*id).and_then(|shot| app.thumbs.shot(&project, shot, false))
+        }
         s => {
             let looks = app.looks_of(s);
-            app.film.stills.get(&ctx, &project, (s, looks), 0)
+            // The same frame as with its looks.
+            let shot = if let Source::Shot(id) = s { project.shot_by_id(*id) } else { None };
+            let frame = shot.map_or(0, |s| crate::thumbs::middle(s));
+            app.film.stills.get(&ctx, &project, (s, looks), frame)
         }
     };
     let p = ui.painter();

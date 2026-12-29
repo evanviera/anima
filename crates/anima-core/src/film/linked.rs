@@ -134,7 +134,7 @@ impl Loaded {
         let (pieces, alone): (Vec<_>, Vec<_>) = cut.pieces(&project).into_iter().unzip();
         let spare = |s: &Arc<crate::Shot>| {
             let strip = Strip::new(Source::Shot(s.id), 0, s.len());
-            (s.key, Alone::of(strip, 0.0, 1.0, crate::comp::Looks::All))
+            (s.key, Alone::of(strip, 0.0, 1.0))
         };
         let spare = Arc::new(project.shots.iter().map(spare).collect());
         Loaded { project: Arc::new(project), cut, pieces: pieces.into(), alone: alone.into(), spare }
@@ -971,15 +971,69 @@ pub(super) mod tests {
         let as_it_is = p.clone();
         let whole = p.film_mut().put_together(&as_it_is, &l, &made)[0];
         assert_eq!(p.film().strip(whole).unwrap().looks, Looks::Shot);
-        // A film in a film: whoever made the inner one has turned them off.
-        let mut reel = film(&[&l]);
+        // A film in a film: only the outer one decides about all of them, but
+        // what a clip of the inner one leaves out stays out.
+        let mut reel = film(&[&l, &l]);
         reel.film_mut().looks = Looks::None;
+        let second = reel.film().video[0].strips[1].id;
+        reel.film_mut().strip_mut(second).unwrap().looks = Looks::Shot;
         save(&reel, &film_path);
         let mut outer = film(&[&Arc::new(Linked::open(&film_path).unwrap())]);
-        (0..4).for_each(|f| shows(&outer, f, &plain));
         let id = outer.film().video[0].strips[0].id;
-        outer.film_mut().break_up(&[id], 24.0);
-        (0..4).for_each(|f| shows(&outer, f, &plain));
+        for broken_up in [false, true] {
+            outer.film_mut().looks = Looks::All;
+            if broken_up {
+                assert!(outer.film_mut().break_up(&[id], 24.0).len() > 1);
+            }
+            (0..4).for_each(|f| shows(&outer, f, &all));
+            (4..8).for_each(|f| shows(&outer, f, &own));
+            outer.film_mut().looks = Looks::None;
+            (0..8).for_each(|f| shows(&outer, f, &plain));
+        }
+    }
+
+    #[test]
+    fn a_film_can_be_shown_without_any_looks() {
+        let dir = Folder::new("no-looks");
+        let level = |name: &str, high: f32| {
+            let mut l = Look::new(name);
+            let id = l.add(Node::new(Kind::Levels, [0.0; 2]));
+            l.node_mut(id).unwrap().set_number("high", high);
+            assert!(l.insert_in(l.links[0], id));
+            Arc::new(l)
+        };
+        // Two shots, one with a look of its own, and one for the whole film.
+        let plain = scene(2, 2);
+        let mut own = plain.clone();
+        own.looks = vec![level("own", 60.0), level("all", 30.0)];
+        own.shot_mut(0).look = Some(own.looks[0].id);
+        let mut all = own.clone();
+        all.film_look = Some(all.looks[1].id);
+        let small = |p: &Project, f: u32| {
+            let cut = p.film();
+            Moment { scale: 0.5, ..Moment::new(p, &cut, f) }.picture().unwrap().to_px()
+        };
+        let same = |a: &Project, b: &Project| (0..4).all(|f| px(a, f) == px(b, f) && small(a, f) == small(b, f));
+        assert!(!same(&all, &own) && !same(&own, &plain));
+        for (looks, as_in) in [(Looks::None, &plain), (Looks::Shot, &own), (Looks::All, &all)] {
+            let mut p = all.clone();
+            p.film_mut().looks = looks;
+            assert!(same(&p, as_in), "{looks:?}");
+        }
+        // Only one clip.
+        let mut p = all.clone();
+        p.film_mut();
+        let id = p.film().video[0].strips[0].id;
+        p.film_mut().strip_mut(id).unwrap().looks = Looks::None;
+        assert!((0..2).all(|f| px(&p, f) == px(&plain, f)) && (2..4).all(|f| px(&p, f) == px(&all, f)));
+        // Its own switch does not matter where it is a scene.
+        let mut off = all.clone();
+        off.film_mut().looks = Looks::None;
+        save(&off, &dir.at("a.anima"));
+        let mut outer = film(&[&Arc::new(Linked::open(&dir.at("a.anima")).unwrap())]);
+        assert!(same(&outer, &all));
+        outer.film_mut().looks = Looks::None;
+        assert!(same(&outer, &plain));
     }
 
     #[test]

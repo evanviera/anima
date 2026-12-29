@@ -10,6 +10,7 @@ use super::{Cut, Moment, Source, Strip, Track};
 use crate::blend::BlendMode;
 use crate::camera::View;
 use crate::color::unpremultiply;
+use crate::comp::Looks;
 use crate::doc::Project;
 use crate::export::{self, Codec, Movies, Progress, Range, Recording};
 use crate::keyed::Keyed;
@@ -72,6 +73,8 @@ struct Item {
 
 struct Sender<'a> {
     p: &'a Project,
+    /// The looks of the film, which every picture is made with.
+    looks: Looks,
     dir: PathBuf,
     media: Vec<Media>,
     jobs: Vec<(usize, Job)>,
@@ -262,7 +265,7 @@ impl Sender<'_> {
     fn work(&self, media: usize, job: &Job, progress: &Progress) -> Result<(), String> {
         let (p, path) = (self.p, &self.media[media].path);
         let one = |s: &Strip| {
-            let mut cut = Cut::new("");
+            let mut cut = Cut { looks: self.looks, ..Cut::new("") };
             cut.video[0].strips = vec![Arc::new(s.clone())];
             cut
         };
@@ -314,6 +317,7 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
     let media = folder.join("Media");
     let mut s = Sender {
         p,
+        looks: cut.looks,
         dir: media.clone(),
         media: Vec::new(),
         jobs: Vec::new(),
@@ -806,6 +810,42 @@ mod tests {
         // The next one gets a folder of its own.
         let next = send(&p, &c, &dir, "My film", &Progress::default()).unwrap();
         assert_eq!(next.file, dir.join("My film 2").join("My film.xml"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_programs_get_no_looks_if_they_are_off() {
+        if !export::has_ffmpeg() {
+            return;
+        }
+        use crate::comp::{Kind, Look, Node};
+        let mut p = Project::new("p", 64, 32, 24.0);
+        p.shots = vec![painted("A", 4, 200), painted("B", 4, 100)];
+        let mut look = Look::new("dark");
+        let id = look.add(Node::new(Kind::Levels, [0.0; 2]));
+        look.node_mut(id).unwrap().set_number("high", 60.0);
+        assert!(look.insert_in(look.links[0], id));
+        p.film_look = Some(look.id);
+        p.looks = vec![Arc::new(look)];
+        let mut c = Cut::from_shots(&p);
+        // One that is taken as it is, and one that is made anew.
+        let second = c.video[0].strips[1].id;
+        c.strip_mut(second).unwrap().view.value.zoom = 1.5;
+        let dir = std::env::temp_dir().join(format!("anima send looks {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = Vec::new();
+        for looks in [Looks::All, Looks::None] {
+            c.looks = looks;
+            let sent = send(&p, &c, &dir, "film", &Progress::default()).unwrap();
+            for (name, at) in [("A.mov", 1), ("B.mov", 5)] {
+                let m = Movie::open(&sent.file.parent().unwrap().join("Media").join(name)).unwrap();
+                let (got, want) = (m.full(1, 24.0).unwrap().2[16 * 64 + 32], super::super::final_px(&p, &c, at, true));
+                let want = want[16 * 64 + 32];
+                assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 5), "{name} {looks:?}: {got:?} {want:?}");
+                seen.push(got[2]);
+            }
+        }
+        assert!(seen[0] + 50 < seen[2] && seen[1] + 30 < seen[3], "{seen:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
