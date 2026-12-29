@@ -19,6 +19,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # The software graphics driver of Ubuntu 22.04 sometimes copies onto a picture
+  # that its other threads are still reading. With one thread it cannot.
+  LP_NUM_THREADS: 0
 
 jobs:
   check:
