@@ -21,7 +21,9 @@ use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value, OLD_OUTLINE};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::export::has_ffmpeg;
-use crate::film::{self, Cut, Linked, Marker, Movie, Strip, Title, Track};
+use crate::film::{
+    self, key_of, Answer, Apart, Cut, Linked, Marker, Movie, Note, Part, Piece, Strip, Title, Track, Which,
+};
 use crate::guide::{self, Guide};
 use crate::image::{Image, Shelf, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
@@ -31,7 +33,7 @@ use crate::timing::Timing;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{BufWriter, Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -46,8 +48,10 @@ const HEADER: u64 = 24;
 /// by curves. 8: guides for drawing. 9: more nodes for looks, groups of nodes, and
 /// a look for the whole film. 10: outlines that follow a shape. 11: everything is
 /// packed better, and sounds stay where they are. 12: films that are linked to
-/// other projects.
-const VERSION: u32 = 12;
+/// other projects. 13: scenes that were broken up, and what is sent to them.
+const VERSION: u32 = 13;
+/// What it is as long as its scenes are whole.
+const WHOLE: u32 = 12;
 /// What a project is that is not linked to others. The last version of the
 /// program can still open those.
 const UNLINKED: u32 = 11;
@@ -130,6 +134,11 @@ struct Manifest {
     cuts: Vec<CutDto>,
     #[serde(default, skip_serializing_if = "is_default")]
     cut: u32,
+    /// With the scene that they are about, unless that is this project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<(Option<u32>, Note)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    answers: Vec<Answer>,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -168,6 +177,8 @@ struct SceneDto {
     from: u32,
     to: u32,
     len: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pieces: Vec<Piece>,
 }
 
 /// By place in the lists of shots, clips, pictures, movies and scenes.
@@ -179,6 +190,7 @@ enum SourceDto {
     Picture(u32),
     Movie(u32),
     Scene(u32),
+    Part(u32, Which),
     Title(Title),
 }
 
@@ -191,6 +203,9 @@ struct CutDto {
     markers: Vec<(u32, String, u8)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marks: Option<(u32, u32)>,
+    /// Scenes that were broken up, and what was known of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    apart: Vec<(u32, Vec<Which>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -461,6 +476,10 @@ fn place<T>(list: &mut Vec<T>, same: impl Fn(&T) -> bool, new: impl FnOnce() -> 
 }
 
 impl<'a> Files<'a> {
+    fn scene(&mut self, l: &'a Linked) -> u32 {
+        place(&mut self.scenes, |o| o.id == l.id, || l)
+    }
+
     fn clip(&mut self, c: &'a Clip) -> u32 {
         place(&mut self.clips, |o| o.id == c.id, || c)
     }
@@ -478,7 +497,8 @@ impl<'a> Files<'a> {
             film::Source::Sound(c) => SourceDto::Sound(self.clip(c)),
             film::Source::Picture(f) => SourceDto::Picture(place(&mut self.pictures, |o| o.id == f.id, || f.clone())),
             film::Source::Movie(m) => SourceDto::Movie(place(&mut self.movies, |o| o.id == m.id, || m)),
-            film::Source::Linked(l) => SourceDto::Scene(place(&mut self.scenes, |o| o.id == l.id, || l)),
+            film::Source::Linked(l) => SourceDto::Scene(self.scene(l)),
+            film::Source::Part(o) => SourceDto::Part(self.scene(&o.scene), o.which.clone()),
             film::Source::Title(t) => SourceDto::Title(Title::clone(t).sane()),
         })
     }
@@ -499,6 +519,7 @@ impl<'a> Files<'a> {
             audio: c.audio.iter().map(&mut track).collect(),
             markers: c.markers.iter().map(|m| (m.frame, m.name.clone(), m.tag)).collect(),
             marks: c.marks,
+            apart: c.apart.iter().map(|a| (self.scene(&a.scene), a.known.clone())).collect(),
         }
     }
 
@@ -544,6 +565,9 @@ impl Read {
             SourceDto::Picture(i) => film::Source::Picture(self.pictures.get(i as usize)?.clone()),
             SourceDto::Movie(i) => film::Source::Movie(self.movies.get(i as usize)?.clone()),
             SourceDto::Scene(i) => film::Source::Linked(self.scenes.get(i as usize)?.clone()),
+            SourceDto::Part(i, which) => {
+                film::Source::Part(Arc::new(Part::new(self.scenes.get(i as usize)?.clone(), which)))
+            }
             SourceDto::Title(t) => film::Source::Title(Arc::new(t.sane())),
         })
     }
@@ -573,6 +597,8 @@ impl Read {
             out.video = video;
         }
         out.audio = audio;
+        let apart = |(i, known): (u32, Vec<Which>)| Some(Apart { scene: self.scenes.get(i as usize)?.clone(), known });
+        out.apart = d.apart.into_iter().filter_map(apart).collect();
         out.marks = d.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
         for (frame, name, tag) in d.markers.into_iter().take(MAX_STRIPS).filter(|m| m.0 <= MAX_FRAME) {
             if out.markers.last().is_none_or(|m| m.frame < frame) {
@@ -761,6 +787,9 @@ struct ColoringDto {
 
 #[derive(Serialize, Deserialize)]
 struct ShotDto {
+    /// Older versions do not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<u64>,
     name: String,
     #[serde(default)]
     marks: Option<(u32, u32)>,
@@ -968,6 +997,7 @@ fn write(
         .shots
         .iter()
         .map(|s| ShotDto {
+            key: Some(s.key),
             name: s.name.clone(),
             marks: s.marks,
             sounds: files.sounds(&s.sounds),
@@ -1022,6 +1052,10 @@ fn write(
         .collect();
     let cuts: Vec<CutDto> = project.cuts.iter().map(|c| files.cut(project, c)).collect();
     let media: Vec<SourceDto> = project.media.iter().filter_map(|s| files.source(project, s)).collect();
+    let mut notes = Vec::new();
+    for n in &project.notes {
+        notes.push((n.scene.as_ref().map(|s| files.scene(s)), Note::clone(n)));
+    }
     let movies: Vec<MovieDto> = std::mem::take(&mut files.movies)
         .into_iter()
         .map(|m| MovieDto {
@@ -1037,9 +1071,10 @@ fn write(
         })
         .collect();
     let scene = |l: &Linked| {
-        let film::Extent { size, fps, range, len } = l.extent();
+        let film::Extent { size, fps, range, len, pieces } = l.extent();
         let path = l.path.to_string_lossy().into_owned();
-        SceneDto { name: l.name.clone(), path, size, fps, from: range.start, to: range.end, len }
+        let pieces = pieces.to_vec();
+        SceneDto { name: l.name.clone(), path, size, fps, from: range.start, to: range.end, len, pieces }
     };
     let scenes: Vec<SceneDto> = files.scenes.iter().map(|l| scene(l)).collect();
     let Files { clips, pictures, .. } = files;
@@ -1108,7 +1143,15 @@ fn write(
     let clips: Vec<_> = clips.collect::<Result<_, _>>()?;
     let pictures = pictures.iter().map(|p| store(&mut w.pictures, p.id, &p.name, &p.bytes));
     let pictures: Vec<_> = pictures.collect::<Result<_, _>>()?;
-    let version = if scenes.is_empty() { UNLINKED } else { VERSION };
+    let apart = |c: &CutDto| {
+        let strips = c.video.iter().chain(&c.audio).flat_map(|t| &t.strips);
+        !c.apart.is_empty() || strips.into_iter().any(|s| matches!(s.source, SourceDto::Part(..)))
+    };
+    let version = match () {
+        _ if cuts.iter().any(apart) || !notes.is_empty() || !project.answers.is_empty() => VERSION,
+        _ if !scenes.is_empty() => WHOLE,
+        _ => UNLINKED,
+    };
     let manifest = Manifest {
         version,
         name: project.name.clone(),
@@ -1136,6 +1179,8 @@ fn write(
         media,
         cuts,
         cut: project.cut as u32,
+        notes,
+        answers: project.answers.clone(),
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     let packed = zstd::bulk::compress(&json, 3)?;
@@ -1318,8 +1363,12 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
     (project.looks, project.node_groups) = (looks, node_groups);
     project.film_look = m.film_look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
     let mut shots = Vec::new();
+    let mut keys = HashSet::new();
     for s in m.shots {
         let mut shot = Shot::new(s.name);
+        // In a file without them they are the same each time that it is read.
+        let more = (0..).map(|n| key_of(&format!("shot {n}"), &shot.name));
+        shot.key = s.key.filter(|k| *k != 0).into_iter().chain(more).find(|k| keys.insert(*k)).unwrap();
         shot.marks = s.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
         shot.sounds = sounds(s.sounds)?;
         shot.camera = match s.camera_curves {
@@ -1405,7 +1454,12 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
         let size = (d.size.0.clamp(1, Project::MAX_SIZE), d.size.1.clamp(1, Project::MAX_SIZE));
         let len = d.len.clamp(1, MAX_FRAME);
         let from = d.from.min(MAX_FRAME - 1);
-        let extent = film::Extent { size, fps, range: from..d.to.clamp(from + 1, MAX_FRAME), len };
+        let sane = |p: &Piece| {
+            let real = p.from.is_finite() && p.speed.is_finite() && p.all.is_none_or(|a| a.is_finite());
+            real && p.speed != 0.0 && p.len > 0 && p.at < MAX_FRAME && p.len <= MAX_FRAME
+        };
+        let pieces = d.pieces.into_iter().filter(sane).collect();
+        let extent = film::Extent { size, fps, range: from..d.to.clamp(from + 1, MAX_FRAME), len, pieces };
         Arc::new(Linked::new(d.name, find(&d.path), extent))
     };
     let scenes = m.scenes.into_iter().map(scene).collect();
@@ -1413,6 +1467,15 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
     project.media = m.media.into_iter().filter_map(|s| read.source(s)).collect();
     project.cuts = m.cuts.into_iter().take(MAX_TRACKS).map(|c| Arc::new(read.cut(c))).collect();
     project.cut = (m.cut as usize).min(project.cuts.len().saturating_sub(1));
+    let note = |(scene, note): (Option<u32>, Note)| {
+        let scene = match scene {
+            Some(i) => Some(read.scenes.get(i as usize)?.clone()),
+            None => None,
+        };
+        Some(Arc::new(Note { scene, ..note }))
+    };
+    project.notes = m.notes.into_iter().filter_map(note).collect();
+    project.answers = m.answers;
     if !shots.is_empty() {
         project.shots = shots;
     }
@@ -1606,11 +1669,31 @@ mod tests {
         assert_eq!(probe.version, 11);
         // And so can this one.
         let mut newer = file.clone();
-        let json = br#"{"version":13}"#;
+        let json = br#"{"version":99}"#;
         newer.extend(json);
         newer[8..16].copy_from_slice(&(file.len() as u64).to_le_bytes());
         newer[16..24].copy_from_slice(&(json.len() as u64).to_le_bytes());
-        assert!(matches!(parse(&newer), Err(FileError::TooNew(13))));
+        assert!(matches!(parse(&newer), Err(FileError::TooNew(99))));
+    }
+
+    #[test]
+    fn shots_are_the_same_ones_whenever_a_file_is_read() {
+        let mut p = project();
+        for name in ["a", "b", "a"] {
+            p.shots.push(Arc::new(Shot::new(name)));
+        }
+        let keys = |p: &Project| p.shots.iter().map(|s| s.key).collect::<Vec<_>>();
+        let file = bytes(&p, "keys");
+        assert_eq!(keys(&parse(&file).unwrap()), keys(&p));
+        // One that was written before there were any has some as well.
+        let mut json: serde_json::Value = serde_json::from_str(&manifest(&file)).unwrap();
+        for s in json["shots"].as_array_mut().unwrap() {
+            assert!(s.as_object_mut().unwrap().remove("key").is_some());
+        }
+        let old = with_manifest(&file, &serde_json::to_vec(&json).unwrap());
+        let (a, b) = (keys(&parse(&old).unwrap()), keys(&parse(&old).unwrap()));
+        let all: std::collections::HashSet<u64> = a.iter().copied().collect();
+        assert!(a == b && all.len() == 5 && !all.contains(&0) && a != keys(&p));
     }
 
     #[test]
@@ -1640,7 +1723,7 @@ mod tests {
     #[test]
     fn a_link_to_another_project_is_kept() {
         let mut p = project();
-        let extent = film::Extent { size: (4096, 2160), fps: 25.0, range: 10..90, len: 100 };
+        let extent = film::Extent { size: (4096, 2160), fps: 25.0, range: 10..90, len: 100, ..Default::default() };
         let l = Arc::new(Linked::new("SC010".into(), "/somewhere/SC010.anima".into(), extent.clone()));
         let s = p.add_media(film::Source::Linked(l));
         let strip = film::Strip::all_of(&p, &s);

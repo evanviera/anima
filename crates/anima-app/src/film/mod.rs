@@ -7,7 +7,9 @@ mod bin;
 mod commands;
 mod drag;
 mod inspector;
+mod letters;
 mod monitor;
+pub mod notes;
 mod record;
 mod scenes;
 mod stills;
@@ -18,6 +20,7 @@ pub use timeline::{peak, wave_of, SOUND, WAVE};
 pub use bin::is_media;
 pub use commands::{Do, Speed};
 pub use inspector::speed_dialog;
+pub use letters::{letter_dialog, tell_dialog, Reading, Sending};
 pub use scenes::{open_dialog as open_scene_dialog, trouble as trouble_of_scene};
 
 use crate::app::App;
@@ -186,6 +189,12 @@ pub struct Film {
     pub stills: stills::Stills,
     pub watch: scenes::Watch,
     pub inspector: inspector::State,
+    /// What films have sent to this project.
+    pub inbox: letters::Inbox,
+    /// The note that is being written.
+    pub writing: Option<notes::Writing>,
+    pub notes: notes::View,
+    talks: letters::Cache,
     /// Copied clips with their tracks.
     clip: Vec<(Place, Strip)>,
     cache: RefCell<(Weak<Project>, Arc<Cut>)>,
@@ -217,6 +226,10 @@ impl Default for Film {
             stills: Default::default(),
             watch: Default::default(),
             inspector: Default::default(),
+            inbox: Default::default(),
+            writing: None,
+            notes: Default::default(),
+            talks: Default::default(),
             clip: Vec::new(),
             cache: RefCell::new((Weak::new(), Arc::new(Cut::new("")))),
             drawn: None,
@@ -271,10 +284,11 @@ fn alone(p: &Project, source: &Source) -> Cut {
         // Also what the marks leave out.
         Source::Shot(id) => p.shot_by_id(*id).map_or(1, |s| s.len()),
         Source::Linked(l) => l.extent().frames(p.fps).round().max(1.0) as u32,
+        Source::Part(_) => strip.available(p).map_or(strip.len, |r| r.end.round().max(1.0) as u32),
         _ => strip.len,
     };
     let track = if matches!(source, Source::Sound(_)) { &mut cut.audio } else { &mut cut.video };
-    track[0].strips.push(Arc::new(Strip { from: 0.0, len, whole: false, ..strip }));
+    track[0].strips.push(Arc::new(Strip { from: 0.0, speed: 1.0, len, whole: false, ..strip }));
     cut
 }
 
@@ -355,6 +369,7 @@ impl App {
         self.commit_float();
         self.stop();
         self.drop_drag();
+        self.finish_note();
         self.film.on = on;
         Keymap::get(&self.files.ctx).set_mode(self.now());
         if on {
@@ -436,9 +451,9 @@ impl App {
         let seen = Some(self.film.frame).filter(|f| s.range().contains(f));
         let frame = seen.or(pointed).unwrap_or(s.start).clamp(s.start, s.end() - 1);
         let Some((_, shot, frame)) = self.shot_in(s, frame) else {
-            return self.toast(match &s.source {
-                Source::Linked(l) => format!("“{}” is a project of its own. Right-click it to open that", l.name),
-                _ => "Only shots can be drawn on".into(),
+            return self.toast(match s.source.scene() {
+                Some(l) => format!("“{}” is a project of its own. Right-click it to open that", l.name),
+                None => "Only shots can be drawn on".into(),
             });
         };
         self.set_editing(false);
@@ -594,7 +609,7 @@ impl App {
         let of = Arc::downgrade(&self.project);
         let marks = match &source {
             Source::Shot(id) => self.project.shot_by_id(*id).and_then(|s| s.marks),
-            Source::Linked(_) => {
+            Source::Linked(_) | Source::Part(_) => {
                 let r = Strip::all_of(&self.project, &source).used();
                 let (a, b) = (r.start.round() as u32, r.end.round() as u32);
                 Some((a, b.max(a + 1) - 1)).filter(|m| *m != (0, cut.len().max(1) - 1))
@@ -633,8 +648,11 @@ impl App {
             let mut s = Strip::all_of(&self.project, &v.source);
             if let Some((a, b)) = v.marks {
                 let used = s.used();
-                if (used.start, used.end) != (a as f64, b as f64 + 1.0) {
-                    (s.from, s.len, s.whole) = (a as f64, b - a + 1, false);
+                let (start, end) = (a as f64, b as f64 + 1.0);
+                if (used.start.round(), used.end.round()) != (start, end) {
+                    s.from = if s.speed < 0.0 { end } else { start };
+                    s.len = ((end - start) / s.speed.abs().max(1e-3)).round().max(1.0) as u32;
+                    s.whole = false;
                 }
             }
             return vec![s];

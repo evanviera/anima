@@ -89,8 +89,7 @@ fn path_of(source: &Source) -> Option<&Path> {
     match source {
         Source::Sound(c) => c.path(),
         Source::Movie(m) => Some(&m.path),
-        Source::Linked(l) => Some(&l.path),
-        _ => None,
+        s => s.scene().map(|l| l.path.as_path()),
     }
 }
 
@@ -101,8 +100,7 @@ pub fn is_lost(source: &Source) -> bool {
         Source::Movie(m) => {
             m.progress() == movie::Progress::Failed || m.sound.as_ref().is_some_and(|s| s.lost().is_some())
         }
-        Source::Linked(l) => l.trouble().is_some(),
-        _ => false,
+        s => s.scene().is_some_and(|l| l.trouble().is_some()),
     }
 }
 
@@ -110,6 +108,7 @@ pub fn is_lost(source: &Source) -> bool {
 pub fn trouble(source: &Source) -> Option<&'static str> {
     match source {
         Source::Linked(l) => film::trouble_of_scene(l),
+        Source::Part(p) => film::trouble_of_scene(&p.scene).or(p.is_gone().then_some("not in the scene any more")),
         s => is_lost(s).then_some("not found"),
     }
 }
@@ -151,6 +150,8 @@ impl App {
 
     /// What can be done about the file of a sound, movie or scene, for its menu.
     pub fn file_items(&mut self, ui: &mut Ui, source: &Source) {
+        // The file is the one of the whole scene.
+        let source = &source.scene().map_or(source.clone(), |l| Source::Linked(l.clone()));
         let own = matches!(source, Source::Sound(c) if c.inside().is_some_and(|f| !f.is_empty()));
         if is_lost(source) && path_of(source).is_some() {
             if ui.button("Find the file…").on_hover_text("Others in the same folder are found with it").clicked() {

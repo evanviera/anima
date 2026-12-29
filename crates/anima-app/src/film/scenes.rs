@@ -3,6 +3,7 @@
 //! Whoever draws a scene saves it, and a moment later the film shows the new
 //! version. The film never writes into the file of a scene.
 
+use super::letters::Sent;
 use crate::app::App;
 use crate::dialogs::{self, After, Outcome};
 use crate::prefs;
@@ -27,11 +28,19 @@ pub struct Watch {
     seen: u64,
     /// What is heard of each scene, to paint it.
     mixes: RefCell<HashMap<u64, Arc<Mix>>>,
+    /// What this film has sent to its scenes, by their ids.
+    pub sent: Sent,
 }
 
 impl Default for Watch {
     fn default() -> Self {
-        Watch { busy: false, next: Instant::now(), seen: linked::changes(), mixes: RefCell::default() }
+        Watch {
+            busy: false,
+            next: Instant::now(),
+            seen: linked::changes(),
+            mixes: RefCell::default(),
+            sent: Sent::default(),
+        }
     }
 }
 
@@ -80,7 +89,7 @@ impl App {
             return;
         }
         self.film.watch.busy = true;
-        let (project, own) = (self.project.clone(), self.path.clone());
+        let (project, own, sent) = (self.project.clone(), self.path.clone(), self.film.watch.sent.clone());
         self.files.aside(move || {
             let (start, scenes) = (Instant::now(), project.scenes());
             let before: Vec<_> = scenes.iter().map(|l| l.loaded()).collect();
@@ -90,12 +99,16 @@ impl App {
                 (!Arc::ptr_eq(&old.project, &new.project)).then(|| l.name.clone())
             };
             let names: Vec<String> = scenes.iter().zip(before).filter_map(other).collect();
+            let sent = own.as_ref().map(|own| sent.look(own, &scenes));
             // A slow disk is not asked all the time.
             let pause = PAUSE.max(start.elapsed() * 5).min(PAUSE * 30);
             Box::new(move |app| {
                 (app.film.watch.busy, app.film.watch.next) = (false, Instant::now() + pause);
                 if let Some(text) = news(&names) {
                     app.toast(text);
+                }
+                if let Some(sent) = sent.filter(|_| app.path == own) {
+                    app.hear_from_scenes(sent);
                 }
             })
         });
@@ -137,13 +150,17 @@ impl App {
     }
 
     /// What is heard of a scene, once it was read.
-    pub fn scene_mix(&self, l: &Linked) -> Option<Arc<Mix>> {
-        if let Some(m) = self.film.watch.mixes.borrow().get(&l.id) {
+    pub fn scene_mix(&self, s: &Source) -> Option<Arc<Mix>> {
+        let (l, name) = (s.scene()?, super::stills::name(s));
+        if let Some(m) = self.film.watch.mixes.borrow().get(&name) {
             return Some(m.clone());
         }
         let now = l.loaded()?;
-        let mix = Arc::new(Mix::film(&now.project, &now.cut));
-        self.film.watch.mixes.borrow_mut().insert(l.id, mix.clone());
+        let mix = Arc::new(match s {
+            Source::Part(_) => Mix::film(&self.project, &super::alone(&self.project, s)),
+            _ => Mix::film(&now.project, &now.cut),
+        });
+        self.film.watch.mixes.borrow_mut().insert(name, mix.clone());
         Some(mix)
     }
 
@@ -155,7 +172,9 @@ impl App {
     /// Scenes that are in the bin but not in the film.
     pub fn missing_scenes(&self) -> Vec<Source> {
         let cut = self.cut();
-        let used = |s: &Source| cut.strips().any(|(_, o)| o.source == *s);
+        // Also if it was broken up, and nothing is left of it on purpose.
+        let shown = |l: &Linked| cut.strips().any(|(_, o)| o.source.scene().is_some_and(|s| s.id == l.id));
+        let used = |s: &Source| s.scene().is_some_and(|l| shown(l) || cut.apart(l.id).is_some());
         self.scenes_by_name().into_iter().filter(|s| !used(s)).collect()
     }
 
@@ -188,7 +207,7 @@ impl App {
 
 /// For the menus: to work on the scene itself.
 pub fn open_item(app: &mut App, ui: &mut Ui, s: &Source) {
-    let Source::Linked(l) = s else { return };
+    let Some(l) = s.scene() else { return };
     let r = ui.button("Open the scene itself…").on_hover_text(l.path.display().to_string());
     if r.clicked() {
         app.dialog = Some(dialogs::Dialog::OpenScene(l.path.clone()));

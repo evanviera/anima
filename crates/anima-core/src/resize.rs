@@ -143,6 +143,12 @@ impl Resize {
                 s.view = s.view.map(|p| p.larger(k));
             }
         }
+        // Those about linked scenes are as large as their pictures.
+        for n in out.notes.iter_mut().filter(|n| n.scene.is_none()) {
+            for [x, y, w] in Arc::make_mut(n).strokes.iter_mut().flat_map(|s| &mut s.points) {
+                ((*x, *y), *w) = (way.apply(*x, *y), *w * k);
+            }
+        }
         let place = Place { k, way, old: (p.width, p.height), new: (self.width, self.height) };
         for l in &mut out.looks {
             place.look(Arc::make_mut(l), &p.node_groups);
@@ -745,6 +751,9 @@ mod tests {
         let blur = look.add(blur);
         shot.look = Some(look.id);
         p.looks.push(Arc::new(look));
+        let mut note = crate::film::Note::new(p.film().pin(&p, 0).unwrap());
+        note.strokes = vec![crate::film::Stroke { colour: [0; 3], points: vec![[33.0, 44.0, 5.0]] }];
+        p.notes.push(Arc::new(note));
 
         // Other shapes too, with the same place on the picture under each pixel.
         for (r, k) in [
@@ -761,6 +770,9 @@ mod tests {
                 let a = way.apply(a.0, a.1);
                 assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.05, "{r:?} {a:?} {b:?}");
             };
+            let [x, y, w] = new.notes[0].strokes[0].points[0];
+            same((33.0, 44.0), (x, y));
+            assert_eq!(w, 5.0 * k);
             let wide = (0..a.layers.len()).find(|i| a.layers[*i].name == "Wide").unwrap();
             for f in [0, 7, 20] {
                 let on = |l: &Layer, p: (f32, f32)| l.motion.place(f).unwrap().apply(p.0, p.1);

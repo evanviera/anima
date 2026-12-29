@@ -252,7 +252,7 @@ fn clip(p: &Project, cut: &Cut, s: &Strip) -> Value {
         Source::Sound(_) => ("sound", None),
         Source::Picture(_) => ("picture", None),
         Source::Movie(_) => ("movie", None),
-        Source::Linked(_) => ("scene", None),
+        Source::Linked(_) | Source::Part(_) => ("scene", None),
         Source::Title(_) => ("title", None),
     };
     let mut v =
@@ -268,7 +268,10 @@ fn clip(p: &Project, cut: &Cut, s: &Strip) -> Value {
             v["file_not_found"] = json!(path);
         }
     }
-    if let Source::Linked(l) = &s.source {
+    if let Source::Part(o) = &s.source {
+        v["shot_of_scene"] = json!(o.which.name);
+    }
+    if let Some(l) = s.source.scene() {
         v["file"] = json!(l.path);
         if let Some(why) = l.trouble() {
             v["not_up_to_date"] = json!(why);

@@ -88,6 +88,8 @@ fn rows(cut: &Cut, frame: u32) -> Vec<Row<'_>> {
 /// The frame of a scene that a strip shows, as a frame of that scene.
 struct Inside {
     scene: Loaded,
+    /// Its film, or one clip of that.
+    cut: Arc<Cut>,
     frame: u32,
 }
 
@@ -138,6 +140,10 @@ impl<'a> Moment<'a> {
         let opaque = match &s.strip.source {
             Source::Shot(_) => self.project.background.is_some() && self.shot(s).is_some(),
             Source::Linked(l) => l.loaded().is_some_and(|l| l.project.background.is_some() && self.covers(&l)),
+            Source::Part(p) => {
+                let l = p.scene.loaded();
+                !p.is_gone() && l.is_some_and(|l| l.project.background.is_some() && self.covers(&l))
+            }
             _ => false,
         };
         opaque
@@ -154,6 +160,16 @@ impl<'a> Moment<'a> {
             rows.drain(..i);
         }
         rows
+    }
+
+    /// The strip that all of this is about, see [`Cut::pieces`].
+    pub(super) fn main(&self) -> Option<u64> {
+        let of = |s: &Shown| s.strip.id;
+        match self.rows().into_iter().next()? {
+            Row::One(s) => Some(of(&s)),
+            Row::Two(a, Some(b), _) if self.frame >= b.strip.start || a.is_none() => Some(of(&b)),
+            Row::Two(a, _, _) => a.as_ref().map(of),
+        }
     }
 
     /// The shot and the frame of it that a strip shows. After its end the last
@@ -180,14 +196,18 @@ impl<'a> Moment<'a> {
     }
 
     fn inside(&self, s: &Shown) -> Option<Inside> {
-        let Source::Linked(l) = &s.strip.source else { return None };
-        let scene = l.loaded()?;
+        let scene = s.strip.source.scene()?.loaded()?;
         // Not the same frame for all of a second if it has fewer of them.
         let rate = scene.project.fps as f64 / self.project.fps as f64;
         let at = s.strip.position(s.n as f64) * rate;
-        let frame = if s.strip.speed < 0.0 { (at - 1e-4).ceil() - 1.0 } else { (at + 1e-4).floor() };
+        let back = s.strip.speed < 0.0;
+        if let Source::Part(p) = &s.strip.source {
+            let (cut, frame) = p.frame(&scene, at, back)?;
+            return Some(Inside { scene, cut, frame });
+        }
+        let frame = if back { (at - 1e-4).ceil() - 1.0 } else { (at + 1e-4).floor() };
         let frame = frame.clamp(0.0, scene.cut.len().max(1) as f64 - 1.0) as u32;
-        Some(Inside { scene, frame })
+        Some(Inside { cut: scene.cut.clone(), scene, frame })
     }
 
     /// That frame as a picture of its own, as large as it is seen here but not
@@ -203,7 +223,7 @@ impl<'a> Moment<'a> {
             full: self.full,
             cancel: self.cancel,
             memo: self.memo,
-            ..Moment::new(p, &inside.scene.cut, inside.frame)
+            ..Moment::new(p, &inside.cut, inside.frame)
         }
     }
 
@@ -222,9 +242,10 @@ impl<'a> Moment<'a> {
                 (2, m.id, frame, m.is_ready(frame)).hash(h)
             }
             Source::Title(t) => (3, title_key(t)).hash(h),
-            Source::Linked(l) => {
+            Source::Linked(_) | Source::Part(_) => {
+                let id = s.strip.source.scene().map(|l| l.id);
                 let inside = self.inside(s);
-                (4, l.id, inside.map(|i| self.moment(s, &i, pose.zoom).stamp())).hash(h)
+                (4, id, inside.map(|i| self.moment(s, &i, pose.zoom).stamp())).hash(h)
             }
             Source::Sound(_) => {}
         }
@@ -256,7 +277,10 @@ impl<'a> Moment<'a> {
             Source::Movie(m) => {
                 !self.full && !m.is_ready(self.movie_frame(s)) && m.progress() != super::movie::Progress::Failed
             }
-            Source::Linked(l) => l.is_waiting() || self.inside(s).is_some_and(|i| self.moment(s, &i, 1.0).waits()),
+            Source::Linked(_) | Source::Part(_) => {
+                s.strip.source.scene().is_some_and(|l| l.is_waiting())
+                    || self.inside(s).is_some_and(|i| self.moment(s, &i, 1.0).waits())
+            }
             _ => false,
         };
         self.rows().iter().any(|r| match r {
@@ -354,7 +378,7 @@ impl<'a> Moment<'a> {
                 let px = if self.full { m.full(n, self.project.fps)? } else { Arc::new(m.small(n)?) };
                 Some(self.fitted(&px, None, &pose))
             }
-            Source::Linked(_) => {
+            Source::Linked(_) | Source::Part(_) => {
                 let inside = self.inside(s)?;
                 let m = self.moment(s, &inside, pose.zoom);
                 let pic = match self.memo.filter(|_| s.strip.view.is_keyed()) {
@@ -468,7 +492,7 @@ pub fn final_px(project: &Project, cut: &Cut, frame: u32, paper: bool) -> Vec<Px
         if let Some(i) = m.inside(s).filter(|_| m.hides(row) && s.strip.view.at(s.n as i32) == Pose::default()) {
             let p = &i.scene.project;
             if (p.width, p.height) == (project.width, project.height) {
-                return final_px(p, &i.scene.cut, i.frame, true);
+                return final_px(p, &i.cut, i.frame, true);
             }
         }
     }

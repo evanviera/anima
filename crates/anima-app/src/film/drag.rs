@@ -1020,6 +1020,17 @@ fn menu(app: &mut App, ui: &mut Ui) {
         }
     }
     item(app, ui, Do::Match);
+    match &s.source {
+        Source::Linked(_) => item(app, ui, Do::BreakUp),
+        Source::Part(_) => item(app, ui, Do::Together),
+        _ => {}
+    }
+    if s.source.scene().is_some() {
+        item(app, ui, Do::Tell);
+    }
+    if at.video {
+        item(app, ui, Do::Note);
+    }
     ui.separator();
     commands::item(app, ui, Cmd::Cut);
     commands::item(app, ui, Cmd::Copy);

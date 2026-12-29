@@ -1,5 +1,19 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
+**Work on the shots of a scene, and send it back.** In a film that is made of many projects, a scene does not have to stay one clip any more.
+
+- *Clip › Break up into its shots* (`Ctrl+B`) makes one clip of each shot. Trim them, move them or leave some out. They go on showing what is drawn in the scene. *Put back as one clip* makes one of them again.
+- Clips that you never trimmed get longer or shorter with their shots. Shots that are new in the scene are offered to you, and only come into your cut if you add them.
+- *File › Send to the scenes…* tells whoever draws a scene how you cut it. For every scene you see what will be sent, and you can add a few words.
+- The scene itself is not touched: what you send is a small file next to it. When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before and all drawings stay. *Ask something…* sends a question back.
+- In the film you see whether they took it, once they have saved the scene.
+
+**Notes about a shot** (`Shift+N` in *Edit*): write what should be different, and draw over the picture to show it. The picture itself is locked. A note stays with its drawing and is in no export. While drawing, notes are seen over the canvas until you tick them off, and *View › Notes…* lists them.
+
+Projects with notes, films with scenes that are broken up, and scenes that have answered a film cannot be opened by older versions. For all others nothing changes.
+
+## If you come from 0.12
+
 **A film can be made of many projects.** If every scene is an `.anima` file of its own, make one more project for the film, switch to *Edit* and import the scenes there. They are only linked: nothing is copied into the film, and when somebody saves a scene, the film shows the new version a few seconds later.
 
 - *Add new* on the left puts all scenes into the film, by name. Each is one clip with its pictures and sounds, which you cut, trim, punch in and mix like any other clip.

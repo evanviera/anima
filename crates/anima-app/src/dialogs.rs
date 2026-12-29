@@ -90,6 +90,10 @@ pub enum Dialog {
     Repeat(timing::Repeat),
     Stretch(timing::Stretch),
     Speed(film::Speed),
+    /// What a film sends to its scenes.
+    Tell(film::Sending),
+    /// What a film has sent to this project.
+    Letter(film::Reading),
     Bake(motion_tool::Bake),
     ConnectAi(ai::Setup),
     Update,
@@ -138,6 +142,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Repeat(r) => timing::repeat_dialog(ui, r, app),
             Dialog::Stretch(s) => timing::stretch_dialog(ui, s, app),
             Dialog::Speed(s) => film::speed_dialog(ui, s, app),
+            Dialog::Tell(s) => film::tell_dialog(ui, s, app),
+            Dialog::Letter(r) => film::letter_dialog(ui, r, app),
             Dialog::Bake(b) => motion_tool::bake_dialog(ui, b, app),
             Dialog::ConnectAi(s) => ai::setup_dialog(ui, s, app),
             Dialog::Update => update::dialog(ui, app),

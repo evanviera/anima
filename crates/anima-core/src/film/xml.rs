@@ -82,7 +82,7 @@ struct Sender<'a> {
 }
 
 /// Letters that are fine in file names everywhere.
-fn file_name(name: &str) -> String {
+pub(super) fn file_name(name: &str) -> String {
     let ok = |c: char| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c };
     let name: String = name.trim().chars().map(ok).take(80).collect();
     let name = name.trim_matches(['.', ' ']);
@@ -222,6 +222,7 @@ impl Sender<'_> {
             Source::Sound(c) => format!("sound {}", c.id),
             Source::Movie(m) => format!("sound of {}", m.id),
             Source::Linked(l) => format!("sound of {}", l.id),
+            Source::Part(o) => format!("sound of {} {} {}", o.scene.id, o.which.key, o.which.nth),
             _ => return None,
         };
         let (strip, from, key) = if plain && s.from >= need.0 as f64 {

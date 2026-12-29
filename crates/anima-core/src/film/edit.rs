@@ -31,7 +31,7 @@ pub enum Trim {
 
 /// New link numbers for the second halves of strips that were cut together.
 #[derive(Default)]
-struct Relink(HashMap<u64, u64>);
+pub(super) struct Relink(HashMap<u64, u64>);
 
 impl Relink {
     fn of(&mut self, link: Option<u64>) -> Option<u64> {
@@ -55,7 +55,7 @@ fn stretch_push<T: Between>(k: &mut Keyed<T>, shift: i64, old: u32, new: u32) {
 
 impl Strip {
     /// Moves the start by some frames. The picture stays where it is in time.
-    fn move_start(&mut self, by: i64) {
+    pub(super) fn move_start(&mut self, by: i64) {
         let old = self.len;
         self.start = (self.start as i64 + by).max(0) as u32;
         self.len = (self.len as i64 - by).max(1) as u32;
@@ -66,7 +66,7 @@ impl Strip {
         self.volume.shift(-by as i32);
     }
 
-    fn move_end(&mut self, by: i64) {
+    pub(super) fn move_end(&mut self, by: i64) {
         let old = self.len;
         self.len = (self.len as i64 + by).clamp(1, MAX_FRAME as i64) as u32;
         self.whole = false;
@@ -74,7 +74,7 @@ impl Strip {
     }
 
     /// Cuts it in two at `n` frames from its start and returns the rest.
-    fn split(&mut self, n: u32, links: &mut Relink) -> Strip {
+    pub(super) fn split(&mut self, n: u32, links: &mut Relink) -> Strip {
         let mut rest = Strip { id: new_id(), link: links.of(self.link), dissolve: 0, whole: false, ..self.clone() };
         rest.start += n;
         rest.len -= n;
@@ -88,7 +88,7 @@ impl Strip {
     }
 
     /// How far an edge may move because of what there is of the source.
-    fn room(&self, p: &Project, edge: Edge) -> Range<i64> {
+    pub(super) fn room(&self, p: &Project, edge: Edge) -> Range<i64> {
         let mut r = match edge {
             Edge::Start => -(MAX_FRAME as i64)..self.len as i64 - 1,
             Edge::End => 1 - self.len as i64..MAX_FRAME as i64,
@@ -107,7 +107,7 @@ impl Strip {
     }
 
     /// Changes how fast it runs, and with it how long it is.
-    fn pace(&mut self, len: u32) {
+    pub(super) fn pace(&mut self, len: u32) {
         let k = self.len as f64 / len as f64;
         let scale = |f: i32| (f as f64 / k).round() as i32;
         fn keys<T: Between>(v: &mut Keyed<T>, scale: impl Fn(i32) -> i32) {
@@ -125,7 +125,7 @@ impl Strip {
 
 impl Track {
     /// Takes away everything that lies in a stretch of time.
-    fn clear(&mut self, r: &Range<u32>, links: &mut Relink) {
+    pub(super) fn clear(&mut self, r: &Range<u32>, links: &mut Relink) {
         let mut out = Vec::with_capacity(self.strips.len() + 1);
         for mut s in std::mem::take(&mut self.strips) {
             if s.end() <= r.start || s.start >= r.end {
@@ -619,6 +619,7 @@ impl Cut {
 
     /// See [`Project::follow_shots`].
     pub(super) fn follow(&mut self, p: &Project) {
+        self.follow_parts(p);
         let whole: Vec<u64> = {
             let mut list: Vec<_> = self.strips().filter(|(_, s)| s.whole).collect();
             // Pictures first: they are what the rest goes by.
@@ -628,7 +629,7 @@ impl Cut {
         for id in whole {
             let Some((at, i)) = self.find(id) else { continue };
             let s = self.track(at).strips[i].clone();
-            let Some((from, len)) = s.whole_of(p) else { continue };
+            let Some((from, len, speed)) = s.whole_of(p) else { continue };
             let end = s.end();
             if len > s.len {
                 let tied = !at.video && s.link.is_some();
@@ -640,7 +641,7 @@ impl Cut {
             }
             let strip = Arc::make_mut(&mut self.track_mut(at).strips[i]);
             let old = strip.len;
-            (strip.from, strip.len) = (from, len);
+            (strip.from, strip.len, strip.speed) = (from, len, speed);
             stretch_push(&mut strip.view, 0, old, len);
             if len < s.len {
                 let tied = !at.video && s.link.is_some();
@@ -650,7 +651,7 @@ impl Cut {
                     for o in sound {
                         if let Some(o) = self.strip_mut(o).filter(|o| o.whole && o.source == s.source && o.end() == end)
                         {
-                            (o.from, o.len) = (from, len);
+                            (o.from, o.len, o.speed) = (from, len, speed);
                         }
                     }
                     self.close_gap(&(s.start + len..end));

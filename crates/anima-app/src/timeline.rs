@@ -412,6 +412,9 @@ fn shot_card(app: &mut App, ui: &Ui, rect: Rect, i: usize, r: &Response, picked:
         let way = vec![at(3.2, 6.2), at(5.2, 8.4), at(8.9, 3.9)];
         p.add(egui::Shape::line(way, Stroke::new(1.6, Color32::WHITE)));
     }
+    if !crate::film::notes::frames(&app.project, i).is_empty() {
+        crate::film::notes::flag(p, card.right_top() + vec2(-12.0, 3.0), 13.0);
+    }
     let y = rect.bottom() - 9.0;
     let len =
         p.text(pos2(rect.right(), y), Align2::RIGHT_CENTER, shot.range().len(), FontId::proportional(10.0), theme::DIM);
@@ -680,6 +683,10 @@ fn paint_ruler(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
             p.rect_filled(Rect::from_two_pos(pos2(x, rect.top()), pos2(x + dir * 2.5, rect.bottom())), 0.0, c);
             p.rect_filled(Rect::from_two_pos(pos2(x, rect.top()), pos2(x + dir * 7.0, rect.top() + 2.5)), 0.0, c);
         }
+    }
+
+    for f in crate::film::notes::frames(&app.project, app.cursor.shot) {
+        crate::film::notes::flag(&p, pos2(g.x(f as f32) + 1.0, rect.top()), rect.height());
     }
 
     let frame = app.cursor.frame;

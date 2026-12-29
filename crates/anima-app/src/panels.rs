@@ -52,6 +52,12 @@ fn modes(app: &mut App, ui: &mut Ui) {
                 app.go(mode);
             }
         }
+        if let Some(news) = app.letter_news() {
+            ui.add_space(gap + 6.0);
+            if ui.button(egui::RichText::new(news).color(theme::ACCENT)).clicked() {
+                app.show_letters();
+            }
+        }
         if let Some(news) = app.updates.news() {
             ui.add_space(gap + 6.0);
             if ui.button(egui::RichText::new(news).color(theme::ACCENT)).clicked() {

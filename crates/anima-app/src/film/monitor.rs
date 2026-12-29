@@ -491,6 +491,9 @@ fn header(app: &mut App, ui: &mut Ui, r: Rect, source: bool, active: bool) {
         }
         return;
     }
+    if app.film.writing.is_some() {
+        return super::notes::options(app, ui, r);
+    }
     if app.film.tool == Tool::Punch {
         return punch_options(app, ui, r);
     }
@@ -673,17 +676,20 @@ fn paint_picture(ui: &Ui, r: Rect, picture: Option<egui::TextureId>) {
 /// Says so if a movie or a scene is not ready to be shown yet.
 fn waiting(ui: &Ui, r: Rect, project: &Project, cut: &Cut, frame: u32) {
     let seen = cut.active(true).filter_map(|t| t.at(frame));
-    let say = seen.filter_map(|s| match &s.source {
-        Source::Movie(m) => match m.progress() {
+    let say = seen.filter_map(|s| match (&s.source, s.source.scene()) {
+        (Source::Movie(m), _) => match m.progress() {
             Progress::Failed => Some(format!("“{}” cannot be read", m.name)),
             Progress::Working(k) if Moment::new(project, cut, frame).waits() => {
                 Some(format!("Preparing “{}”: {:.0} %", m.name, k * 100.0))
             }
             _ => None,
         },
-        Source::Linked(l) if l.is_waiting() => Some(format!("Loading “{}”", l.name)),
-        Source::Linked(l) if l.loaded().is_none() => {
+        (_, Some(l)) if l.is_waiting() => Some(format!("Loading “{}”", l.name)),
+        (_, Some(l)) if l.loaded().is_none() => {
             Some(format!("“{}” cannot be shown: {}", l.name, l.trouble().unwrap_or_default()))
+        }
+        (Source::Part(o), _) if o.is_gone() => {
+            Some(format!("“{}” is not in “{}” any more", o.which.name, o.scene.name))
         }
         _ => None,
     });
@@ -697,7 +703,10 @@ fn waiting(ui: &Ui, r: Rect, project: &Project, cut: &Cut, frame: u32) {
     }
 }
 
-fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
+fn film_picture(app: &mut App, ui: &mut Ui, mut area: Rect) {
+    if app.film.writing.is_some() {
+        area = super::notes::field(app, ui, area);
+    }
     let (project, ctx, cut) = (app.project.clone(), ui.ctx().clone(), app.cut());
     let aspect = project.width as f32 / project.height as f32;
     let ppp = ctx.pixels_per_point();
@@ -705,7 +714,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     if let Some((before, after)) = app.film.view.sides(&cut) {
         return two_up(app, ui, area, before, after);
     }
-    if app.film.tool == Tool::Punch && app.film.play.is_none() {
+    if app.film.tool == Tool::Punch && app.film.play.is_none() && app.film.writing.is_none() {
         if let Some(s) = punched(app, &cut) {
             return punch(app, ui, area, &s);
         }
@@ -734,7 +743,11 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
         return;
     }
 
+    if app.film.writing.is_some() {
+        return super::notes::draw(app, ui, r);
+    }
     let b = ui.interact(r, Id::unique("film-picture"), Sense::click_and_drag());
+    super::notes::show(app, ui, r);
     let top = cut.video.iter().enumerate().rev().filter(|(_, t)| t.on);
     let seen: Vec<(Place, Arc<Strip>)> =
         top.filter_map(|(i, t)| Some((Place::video(i), t.at(frame)?.clone()))).filter(|s| s.1.on).collect();
@@ -787,7 +800,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
     if b.double_clicked() {
         match b.interact_pointer_pos().and_then(under) {
             Some((_, s)) if matches!(s.source, Source::Shot(_)) => app.draw_on(s.id, None),
-            Some((_, s)) if matches!(s.source, Source::Linked(_)) => {
+            Some((_, s)) if s.source.scene().is_some() => {
                 let n = s.source_frame(frame as i64 - s.start as i64).max(0) as u32;
                 app.open_source(s.source.clone(), n);
             }
@@ -796,7 +809,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, area: Rect) {
         }
     }
     b.context_menu(|ui| {
-        for d in [Do::Draw, Do::Use(Tool::Punch), Do::ResetZoom, Do::Freeze, Do::Match, Do::Title] {
+        for d in [Do::Draw, Do::Note, Do::Use(Tool::Punch), Do::ResetZoom, Do::Freeze, Do::Match, Do::Title] {
             crate::commands::item(app, ui, crate::commands::Cmd::Film(d));
         }
     });
