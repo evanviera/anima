@@ -3,7 +3,7 @@
 use crate::blend::{over, BlendMode};
 use crate::geom::{Affine, IRect};
 use crate::motion::join;
-use crate::pic::{mix, warp, Pic, Rgba, CLEAR};
+use crate::pic::{mix, warp_as, Outside, Pic, Rgba, CLEAR};
 use crate::render::{drawn, flatten_reduced, group_end, Step};
 use std::ops::Range;
 
@@ -54,10 +54,21 @@ fn flat(steps: &[Step], m: &Affine, rect: IRect, paper: Rgba) -> Pic {
     // result can be and takes a fraction of the memory.
     let shrink = inv.a.hypot(inv.b).max(inv.c.hypot(inv.d));
     let level = (shrink.max(1.0).log2() + 1e-4).floor().min(7.0) as u32;
-    let area = inv.map_rect(&rect).inflate(4 << level).intersect(&drawn(steps));
+    let (drawn, near) = (drawn(steps), 4 << level);
+    if drawn.is_empty() {
+        return Pic::new(rect);
+    }
+    // Paper goes on past everything that is drawn. It has to end somewhere,
+    // but not right at the paint, and not with an edge that gets sharpened:
+    // that would be seen as a line.
+    let (drawn, outside) = match paper[3] > 0.0 {
+        true => (drawn.inflate(near), Outside::Frame),
+        false => (drawn, Outside::Nothing),
+    };
+    let area = inv.map_rect(&rect).inflate(near).intersect(&drawn);
     let pic = flatten_reduced(steps, area, level, paper);
     let size = (1u32 << level) as f32;
-    warp(&pic, &Affine::scale(size, size).then(m), rect)
+    warp_as(&pic, &Affine::scale(size, size).then(m), rect, outside)
 }
 
 struct View<'a> {
@@ -164,6 +175,7 @@ mod tests {
     use super::*;
     use crate::doc::{Instance, Layer, Project};
     use crate::image::{Image, Px};
+    use crate::pic::warp;
     use crate::render::{colors, compose, flatten, steps};
     use std::sync::Arc;
 
@@ -249,6 +261,43 @@ mod tests {
             let w = r.width() as usize;
             for y in 3..r.height() as usize - 3 {
                 assert!(close(&got[y * w + 3..(y + 1) * w - 3], &want[y * w + 3..(y + 1) * w - 3], by), "{k} row {y}");
+            }
+        }
+    }
+
+    /// Sharpening the end of what is drawn would show as a line around it.
+    #[test]
+    fn coloured_paper_has_no_line_around_a_drawing() {
+        // Paint in the middle of a drawing that ends far away from it.
+        let area = IRect::new(50, 40, 210, 170);
+        let spot = IRect::new(110, 90, 140, 120);
+        let px: Vec<Px> = (0..area.area() as i32)
+            .map(|i| (area.x0 + i % area.width(), area.y0 + i / area.width()))
+            .map(|(x, y)| if spot.contains(x, y) { [200, 40, 30, 255] } else { [0; 4] })
+            .collect();
+        let mut p = Project::new("p", 300, 200, 24.0);
+        let layer = Layer::with_instances("p", 0, vec![Instance::new(Arc::new(Image::from_pixels(area, &px)), 1)]);
+        p.shot_mut(0).layers = vec![Arc::new(layer)];
+        let s = steps(&p.shots[0].layers, 0, &[], &colors(&p.shots[0].layers, 0, p.canvas()));
+        let turned = Affine::rotate(0.2).then(&Affine::translate(20.0, -10.0));
+        for color in [[250, 244, 230], [90, 110, 90]] {
+            let paper = crate::render::paper_rgba(Some(color));
+            let color = [color[0], color[1], color[2], 255];
+            for k in [0.1, 0.3, 0.5, 0.6547, 0.9, 1.0, 1.31, 2.7] {
+                for m in [
+                    Affine::scale(k, k),
+                    Affine::scale(k, k).then(&Affine::translate(0.3, 0.6)),
+                    turned.then(&Affine::scale(k, k)),
+                ] {
+                    let r = IRect::from_size((300.0 * k) as u32, (200.0 * k) as u32);
+                    let got = view(&s, &|_| m, r, paper).to_px();
+                    let near = m.map_rect(&spot).inflate(6 + 3 * k.ceil() as i32);
+                    for (i, c) in got.iter().enumerate() {
+                        let (x, y) = (i as i32 % r.width(), i as i32 / r.width());
+                        assert!(near.contains(x, y) || *c == color, "{k}: {c:?} at {x}, {y}");
+                    }
+                    assert!(got.iter().any(|c| *c != color), "{k}: the paint is there");
+                }
             }
         }
     }
