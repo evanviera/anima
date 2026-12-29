@@ -8,10 +8,10 @@ pub mod microphone;
 mod output;
 
 use crate::app::App;
-use crate::files::workers;
 use anima_core::sound::{Clip, Mix};
+use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The sound may be this far off, in seconds, before it jumps to catch up.
@@ -212,10 +212,19 @@ impl Speaker {
 }
 
 /// Reads clips in the background, so that they are ready to be heard and seen.
+/// Many can take long, and nobody has to wait for them to open or save.
 pub fn prepare(clips: Vec<Arc<Clip>>, ctx: &egui::Context) {
+    static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+        let name = |i| format!("sounds {i}");
+        rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(name).build().expect("threads")
+    });
+    static BEGUN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
     for clip in clips.into_iter().filter(|c| c.ready().is_none() && c.lost().is_none()) {
+        if !BEGUN.lock().unwrap_or_else(PoisonError::into_inner).insert(clip.id) {
+            continue;
+        }
         let ctx = ctx.clone();
-        workers().spawn(move || {
+        POOL.spawn(move || {
             clip.audio();
             ctx.request_repaint();
         });

@@ -6,7 +6,7 @@
 
 use super::{Cut, Linked, Piece, Source, Strip, Which};
 use crate::camera::Pose;
-use crate::doc::{new_key, Project};
+use crate::doc::{new_key, Project, MAX_FRAME};
 use crate::geom::Affine;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -127,7 +127,12 @@ impl Cut {
     /// What a note at a frame of the film is about.
     pub fn pin(&self, p: &Project, frame: u32) -> Option<Pin> {
         let s = self.main_at(p, frame)?;
-        let n = frame as i64 - s.start as i64;
+        Cut::pin_in(p, s, frame - s.start)
+    }
+
+    /// The same for the `n`th frame of a strip.
+    fn pin_in(p: &Project, s: &Strip, n: u32) -> Option<Pin> {
+        let n = n as i64;
         let own = |v: f64, all: Option<f64>| v.min(all.map_or(f64::MAX, |a| a - 1.0)).max(0.0) as u32;
         let (scene, shot, frame) = match &s.source {
             Source::Shot(id) => {
@@ -148,35 +153,67 @@ impl Cut {
             }
             _ => return None,
         };
+        // A title or a picture is no shot, and nobody would find the note there.
+        let none = |l: &Arc<Linked>| l.loaded().is_some_and(|l| l.project.shot_by_key(shot.key).is_none());
+        if scene.is_some_and(none) {
+            return None;
+        }
         Some(Pin { strip: s.id, scene: scene.cloned(), shot, frame })
     }
 
     /// Where the film shows what a note is about: in which strips, and at which
     /// frames of the film.
     pub fn places_of(&self, p: &Project, note: &Note) -> Vec<(u64, u32)> {
+        // From where to where a frame is seen. The first and the last one stay
+        // for as long as somebody looks.
+        let ends = |frame: f64, first: f64, last: f64| {
+            let end = if frame >= last { MAX_FRAME as f64 } else { frame + 1.0 };
+            [if frame <= first { -(MAX_FRAME as f64) } else { frame }, end]
+        };
+        let edge = |ends: [f64; 2], speed: f64| ends[(speed < 0.0) as usize];
+        let whole = |v: f64| (v - 1e-3).ceil();
+        let of_shot = |all: Option<f64>| ends(note.frame as f64, 0.0, all.map_or(f64::MAX, |a| a - 1.0));
         let place = |s: &Strip| {
-            // The frame of the source that is seen there, in frames of the film.
-            let at = match (&s.source, &note.scene) {
+            let extent;
+            // The frame of the source, and how many there are per frame of the film.
+            let (at, rate, shot) = match (&s.source, &note.scene) {
                 (Source::Shot(id), None) => {
-                    p.shot_by_id(*id).filter(|o| o.key == note.shot.key).map(|_| note.frame as f64)?
+                    let shot = p.shot_by_id(*id).filter(|o| o.key == note.shot.key)?;
+                    (of_shot(Some(shot.len() as f64)), 1.0, &note.shot)
                 }
                 (Source::Linked(l), Some(o)) if l.id == o.id => {
-                    let e = l.extent();
-                    let piece = Piece::find(&e.pieces, &note.shot)?;
-                    let at = (piece.place(note.frame as f64) - 1e-3).ceil();
-                    (piece.at as f64..piece.end() as f64).contains(&at).then_some(at / e.rate(p.fps))?
+                    extent = l.extent();
+                    let seen = |piece: &Piece| {
+                        // The scene may show it for more than one frame.
+                        let own = of_shot(piece.all);
+                        let start = whole(piece.place(edge(own, piece.speed))).max(piece.at as f64);
+                        let end = whole(piece.place(edge(own, -piece.speed))).min(piece.end() as f64);
+                        (start < end).then_some(if s.speed < 0.0 { end - 1.0 } else { start })
+                    };
+                    // Its shot may have been cut in pieces since.
+                    let pieces = extent.pieces.iter().filter(|o| o.which.key == note.shot.key);
+                    let mut pieces: Vec<&Piece> = pieces.collect();
+                    if pieces.is_empty() {
+                        pieces.extend(Piece::find(&extent.pieces, &note.shot));
+                    }
+                    let (piece, at) = pieces.into_iter().find_map(|p| Some((p, seen(p)?)))?;
+                    let range = &extent.range;
+                    (ends(at, range.start as f64, range.end as f64 - 1.0), extent.rate(p.fps), &piece.which)
                 }
-                (Source::Part(l), Some(o)) if l.scene.id == o.id && l.which == note.shot => {
-                    note.frame as f64 / l.scene.extent().rate(p.fps)
+                (Source::Part(l), Some(o)) if l.scene.id == o.id && l.which.key == note.shot.key => {
+                    (of_shot(l.available()), l.scene.extent().rate(p.fps), &l.which)
                 }
                 _ => return None,
             };
-            let n = if s.speed == 0.0 {
-                (s.source_frame(0) == at.round() as i64).then_some(0.0)
+            let n = if s.speed == 0.0 { -1.0 } else { whole((edge(at, s.speed) / rate - s.from) / s.speed) };
+            // It may have begun before the strip does.
+            let n = if n < 0.0 {
+                let first = Cut::pin_in(p, s, 0).is_some_and(|o| o.shot == *shot && o.frame == note.frame);
+                first.then_some(0)?
             } else {
-                s.when(at).map(|n| (n - 1e-3).ceil())
+                (n < s.len as f64).then_some(n as u32)?
             };
-            n.filter(|n| *n >= 0.0 && *n < s.len as f64).map(|n| (s.id, s.start + n as u32))
+            Some((s.id, s.start + n))
         };
         self.video.iter().flat_map(|t| &t.strips).filter_map(|s| place(s)).collect()
     }

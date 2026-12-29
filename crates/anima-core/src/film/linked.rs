@@ -8,11 +8,12 @@
 //! version, and the film shows that.
 
 use super::part::{Alone, Part, Piece, Which};
-use super::{Cut, Source};
+use super::{Cut, Source, Strip};
 use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::{file, sound::Clip};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufRead, BufReader};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -92,7 +93,10 @@ impl Extent {
     /// its length, both in frames of a film, and how fast it runs.
     pub fn part(&self, which: &Which, fps: f32) -> Option<(f64, u32, f64)> {
         let (p, rate) = (Piece::find(&self.pieces, which)?, self.rate(fps));
-        Some((p.from / rate, (p.len as f64 / rate).round().clamp(1.0, MAX_FRAME as f64) as u32, p.speed))
+        // Where it is in the whole scene decides, so that all of them together
+        // are as long as that.
+        let at = |f: u32| ((f as f64 - self.range.start as f64) / rate).round();
+        Some((p.from / rate, (at(p.end()) - at(p.at)).clamp(1.0, MAX_FRAME as f64) as u32, p.speed))
     }
 }
 
@@ -120,13 +124,20 @@ pub struct Loaded {
     /// The clips of it, and each of them without the others.
     pub pieces: Arc<[Piece]>,
     pub(super) alone: Arc<[Alone]>,
+    /// Every shot of it, by its key, for clips that its film does not have.
+    pub(super) spare: Arc<HashMap<u64, Alone>>,
 }
 
 impl Loaded {
     fn new(project: Project) -> Loaded {
         let cut = project.film();
         let (pieces, alone): (Vec<_>, Vec<_>) = cut.pieces(&project).into_iter().unzip();
-        Loaded { project: Arc::new(project), cut, pieces: pieces.into(), alone: alone.into() }
+        let spare = |s: &Arc<crate::Shot>| {
+            let strip = Strip::new(Source::Shot(s.id), 0, s.len());
+            (s.key, Alone::of(strip, 0.0, 1.0, crate::comp::Looks::All))
+        };
+        let spare = Arc::new(project.shots.iter().map(spare).collect());
+        Loaded { project: Arc::new(project), cut, pieces: pieces.into(), alone: alone.into(), spare }
     }
 }
 
@@ -135,6 +146,10 @@ struct State {
     loaded: Option<Loaded>,
     extent: Extent,
     version: Option<Version>,
+    /// The copy that was read.
+    copy: PathBuf,
+    /// Where its file really is, as long as that is the same version.
+    real: Option<PathBuf>,
     /// Sounds and movies of the scene as they were when it was read.
     files: HashMap<PathBuf, Option<Version>>,
     /// Why the newest version is not what is seen.
@@ -224,26 +239,35 @@ impl Linked {
     }
 
     /// Reads the scene if there is a new version of it, and the scenes that are
-    /// in it. `above` are the files that show it: nothing can be a part of
-    /// itself. True if there is something new to be seen. Slow.
+    /// in it. `above` are the files that show it, where they really are: nothing
+    /// can be a part of itself. True if there is something new to be seen. Slow.
     pub fn refresh(&self, above: &mut Vec<PathBuf>) -> bool {
         let _one = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        if above.len() >= MAX_DEPTH || above.iter().any(|a| same_file(a, &self.path)) {
+        let now = Version::of(&self.path);
+        let known = {
+            let s = self.state();
+            s.real.clone().filter(|_| now.is_some() && s.version == now)
+        };
+        let own = known.unwrap_or_else(|| real(&self.path));
+        self.state().real = Some(own.clone());
+        if above.len() >= MAX_DEPTH || above.contains(&own) {
             return self.fail("it would be shown inside of itself".into(), false);
         }
-        let mut new = self.read();
+        let mut new = self.read(now);
         let Some(Loaded { project, .. }) = self.loaded() else { return new };
-        above.push(self.path.clone());
+        above.push(own);
         let inside = project.scenes().iter().fold(false, |new, l| l.refresh(above) | new);
         above.pop();
-        // Its film may have to make room for them.
-        let mut p = (*project).clone();
-        if inside && p.follow_shots() {
-            let loaded = Loaded::new(p);
-            let mut s = self.state();
-            (s.extent, s.loaded) = (Extent::of(&loaded), Some(loaded));
-            drop(s);
-            CHANGES.fetch_add(1, Relaxed);
+        if inside {
+            // Its film may have to make room for them.
+            let mut p = (*project).clone();
+            if p.follow_shots() {
+                let loaded = Loaded::new(p);
+                let mut s = self.state();
+                (s.extent, s.loaded) = (Extent::of(&loaded), Some(loaded));
+                drop(s);
+                CHANGES.fetch_add(1, Relaxed);
+            }
         }
         new |= inside;
         new
@@ -263,11 +287,9 @@ impl Linked {
         news
     }
 
-    fn read(&self) -> bool {
-        let Some(now) = Version::of(&self.path) else {
-            // Better what it was than nothing.
-            let last = self.state().loaded.is_none().then(|| last_copy(&self.path)).flatten();
-            let old = last.is_some_and(|copy| self.take(&copy, None).is_ok());
+    fn read(&self, now: Option<Version>) -> bool {
+        let Some(now) = now else {
+            let old = self.read_last();
             return self.fail("its file was not found".into(), false) | old;
         };
         {
@@ -284,15 +306,50 @@ impl Linked {
             }
         }
         match copy_of(&self.path, now).and_then(|copy| {
+            if self.is_the_same(&copy) {
+                let mut s = self.state();
+                (s.version, s.again, s.copy) = (Some(now), None, copy.clone());
+                let news = s.trouble.take().is_some();
+                drop(s);
+                CHANGES.fetch_add(news as u64, Relaxed);
+                forget_copies(&self.path, &copy);
+                return Ok(news);
+            }
             let taken = self.take(&copy, Some(now));
             if taken.is_err() {
                 let _ = std::fs::remove_file(&copy);
             }
-            taken
+            taken.map(|_| true)
         }) {
-            Ok(()) => true,
-            Err(e) => self.fail(e, true),
+            Ok(news) => news,
+            Err(e) => {
+                let old = self.read_last();
+                self.fail(e, true) | old
+            }
         }
+    }
+
+    /// Better what it was than nothing: reads the last copy if nothing is there
+    /// yet.
+    fn read_last(&self) -> bool {
+        let last = self.state().loaded.is_none().then(|| last_copy(&self.path)).flatten();
+        last.is_some_and(|copy| {
+            let taken = self.take(&copy, None);
+            if taken.is_err() {
+                let _ = std::fs::remove_file(&copy);
+            }
+            taken.is_ok()
+        })
+    }
+
+    /// Whether what was read is just like this. Programs that keep folders in
+    /// step sometimes only give a file another time.
+    fn is_the_same(&self, copy: &Path) -> bool {
+        let (old, files) = {
+            let s = self.state();
+            (s.loaded.as_ref().map(|_| s.copy.clone()), s.files.clone())
+        };
+        old.is_some_and(|old| same_bytes(&old, copy)) && files.iter().all(|(f, v)| Version::of(f) == *v)
     }
 
     /// Shows a copy from now on.
@@ -313,7 +370,7 @@ impl Linked {
         let loaded = Loaded::new(p);
         let mut s = self.state();
         s.extent = Extent::of(&loaded);
-        (s.loaded, s.version, s.files) = (Some(loaded), version, files);
+        (s.loaded, s.version, s.files, s.copy) = (Some(loaded), version, files, copy.to_owned());
         (s.trouble, s.again) = (None, None);
         drop(s);
         CHANGES.fetch_add(1, Relaxed);
@@ -346,9 +403,14 @@ fn keep(new: &mut Project, old: &Project, same: &dyn Fn(&Path) -> bool) {
     swaps.iter().for_each(|(from, to)| new.replace_media(from, to));
 }
 
+/// The one of all paths to a file that is the same for all of them.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
 /// Whether two paths lead to the same file.
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    a == b || real(a) == real(b)
 }
 
 fn hash(v: impl Hash) -> u64 {
@@ -383,6 +445,31 @@ fn copy_of(path: &Path, version: Version) -> Result<PathBuf, String> {
     }
     touch(&to);
     Ok(to)
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let len = |f: &std::fs::File| f.metadata().map(|m| m.len()).ok();
+    let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    if len(&a).is_none() || len(&a) != len(&b) {
+        return false;
+    }
+    const PART: usize = 1 << 16;
+    let (mut a, mut b) = (BufReader::with_capacity(PART, a), BufReader::with_capacity(PART, b));
+    loop {
+        let n = match (a.fill_buf(), b.fill_buf()) {
+            (Ok(x), Ok(y)) if x.is_empty() || y.is_empty() => return x.len() == y.len(),
+            (Ok(x), Ok(y)) => {
+                let n = x.len().min(y.len());
+                if x[..n] != y[..n] {
+                    return false;
+                }
+                n
+            }
+            _ => return false,
+        };
+        a.consume(n);
+        b.consume(n);
+    }
 }
 
 /// So that it counts as used.
@@ -475,8 +562,9 @@ impl Project {
     pub fn refresh_scenes(&self, own: Option<&Path>) -> bool {
         const AT_ONCE: usize = 4;
         let (scenes, next, new) = (self.scenes(), AtomicUsize::new(0), AtomicBool::new(false));
+        let own = own.map(real);
         let work = || {
-            let mut above: Vec<PathBuf> = own.map(Path::to_owned).into_iter().collect();
+            let mut above: Vec<PathBuf> = own.iter().cloned().collect();
             while let Some(l) = scenes.get(next.fetch_add(1, Relaxed)) {
                 new.fetch_or(l.refresh(&mut above), Relaxed);
             }
@@ -518,7 +606,10 @@ impl Project {
     /// not what is in their files now: which one, and why.
     pub fn scenes_in_trouble(&self) -> Vec<(Arc<Linked>, String)> {
         let film = self.film();
-        let shown = |l: &Arc<Linked>| film.strips().any(|(_, s)| s.source.scene().is_some_and(|o| o.id == l.id));
+        let on = |s: &Arc<Strip>| s.on && s.start < film.range().end && film.range().start < s.end();
+        let strips = [true, false].into_iter().flat_map(|v| film.active(v)).flat_map(|t| &t.strips);
+        let seen: HashSet<u64> = strips.filter(|s| on(s)).filter_map(|s| Some(s.source.scene()?.id)).collect();
+        let shown = |l: &Arc<Linked>| seen.contains(&l.id);
         let mut out = Vec::new();
         for l in self.scenes().into_iter().filter(|l| shown(l)) {
             out.extend(l.trouble().map(|e| (l.clone(), e)));
@@ -531,6 +622,7 @@ impl Project {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::comp::{Kind, Look, Looks, Node};
     use crate::doc::{Instance, Layer, Shot};
     use crate::film::{final_px, movie::Progress, Moment, Movie, Place, Strip, Trim};
     use crate::image::Px;
@@ -815,6 +907,82 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_scene_can_be_shown_without_its_looks() {
+        let dir = Folder::new("looks");
+        let path = dir.at("a.anima");
+        let level = |name: &str, high: f32| {
+            let mut l = Look::new(name);
+            let id = l.add(Node::new(Kind::Levels, [0.0; 2]));
+            l.node_mut(id).unwrap().set_number("high", high);
+            assert!(l.insert_in(l.links[0], id));
+            Arc::new(l)
+        };
+        let plain = scene(2, 2);
+        let mut own = plain.clone();
+        own.looks = vec![level("own", 60.0), level("all", 30.0)];
+        own.shot_mut(0).look = Some(own.looks[0].id);
+        let mut all = own.clone();
+        all.film_look = Some(all.looks[1].id);
+        save(&all, &path);
+        let l = Arc::new(Linked::open(&path).unwrap());
+        let mut p = film(&[&l, &l]);
+        let small = |p: &Project, f: u32| {
+            let cut = p.film();
+            let m = Moment { scale: 0.5, ..Moment::new(p, &cut, f) };
+            (m.picture().unwrap().to_px(), m.stamp())
+        };
+        let shows = |p: &Project, f: u32, as_in: &Project| {
+            assert!(px(p, f) == px(as_in, f % 4), "frame {f}");
+            assert!(small(p, f).0 == small(as_in, f % 4).0, "frame {f}, smaller");
+        };
+        assert!(px(&plain, 0) != px(&own, 0) && px(&own, 0) != px(&all, 0));
+        (0..8).for_each(|f| shows(&p, f, &all));
+        let stamps = |p: &Project| (0..8).map(|f| small(p, f).1).collect::<Vec<_>>();
+        let mut known = vec![stamps(&p)];
+        // Only the first clip.
+        let id = p.film().video[0].strips[0].id;
+        for (looks, as_in) in [(Looks::Shot, &own), (Looks::None, &plain)] {
+            p.film_mut().strip_mut(id).unwrap().looks = looks;
+            (0..4).for_each(|f| shows(&p, f, as_in));
+            (4..8).for_each(|f| shows(&p, f, &all));
+            known.push(stamps(&p));
+        }
+        assert!(known[0][0] != known[1][0] && known[1][0] != known[2][0] && known[0][4..] == known[2][4..]);
+        // All of them. What a clip leaves out stays out.
+        p.film_mut().looks = Looks::Shot;
+        (0..4).for_each(|f| shows(&p, f, &plain));
+        (4..8).for_each(|f| shows(&p, f, &own));
+        p.film_mut().looks = Looks::None;
+        (0..8).for_each(|f| shows(&p, f, &plain));
+        // It is kept, and also for the shots of a scene. New clips are like the
+        // others of the same scene.
+        let film_path = dir.at("film.anima");
+        save(&p, &film_path);
+        let q = file::load(&film_path).unwrap();
+        assert_eq!((q.film().looks, q.film().video[0].strips[0].looks), (Looks::None, Looks::None));
+        p.film_mut().looks = Looks::All;
+        p.film_mut().strip_mut(id).unwrap().looks = Looks::Shot;
+        assert_eq!(p.film().looks_for(&Source::Linked(l.clone())), Looks::All, "they are not the same");
+        let cut = p.film_mut();
+        cut.remove(&[cut.video[0].strips[1].id], false);
+        let made = cut.break_up(&[id], 24.0);
+        assert_eq!((made.len(), cut.looks_for(&Source::Linked(l.clone()))), (2, Looks::Shot));
+        (0..4).for_each(|f| shows(&p, f, &own));
+        let as_it_is = p.clone();
+        let whole = p.film_mut().put_together(&as_it_is, &l, &made)[0];
+        assert_eq!(p.film().strip(whole).unwrap().looks, Looks::Shot);
+        // A film in a film: whoever made the inner one has turned them off.
+        let mut reel = film(&[&l]);
+        reel.film_mut().looks = Looks::None;
+        save(&reel, &film_path);
+        let mut outer = film(&[&Arc::new(Linked::open(&film_path).unwrap())]);
+        (0..4).for_each(|f| shows(&outer, f, &plain));
+        let id = outer.film().video[0].strips[0].id;
+        outer.film_mut().break_up(&[id], 24.0);
+        (0..4).for_each(|f| shows(&outer, f, &plain));
+    }
+
+    #[test]
     fn the_sounds_of_a_scene_are_heard_where_it_is() {
         let dir = Folder::new("sound");
         let (path, voice) = (dir.at("a.anima"), dir.at("voice.wav"));
@@ -889,8 +1057,34 @@ pub(super) mod tests {
         let l = Linked::open(&path).unwrap();
         let movie = || l.loaded().unwrap().project.movies()[0].clone();
         let before = movie();
+        // Only the time of it is another one.
+        let old = l.loaded().unwrap().project;
+        save(&s, &path);
+        assert!(!l.refresh(&mut Vec::new()) && Arc::ptr_eq(&l.loaded().unwrap().project, &old));
+        s.name = "changed".into();
         save(&s, &path);
         assert!(l.refresh(&mut Vec::new()) && Arc::ptr_eq(&movie(), &before));
         assert_eq!(movie().progress(), Progress::Missing);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_when_the_film_is_opened_is_seen_as_it_was() {
+        let dir = Folder::new("half");
+        let (path, film_path) = (dir.at("a.anima"), dir.at("film.anima"));
+        save(&scene(3, 4), &path);
+        let p = film(&[&Arc::new(Linked::open(&path).unwrap())]);
+        save(&p, &film_path);
+        // Only half of it has come from the others so far.
+        let all = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &all[..all.len() / 2]).unwrap();
+        let q = file::load(&film_path).unwrap();
+        q.refresh_scenes(None);
+        let l = q.scenes()[0].clone();
+        assert!(l.trouble().is_some() && px(&q, 5) == px(&p, 5));
+        std::thread::sleep(Duration::from_millis(12));
+        std::fs::write(&path, &all).unwrap();
+        l.insist();
+        q.refresh_scenes(None);
+        assert!(l.trouble().is_none() && px(&q, 5) == px(&p, 5));
     }
 }

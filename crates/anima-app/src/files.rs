@@ -13,7 +13,7 @@ use anima_core::{abr, export, file, palette, psd, storyboard, tvpaint, Layer, Pr
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Runs on the UI thread once background work is done.
 pub type Done = Box<dyn FnOnce(&mut App) + Send>;
@@ -47,6 +47,8 @@ pub struct Files {
     /// Files that were dropped at a time, and nobody knows where yet.
     dropped: Option<(Vec<PathBuf>, f64)>,
     next_id: u64,
+    /// How many projects have been opened. Tells one from the other.
+    pub opened: u64,
     pick: Option<Pick>,
     picking: bool,
     recovery: Option<Recovery>,
@@ -162,6 +164,7 @@ impl Files {
             tasks: Vec::new(),
             dropped: None,
             next_id: 1,
+            opened: 0,
             pick: None,
             picking: false,
             recovery: None,
@@ -204,6 +207,28 @@ impl Files {
         });
     }
 
+    /// Like [`Files::task`], for something that only this project is to get.
+    /// Nothing happens if another one is open by the time it is done.
+    pub fn task_here(&mut self, label: String, work: impl FnOnce() -> Done + Send + 'static) {
+        let opened = self.opened;
+        self.task(label.clone(), None, move || {
+            let done = work();
+            Box::new(move |app| {
+                if app.files.opened == opened {
+                    done(app);
+                } else {
+                    app.toast(format!("{label}: not done, as another project was opened"));
+                }
+            })
+        });
+    }
+
+    /// Dialogs for files are not shown.
+    #[cfg(test)]
+    pub fn no_picking(&mut self) {
+        (self.pick, self.picking) = (None, true);
+    }
+
     pub fn forget_recovery(&mut self) {
         self.recovery = None;
     }
@@ -219,6 +244,11 @@ pub fn stem(path: &Path) -> String {
 
 impl App {
     pub fn finish_jobs(&mut self, _ctx: &egui::Context) {
+        // Each step of a drag begins again with the film from before it, so
+        // whatever came in between would be gone.
+        if self.film.is_dragging() {
+            return;
+        }
         while let Ok(done) = self.files.rx.try_recv() {
             done(self);
         }
@@ -282,6 +312,7 @@ impl App {
 
     /// Does something that would lose unsaved work, after asking.
     pub fn ask_then(&mut self, after: After) {
+        self.finish_what_goes_on();
         if self.dirty() {
             self.dialog = Some(Dialog::Unsaved(after));
         } else {
@@ -326,9 +357,11 @@ impl App {
         if is_foreign(&path) {
             return self.open_converted(path, others);
         }
+        let now = Arc::downgrade(&self.project);
         self.files.task(format!("Opening {}", stem(&path)), None, move || {
             let r = file::load(&path).map(|p| (p.missing_files(), p));
             Box::new(move |app| match r {
+                Ok(_) if app.has_gone_on(&now) => app.ask_again(path, others),
                 Ok((missing, p)) => {
                     app.prefs.add_recent(&path);
                     app.show_project(p, Some(path));
@@ -343,12 +376,24 @@ impl App {
         });
     }
 
+    /// Whether there is unsaved work that was done since then.
+    fn has_gone_on(&self, then: &Weak<Project>) -> bool {
+        self.film.is_in_the_middle() || then.as_ptr() != Arc::as_ptr(&self.project) && self.dirty()
+    }
+
+    /// Opening took a while, and there is something to lose now.
+    fn ask_again(&mut self, path: PathBuf, others: Vec<PathBuf>) {
+        self.ask_then(After::Open([vec![path], others].concat()));
+    }
+
     fn open_converted(&mut self, path: PathBuf, others: Vec<PathBuf>) {
         let progress = Arc::new(Progress::default());
         let shown = (!PHOTOSHOP.contains(&extension(&path).as_str())).then(|| progress.clone());
+        let now = Arc::downgrade(&self.project);
         self.files.task(format!("Importing {}", stem(&path)), shown, move || {
             let r = convert(&path, &progress);
             Box::new(move |app| match r {
+                Ok(_) if app.has_gone_on(&now) => app.ask_again(path, others),
                 Ok((p, notes)) => {
                     app.prefs.add_recent(&path);
                     app.show_project(p, None);
@@ -409,7 +454,10 @@ impl App {
         });
     }
 
-    fn save_to(&mut self, path: PathBuf, after: Option<After>) {
+    pub fn save_to(&mut self, path: PathBuf, after: Option<After>) {
+        if self.project.scenes().iter().any(|l| l.path == path) {
+            return self.error(format!("“{}” is a scene of this film. Choose another name", stem(&path)));
+        }
         let project = self.project.clone();
         self.files.task(format!("Saving {}", stem(&path)), None, move || {
             let r = file::save(&project, &path);

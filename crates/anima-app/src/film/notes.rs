@@ -51,18 +51,22 @@ pub struct Writing {
     fresh: bool,
 }
 
-/// Where all notes are that are not done yet.
-pub fn flags(p: &Project, cut: &Cut) -> Vec<Flag> {
+/// Where all notes are that are not done yet, and those among them that are
+/// about something that is not in the film any more.
+pub fn flags(p: &Project, cut: &Cut) -> (Vec<Flag>, Vec<Arc<Note>>) {
     let done = |n: &Note| {
         let there = n.scene.as_ref().and_then(|l| l.loaded());
         n.done || there.is_some_and(|l| l.project.notes.iter().any(|o| o.key == n.key && o.done && o.says(n)))
     };
-    let mut out = Vec::new();
+    let (mut out, mut away) = (Vec::new(), Vec::new());
     for note in p.notes.iter().filter(|n| !done(n)) {
-        let places = cut.places_of(p, note).into_iter();
-        out.extend(places.map(|(strip, frame)| Flag { strip, frame, note: note.clone() }));
+        let places = cut.places_of(p, note);
+        if places.is_empty() {
+            away.push(note.clone());
+        }
+        out.extend(places.into_iter().map(|(strip, frame)| Flag { strip, frame, note: note.clone() }));
     }
-    out
+    (out, away)
 }
 
 /// A small flag that stands at a frame.
@@ -147,13 +151,21 @@ impl App {
         let Some(pin) = cut.pin(&self.project, frame) else {
             return self.toast("There is no shot here that a note could be about");
         };
-        let Some(s) = cut.strip(pin.strip) else { return };
-        let place = self.project.note_to_film(s, frame as i32 - s.start as i32);
         let talks = self.talks();
-        let there = talks.flags.iter().find(|f| f.frame == frame && f.strip == pin.strip);
+        let about = |n: &Note| n.shot == pin.shot && n.frame == pin.frame;
+        let there = talks.flags.iter().find(|f| f.strip == pin.strip && (f.frame == frame || about(&f.note)));
+        let strip = pin.strip;
         let note = there.map_or_else(|| Note::new(pin), |f| (*f.note).clone());
+        self.go_on_with(note, strip);
+    }
+
+    /// Changes a note that is seen at the playhead, in this clip.
+    fn go_on_with(&mut self, note: Note, strip: u64) {
+        let (cut, at) = (self.cut(), self.film.frame);
+        let Some(s) = cut.strip(strip) else { return };
+        let place = self.project.note_to_film(s, at as i32 - s.start as i32);
         self.film.notes.wipe = false;
-        self.film.writing = Some(Writing { note, at: frame, place, line: None, fresh: true });
+        self.film.writing = Some(Writing { note, at, place, line: None, fresh: true });
     }
 
     /// Keeps the note that is being written.
@@ -350,7 +362,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, r: Rect) {
         p.rect_filled(back.with_max_x(back.left() + 4.0), 2.0, RED);
         p.galley(back.min + vec2(13.0, 5.0), g, color);
         if b.on_hover_text("Click to change it").clicked() {
-            app.write_note();
+            app.go_on_with((*f.note).clone(), f.strip);
         }
     }
 }
@@ -370,6 +382,25 @@ pub(super) fn list(app: &mut App, ui: &mut Ui) {
             app.stop_film();
             app.go_to(f.frame);
         }
+    }
+    if talks.away.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.weak("About what is not in the film any more:");
+    for n in &talks.away {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Delete").clicked() {
+                    app.drop_note(n.key);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = format!("{}: {}", n.shot.name, n.title());
+                    let text = egui::Label::new(RichText::new(text).color(theme::DIM)).truncate();
+                    ui.add(text).on_hover_text(n.text.as_str());
+                });
+            });
+        });
     }
 }
 

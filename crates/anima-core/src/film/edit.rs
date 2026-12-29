@@ -7,7 +7,7 @@
 use super::{Cut, Place, Source, Strip, Track};
 use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::keyed::{Between, Keyed};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -152,7 +152,7 @@ impl Track {
     }
 
     /// Puts a strip on the track, over whatever is there.
-    fn put(&mut self, strip: Strip, links: &mut Relink) {
+    pub(super) fn put(&mut self, strip: Strip, links: &mut Relink) {
         self.clear(&strip.range(), links);
         let i = self.strips.partition_point(|s| s.start < strip.start);
         self.strips.insert(i, Arc::new(strip));
@@ -163,13 +163,6 @@ impl Track {
         for s in self.strips.iter_mut().filter(|s| s.start >= from) {
             Arc::make_mut(s).start = (s.start as i64 + by).clamp(0, MAX_FRAME as i64) as u32;
         }
-    }
-
-    /// Whether what starts at `r.end` or later can move up to `r.start`.
-    fn closes(&self, r: &Range<u32>) -> bool {
-        let i = self.strips.partition_point(|s| s.start < r.end);
-        let stays = i.checked_sub(1).map_or(0, |i| self.strips[i].end());
-        self.strips.get(i).is_none_or(|s| stays <= s.start - (r.end - r.start))
     }
 
     fn neighbours(&self, i: usize) -> (Option<&Arc<Strip>>, Option<&Arc<Strip>>) {
@@ -187,31 +180,84 @@ impl Cut {
         self.find(id).is_some_and(|(at, _)| !self.track(at).locked)
     }
 
-    /// Makes room of `len` frames at `at`.
-    fn open_gap(&mut self, at: u32, len: u32) {
-        self.open_tracks().for_each(|t| t.shift(at, len as i64));
+    /// Where on every open track begins what moves along with everything from
+    /// `at` on: a sound that comes before its picture, or the other way round,
+    /// goes with it, but not what `stays`.
+    fn moving(&self, at: u32, stays: &[u64]) -> Vec<(Place, u32)> {
+        let open = || self.tracks().filter(|(_, t)| !t.locked);
+        let late = |t: &Track| t.strips.partition_point(|s| s.start < at);
+        let early = |(place, t): (Place, &Track)| {
+            let first = late(t).checked_sub(1).map(|i| &t.strips[i]).filter(|s| s.end() > at && s.link.is_some());
+            let goes = |s: &&Arc<Strip>| {
+                let of = |o: &Arc<Strip>| o.link == s.link && o.source == s.source;
+                let near = |t: &Track| t.strips[late(t)..].iter().take_while(|o| o.start < s.end()).any(of);
+                open().any(|(p, t)| p != place && near(t))
+            };
+            (place, first.filter(|s| !stays.contains(&s.id)).filter(goes).map_or(at, |s| s.start))
+        };
+        open().map(early).collect()
+    }
+
+    /// Makes room of `len` frames at `at`, after what `stays`.
+    fn open_gap(&mut self, at: u32, len: u32, stays: &[u64]) {
+        for (place, from) in self.moving(at, stays) {
+            self.track_mut(place).shift(from, len as i64);
+        }
         self.markers.iter_mut().filter(|m| m.frame >= at).for_each(|m| m.frame += len);
     }
 
-    /// Moves everything after a stretch of time up to its start.
-    fn close_gap(&mut self, r: &Range<u32>) {
-        if r.is_empty() {
-            return;
+    /// Moves everything after a stretch of time up to its start. Where
+    /// something runs on into it, the track stays, unless that would part
+    /// sounds from their pictures: then what runs on ends sooner. Returns what
+    /// was closed, which is less if there is no room.
+    fn close_gap(&mut self, r: &Range<u32>) -> Range<u32> {
+        let mut len = r.end - r.start;
+        let (mut free, mut stuck) = (Vec::new(), Vec::new());
+        for (place, from) in self.moving(r.end, &[]) {
+            let t = self.track(place);
+            let i = t.strips.partition_point(|s| s.start < from);
+            let Some(next) = t.strips.get(i).map(|s| s.start) else { continue };
+            let end = i.checked_sub(1).map_or(0, |i| t.strips[i].end());
+            if end + len <= next { &mut free } else { &mut stuck }.push((place, i));
         }
-        let len = r.end - r.start;
-        self.open_tracks().filter(|t| t.closes(r)).for_each(|t| t.shift(r.end, -(len as i64)));
+        let links = |list: &[(Place, usize)]| -> HashSet<u64> {
+            list.iter().flat_map(|(at, i)| self.track(*at).strips[*i..].iter().filter_map(|s| s.link)).collect()
+        };
+        if !stuck.is_empty() {
+            let with = links(&free);
+            stuck.retain(|t| links(&[*t]).iter().any(|l| with.contains(l)));
+            for (at, i) in &stuck {
+                let t = self.track(*at);
+                // Something is left of every strip.
+                let least = i.checked_sub(1).map_or(0, |i| t.strips[i].start + 1);
+                len = len.min(t.strips[*i].start - least);
+            }
+        }
+        let r = r.end - len..r.end;
+        if len == 0 {
+            return r;
+        }
+        for (at, i) in free.into_iter().chain(stuck) {
+            let strips = &mut self.track_mut(at).strips;
+            let to = strips[i].start - len;
+            if let Some(s) = i.checked_sub(1).map(|i| &mut strips[i]).filter(|s| s.end() > to) {
+                let by = to as i64 - s.end() as i64;
+                Arc::make_mut(s).move_end(by);
+            }
+            strips[i..].iter_mut().for_each(|s| Arc::make_mut(s).start -= len);
+        }
         for m in &mut self.markers {
             m.frame = if m.frame >= r.end { m.frame - len } else { m.frame.min(r.start) };
         }
         self.markers.dedup_by_key(|m| m.frame);
+        r
     }
 
     /// Closes the gap at a frame of a track. False if there is none.
     pub fn remove_gap(&mut self, at: Place, frame: u32) -> bool {
         let t = self.track(at);
         let Some(gap) = t.gap(frame).filter(|g| !t.locked && g.end != u32::MAX) else { return false };
-        self.close_gap(&gap);
-        true
+        !self.close_gap(&gap).is_empty()
     }
 
     /// Cuts strips in two, together with those linked to them. `None` cuts
@@ -286,8 +332,7 @@ impl Cut {
                     }
                 }
             }
-            self.close_gap(&r);
-            closed.push(r);
+            closed.push(self.close_gap(&r));
         }
         closed
     }
@@ -316,7 +361,7 @@ impl Cut {
             let cuts = |(at, _): &(Place, Strip)| self.track(*at).at(start).filter(|s| s.start < start).map(|s| s.id);
             let through: Vec<u64> = strips.iter().filter_map(cuts).collect();
             self.split_at(Some(&through), start);
-            self.open_gap(start, end - start);
+            self.open_gap(start, end - start, &[]);
         }
         let mut links = Relink::default();
         for (at, s) in strips {
@@ -344,6 +389,10 @@ impl Cut {
             let have = if video { self.video.len() } else { self.audio.len() } as i32;
             let (Some(low), Some(high)) = (on().min(), on().max()) else { continue };
             let step = step.clamp(-low, (have - high).max(0));
+            // Nothing goes to a locked track.
+            let tracks = if video { &self.video } else { &self.audio };
+            let shut = |t: i32| tracks.get((t + step) as usize).is_some_and(|t| t.locked);
+            let step = if on().any(shut) { 0 } else { step };
             list.iter_mut()
                 .filter(|(p, _)| p.video == video)
                 .for_each(|(p, _)| p.track = (p.track as i32 + step) as usize);
@@ -401,10 +450,13 @@ impl Cut {
         if by == 0 {
             return 0;
         }
-        let end = self.strip(id).map_or(0, |s| s.end());
+        // Of those that begin together one may end first, such as a picture
+        // whose sound runs on.
+        let end = list.iter().map(|(at, i)| self.track(*at).strips[*i].end()).min().unwrap_or(0);
         let longer = if edge == Edge::End { by } else { -by };
         if trim == Trim::Ripple && longer > 0 {
-            self.open_gap(end, longer as u32);
+            let ids: Vec<u64> = list.iter().map(|(at, i)| self.track(*at).strips[*i].id).collect();
+            self.open_gap(end, longer as u32, &ids);
         }
         for (at, i) in list {
             let s = Arc::make_mut(&mut self.track_mut(at).strips[i]);
@@ -462,31 +514,36 @@ impl Cut {
             ids.into_iter().filter(|i| self.is_free(*i)).filter_map(|i| self.find(i)).collect()
         };
         let mut room = -(MAX_FRAME as i64)..MAX_FRAME as i64;
+        // Next to each other they move as one.
+        let goes = |at: Place, i: usize| list.contains(&(at, i));
         for (at, i) in &list {
             let t = self.track(*at);
             let s = &t.strips[*i];
             let (before, after) = t.neighbours(*i);
             let left = match before {
+                Some(b) if b.end() == s.start && goes(*at, i - 1) => i64::MIN..i64::MAX,
                 Some(b) if b.end() == s.start => b.room(p, Edge::End),
                 b => b.map_or(0, |b| b.end()) as i64 - s.start as i64..i64::MAX,
             };
             let right = match after {
+                Some(a) if a.start == s.end() && goes(*at, i + 1) => i64::MIN..i64::MAX,
                 Some(a) if a.start == s.end() => a.room(p, Edge::Start),
                 a => i64::MIN..a.map_or(MAX_FRAME, |a| a.start) as i64 - s.end() as i64,
             };
             room = room.start.max(left.start).max(right.start)..room.end.min(left.end).min(right.end);
         }
         let by = by.clamp(room.start.min(0), room.end.max(0));
-        for (at, i) in list.into_iter().filter(|_| by != 0) {
+        // The neighbours go by where everything was.
+        let was: Vec<Range<u32>> = list.iter().map(|(at, i)| self.track(*at).strips[*i].range()).collect();
+        for (&(at, i), was) in list.iter().zip(&was).filter(|_| by != 0) {
             let strips = &mut self.track_mut(at).strips;
-            let (start, end) = (strips[i].start, strips[i].end());
-            if let Some(b) = i.checked_sub(1).filter(|b| strips[*b].end() == start) {
+            if let Some(b) = i.checked_sub(1).filter(|b| !goes(at, *b) && strips[*b].end() == was.start) {
                 Arc::make_mut(&mut strips[b]).move_end(by);
             }
-            if let Some(a) = strips.get_mut(i + 1).filter(|a| a.start == end) {
+            if let Some(a) = strips.get_mut(i + 1).filter(|a| !goes(at, i + 1) && a.start == was.end) {
                 Arc::make_mut(a).move_start(by);
             }
-            Arc::make_mut(&mut strips[i]).start = (start as i64 + by) as u32;
+            Arc::make_mut(&mut strips[i]).start = (was.start as i64 + by) as u32;
         }
         by
     }
@@ -525,39 +582,50 @@ impl Cut {
     /// frame. They get longer or shorter. With `ripple` the rest moves along,
     /// otherwise the next strip is the limit.
     pub fn set_speed(&mut self, ids: &[u64], speed: f64, ripple: bool) {
-        for id in self.linked(ids) {
-            let Some((at, i)) = self.find(id).filter(|(at, _)| !self.track(*at).locked) else { continue };
-            let next = self.track(at).neighbours(i).1.map(|s| s.start);
-            let mut s = (*self.track(at).strips[i]).clone();
-            let old = s.range();
-            let used = s.used();
-            if speed == 0.0 {
-                (s.from, s.speed, s.whole, s.silent) = (s.source_frame(0) as f64, 0.0, false, true);
-            } else {
+        // Those that belong together, by their link or else their own number.
+        let mut groups: Vec<Vec<u64>> = Vec::new();
+        let mut known: HashMap<u64, usize> = HashMap::new();
+        let ids: HashSet<u64> = self.linked(ids).into_iter().collect();
+        for (_, s) in self.strips().filter(|(at, s)| ids.contains(&s.id) && !self.track(*at).locked) {
+            let n = *known.entry(s.link.unwrap_or(s.id)).or_insert(groups.len());
+            groups.resize(groups.len().max(n + 1), Vec::new());
+            groups[n].push(s.id);
+        }
+        for group in groups {
+            if group.iter().all(|i| self.strip(*i).is_some_and(|s| s.speed == speed)) {
+                continue;
+            }
+            // The rest goes by the first of them.
+            let all = group.clone();
+            let mut gap = 0..0;
+            for (n, id) in group.into_iter().enumerate() {
+                let (at, i) = self.find(id).expect("it was there");
+                let mut s = (*self.track(at).strips[i]).clone();
+                if speed == 0.0 {
+                    (s.from, s.speed, s.whole) = (s.source_frame(0) as f64, 0.0, false);
+                    self.track_mut(at).strips[i] = Arc::new(s);
+                    continue;
+                }
+                let (old, used) = (s.range(), s.used());
                 // One that stood still goes on from where it was.
                 let span = if s.speed == 0.0 { s.len as f64 } else { used.end - used.start };
                 let len = (span / speed.abs()).round().clamp(1.0, MAX_FRAME as f64) as u32;
-                let len = if ripple { len } else { len.min(next.map_or(MAX_FRAME, |n| n - s.start)) };
+                let next = |c: &Cut| c.track(at).neighbours(i).1.map_or(u32::MAX, |n| n.start) - s.start;
+                if n == 0 && ripple {
+                    if len > next(self) {
+                        self.open_gap(old.end, s.start + len - old.end, &all);
+                    }
+                    gap = (s.start + len).min(old.end)..old.end;
+                }
+                let len = len.min(next(self));
                 let turned = (s.speed < 0.0) != (speed < 0.0);
                 let start = if turned { s.position(s.len as f64) } else { s.from };
                 s.pace(len);
                 (s.from, s.speed) = (start, speed);
+                self.track_mut(at).strips[i] = Arc::new(s);
             }
-            let end = s.end();
-            let strips = &mut self.track_mut(at).strips;
-            if end > old.end && ripple {
-                // Those linked to it have been moved with the first one.
-                if strips.get(i + 1).is_some_and(|n| n.start < end) {
-                    self.open_gap(old.end, end - old.end);
-                }
-            }
-            self.track_mut(at).strips[i] = Arc::new(s);
-            if end < old.end && ripple {
-                let alone =
-                    !self.linked(&[id]).iter().any(|o| *o != id && self.strip(*o).is_some_and(|o| o.end() == old.end));
-                if alone {
-                    self.close_gap(&(end..old.end));
-                }
+            if !gap.is_empty() {
+                self.close_gap(&gap);
             }
         }
     }
@@ -578,7 +646,7 @@ impl Cut {
             id
         };
         let s = self.strip_mut(id)?;
-        (s.from, s.speed, s.whole, s.silent) = (picture as f64, 0.0, false, true);
+        (s.from, s.speed, s.whole) = (picture as f64, 0.0, false);
         Some(id)
     }
 
@@ -606,58 +674,67 @@ impl Cut {
 
     /// Ties strips together, or takes them apart if they are tied.
     pub fn toggle_link(&mut self, ids: &[u64]) -> bool {
+        let ids: Vec<u64> = ids.iter().copied().filter(|id| self.is_free(*id)).collect();
         let tied = ids.iter().any(|i| self.strip(*i).is_some_and(|s| s.link.is_some()));
         let link = (!tied).then(new_id);
-        let all = if tied { self.linked(ids) } else { ids.to_vec() };
+        let all = if tied { self.linked(&ids) } else { ids };
         for id in all {
-            if let Some(s) = self.strip_mut(id) {
+            if let Some(s) = self.free_mut(id) {
                 s.link = link;
             }
         }
         !tied
     }
 
-    /// See [`Project::follow_shots`].
+    /// See [`Project::follow_shots`]. Nobody edits anything here, so what is on
+    /// a locked track moves along: it has to stay in time with the rest.
     pub(super) fn follow(&mut self, p: &Project) {
+        let locked: Vec<bool> = self.tracks_mut().map(|t| std::mem::take(&mut t.locked)).collect();
         self.follow_parts(p);
-        let whole: Vec<u64> = {
-            let mut list: Vec<_> = self.strips().filter(|(_, s)| s.whole).collect();
-            // Pictures first: they are what the rest goes by.
-            list.sort_by_key(|(at, s)| (!at.video, s.start));
-            list.into_iter().map(|(_, s)| s.id).collect()
-        };
-        for id in whole {
-            let Some((at, i)) = self.find(id) else { continue };
-            let s = self.track(at).strips[i].clone();
-            let Some((from, len, speed)) = s.whole_of(p) else { continue };
-            let end = s.end();
-            if len > s.len {
+        // Pictures first: they are what the rest goes by.
+        let mut list: Vec<_> = self.strips().filter(|(_, s)| s.whole).collect();
+        list.sort_by_key(|(at, s)| (!at.video, s.start));
+        let new = |s: &Strip| s.whole_of(p).filter(|w| *w != (s.from, s.len, s.speed));
+        let list: Vec<_> = list.into_iter().filter_map(|(_, s)| Some((s.id, new(s)?))).collect();
+        let mut late: HashMap<u64, _> = list.iter().copied().collect();
+        for (id, _) in &list {
+            if !late.contains_key(id) {
+                continue;
+            }
+            // All that end here change at once, or room would be made for each of
+            // them: a picture and its sound, or the same shot on another track.
+            let end = self.strip(*id).map_or(0, |s| s.end());
+            let ends = |s: &Strip| s.end() == end && late.contains_key(&s.id);
+            let all: Vec<(Place, u64)> = self.strips().filter(|(_, s)| ends(s)).map(|(at, s)| (at, s.id)).collect();
+            let ids: Vec<u64> = all.iter().map(|a| a.1).collect();
+            let mut to: Option<u32> = None;
+            for (at, id) in all {
+                let (_, i) = self.find(id).expect("it is there");
+                let s = &self.track(at).strips[i];
+                let end = s.start + late[&id].1;
+                // A sound whose picture is somewhere else has its room from that.
                 let tied = !at.video && s.link.is_some();
                 let next = self.track(at).neighbours(i).1.map_or(u32::MAX, |n| n.start);
-                // A sound whose picture came first has its room already.
-                if !(tied && next >= s.start + len) {
-                    self.open_gap(end, len - s.len);
+                if !tied || next < end {
+                    to = to.max(Some(end));
                 }
             }
-            let strip = Arc::make_mut(&mut self.track_mut(at).strips[i]);
-            let old = strip.len;
-            (strip.from, strip.len, strip.speed) = (from, len, speed);
-            stretch_push(&mut strip.view, 0, old, len);
-            if len < s.len {
-                let tied = !at.video && s.link.is_some();
-                if !tied {
-                    // Its own sound gets shorter in a moment.
-                    let sound: Vec<_> = self.linked(&[id]).into_iter().filter(|o| *o != id).collect();
-                    for o in sound {
-                        if let Some(o) = self.strip_mut(o).filter(|o| o.whole && o.source == s.source && o.end() == end)
-                        {
-                            (o.from, o.len, o.speed) = (from, len, speed);
-                        }
-                    }
-                    self.close_gap(&(s.start + len..end));
-                }
+            let to = to.unwrap_or(end);
+            if to > end {
+                self.open_gap(end, to - end, &ids);
+            }
+            for id in ids {
+                let (from, len, speed) = late.remove(&id).expect("it is there");
+                let s = self.strip_mut(id).expect("it is there");
+                let old = std::mem::replace(&mut s.len, len);
+                (s.from, s.speed) = (from, speed);
+                stretch_push(&mut s.view, 0, old, len);
+            }
+            if to < end {
+                self.close_gap(&(to..end));
             }
         }
+        self.tracks_mut().zip(locked).for_each(|(t, l)| t.locked = l);
     }
 
     /// Takes a shot that is gone out of the film. The rest stays in place.

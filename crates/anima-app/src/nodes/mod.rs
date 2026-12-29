@@ -567,7 +567,7 @@ impl App {
             return;
         }
         paths.sort();
-        self.files.task("Reading pictures".into(), None, move || {
+        self.files.task_here("Reading pictures".into(), move || {
             let read = |path: &PathBuf| File::read(path).map(Arc::new).map_err(|e| format!("{}: {e}", path.display()));
             let files: Result<Vec<_>, String> = paths.iter().map(read).collect();
             Box::new(move |app| match files {

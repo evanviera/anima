@@ -18,7 +18,7 @@
 
 use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose, View};
-use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value, OLD_OUTLINE};
+use crate::comp::{Backdrop, Dial, File, Kind, Look, Looks, Node, Source, Value, OLD_OUTLINE};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::export::has_ffmpeg;
 use crate::film::{
@@ -139,6 +139,9 @@ struct Manifest {
     notes: Vec<(Option<u32>, Note)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     answers: Vec<Answer>,
+    /// Only if there are scenes.
+    #[serde(default, skip_serializing_if = "is_default")]
+    film_key: u64,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -206,6 +209,9 @@ struct CutDto {
     /// Scenes that were broken up, and what was known of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     apart: Vec<(u32, Vec<Which>)>,
+    /// What scenes are shown with.
+    #[serde(default, skip_serializing_if = "is_default")]
+    looks: Looks,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -245,6 +251,8 @@ struct StripDto {
     blend: BlendMode,
     #[serde(default, skip_serializing_if = "is_default")]
     bare: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    looks: Looks,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume: Option<KeyedDto<f32>>,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -520,6 +528,7 @@ impl<'a> Files<'a> {
             markers: c.markers.iter().map(|m| (m.frame, m.name.clone(), m.tag)).collect(),
             marks: c.marks,
             apart: c.apart.iter().map(|a| (self.scene(&a.scene), a.known.clone())).collect(),
+            looks: c.looks,
         }
     }
 
@@ -540,6 +549,7 @@ impl<'a> Files<'a> {
             opacity: number(&s.opacity),
             blend: s.blend,
             bare: !s.paper,
+            looks: s.looks,
             volume: number(&s.volume),
             silent: s.silent,
             fade: s.fade,
@@ -599,6 +609,7 @@ impl Read {
         out.audio = audio;
         let apart = |(i, known): (u32, Vec<Which>)| Some(Apart { scene: self.scenes.get(i as usize)?.clone(), known });
         out.apart = d.apart.into_iter().filter_map(apart).collect();
+        out.looks = d.looks;
         out.marks = d.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
         for (frame, name, tag) in d.markers.into_iter().take(MAX_STRIPS).filter(|m| m.0 <= MAX_FRAME) {
             if out.markers.last().is_none_or(|m| m.frame < frame) {
@@ -628,6 +639,7 @@ impl Read {
             opacity: number(s.opacity, 1.0),
             blend: s.blend,
             paper: !s.bare,
+            looks: s.looks,
             volume: number(s.volume, Track::MAX_VOLUME),
             silent: s.silent,
             fade: s.fade.map(|f| f.min(len)),
@@ -1144,8 +1156,9 @@ fn write(
     let pictures = pictures.iter().map(|p| store(&mut w.pictures, p.id, &p.name, &p.bytes));
     let pictures: Vec<_> = pictures.collect::<Result<_, _>>()?;
     let apart = |c: &CutDto| {
-        let strips = c.video.iter().chain(&c.audio).flat_map(|t| &t.strips);
-        !c.apart.is_empty() || strips.into_iter().any(|s| matches!(s.source, SourceDto::Part(..)))
+        let mut strips = c.video.iter().chain(&c.audio).flat_map(|t| &t.strips);
+        let new = |s: &StripDto| matches!(s.source, SourceDto::Part(..)) || s.looks != Looks::All;
+        !c.apart.is_empty() || c.looks != Looks::All || strips.any(new)
     };
     let version = match () {
         _ if cuts.iter().any(apart) || !notes.is_empty() || !project.answers.is_empty() => VERSION,
@@ -1181,6 +1194,7 @@ fn write(
         cut: project.cut as u32,
         notes,
         answers: project.answers.clone(),
+        film_key: if project.scenes().is_empty() { 0 } else { project.film_key },
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     let packed = zstd::bulk::compress(&json, 3)?;
@@ -1475,7 +1489,7 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
         Some(Arc::new(Note { scene, ..note }))
     };
     project.notes = m.notes.into_iter().filter_map(note).collect();
-    project.answers = m.answers;
+    (project.answers, project.film_key) = (m.answers, m.film_key);
     if !shots.is_empty() {
         project.shots = shots;
     }

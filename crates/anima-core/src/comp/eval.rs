@@ -1,7 +1,7 @@
 //! Works out the finished picture of a frame.
 
 use super::nodes::{self, Ctx, Moment, Times};
-use super::{group, stage, Kind, Look, Source};
+use super::{group, stage, Kind, Look, Looks, Source};
 use crate::doc::{Project, Shot};
 use crate::geom::{Affine, IRect};
 use crate::image::{Image, Px};
@@ -29,6 +29,7 @@ pub struct Scene<'a> {
     pub scale: f32,
     /// With the paper colour, or on nothing.
     pub paper: bool,
+    pub looks: Looks,
     /// Shows the result of this node instead of the output. For a node in a
     /// node group see [`group::inside`].
     pub node: Option<u64>,
@@ -40,7 +41,8 @@ pub struct Scene<'a> {
 
 impl<'a> Scene<'a> {
     pub fn new(project: &'a Project, shot: &'a Shot, frame: u32) -> Self {
-        Scene { project, shot, frame, off: 0.0, scale: 1.0, paper: true, node: None, cancel: None, memo: None }
+        let looks = Looks::All;
+        Scene { project, shot, frame, off: 0.0, scale: 1.0, paper: true, looks, node: None, cancel: None, memo: None }
     }
 
     /// Size of the finished picture.
@@ -462,7 +464,7 @@ fn prepare(scene: &Scene, look: &Look, parts: &mut [Part], apart: bool) {
 
 /// The look and the place of the node to show, if there is anything to do.
 pub(super) fn target<'a>(scene: &Scene<'a>) -> Option<(Cow<'a, Look>, usize)> {
-    let look = group::whole(scene.project, scene.shot)?;
+    let look = group::shown_with(scene.project, scene.shot, scene.looks)?;
     let id = match scene.node.filter(|n| look.node(*n).is_some()) {
         Some(n) => n,
         None => look.output()?.id,
@@ -604,9 +606,14 @@ fn faded(ctx: &Ctx, inputs: &[Option<Arc<Pic>>]) -> Pic {
 
 /// The finished picture in the size of the project, the way it is exported.
 pub fn final_px(project: &Project, shot: &Shot, frame: u32, paper: bool) -> Vec<Px> {
-    if super::is_plain(project, shot) {
+    final_px_with(project, shot, frame, paper, Looks::All)
+}
+
+/// The same with fewer looks.
+pub fn final_px_with(project: &Project, shot: &Shot, frame: u32, paper: bool, looks: Looks) -> Vec<Px> {
+    if super::is_plain_with(project, shot, looks) {
         return render::compose(project, shot, frame, paper);
     }
-    let scene = Scene { paper, ..Scene::new(project, shot, frame) };
+    let scene = Scene { paper, looks, ..Scene::new(project, shot, frame) };
     picture(&scene).expect("nobody can cancel it").to_px()
 }

@@ -151,6 +151,9 @@ pub struct Monitor {
     playing: bool,
     last: Option<(Weak<Project>, Slot, u32)>,
     quiet_since: f64,
+    /// Everything that there is room for is ready, in this size and from this
+    /// frame on.
+    ready: Option<(Weak<Project>, Weak<Cut>, u32, f32)>,
     /// What to say about how fast it is, with `ANIMA_STATS=1`.
     stats: Option<(Instant, u32, u32)>,
     /// The end of a slow push that is being changed.
@@ -178,6 +181,7 @@ impl Default for Monitor {
             playing: false,
             last: None,
             quiet_since: 0.0,
+            ready: None,
             stats: std::env::var_os("ANIMA_STATS").map(|_| (Instant::now(), 0, 0)),
             at_end: false,
             grab: None,
@@ -201,6 +205,7 @@ impl Monitor {
     /// The same frames may look different now.
     pub fn forget(&mut self) {
         self.stamps.clear();
+        self.ready = None;
     }
 
     /// Takes what the workers have finished.
@@ -214,6 +219,7 @@ impl Monitor {
                 self.seconds = self.seconds * 0.8 + done.seconds * 0.2;
             }
             self.cache.put(done.content, done.scale, image.clone(), KEEP);
+            self.ready = None;
             // While something is dragged, a picture that is a little behind is
             // better than one that is far behind.
             if let Some(s) = self.shown.get(&done.slot).filter(|s| s.order < done.order && done.quick) {
@@ -315,7 +321,7 @@ impl Monitor {
         // What is too close to be ready in time gets its turn when it comes
         // round again.
         let late = (self.seconds * project.fps / threads() as f32) as usize;
-        for f in frames.iter().skip(late) {
+        for f in frames.iter().skip(late.min(frames.len() / 2)) {
             self.want(slot, project, cut, *f, (scale, false));
         }
     }
@@ -331,16 +337,32 @@ impl Monitor {
             return left.max(0.0);
         }
         let scale = step(width / project.width as f32).min(step(MOVING / project.width as f32));
+        let ready = (Arc::downgrade(project), Arc::downgrade(cut), frame, scale);
+        let same = |r: &(Weak<Project>, Weak<Cut>, u32, f32)| {
+            r.0.ptr_eq(&ready.0) && r.1.ptr_eq(&ready.1) && (r.2, r.3) == (frame, scale)
+        };
+        if self.ready.as_ref().is_some_and(same) {
+            return f64::MAX;
+        }
         let size = (project.width as f32 * scale) * (project.height as f32 * scale) * 4.0;
         let room = (KEEP as f32 * 0.7 / size) as usize;
         let r = cut.range();
         let (a, b) = (r.start.min(frame), r.end.max(frame + 1));
-        let mut wanted = 0;
+        let (mut wanted, mut all) = (0, true);
         for f in (frame + 1..b).chain(a..frame).take(room) {
+            let content = self.stamp(Slot::Film, project, cut, f);
+            if self.cache.has(content, scale) {
+                continue;
+            }
+            // Some still wait for a movie or a scene to be read.
+            all = false;
             wanted += self.want(Slot::Film, project, cut, f, (scale, false)) as usize;
             if wanted >= 2 * threads() {
                 break;
             }
+        }
+        if all {
+            self.ready = Some(ready);
         }
         f64::MAX
     }
@@ -788,7 +810,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, mut area: Rect) {
         });
         ui.data_mut(|d| d.insert_temp(b.id, from));
     }
-    if b.dragged() {
+    if b.dragged_by(egui::PointerButton::Primary) {
         move_title(app, ui, r, &b);
     }
     if b.clicked() {
@@ -914,7 +936,7 @@ fn punch(app: &mut App, ui: &mut Ui, area: Rect, s: &Arc<Strip>) {
     let aspect = size.0 / size.1;
     // Room around it, as a frame may reach past the picture.
     let r = fitted(area.shrink(area.height() * 0.05), aspect);
-    let mut bare = Cut::new("");
+    let mut bare = Cut { looks: app.cut().looks, ..Cut::new("") };
     let whole = Strip {
         view: View::default(),
         opacity: anima_core::keyed::Keyed::new(1.0),

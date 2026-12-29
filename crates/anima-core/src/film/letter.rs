@@ -8,8 +8,8 @@
 //! way in a shared folder.
 
 use super::note::now;
-use super::part::{parts_of, Alone, BLACK};
-use super::{Cut, Linked, Note, Piece, Place, Source, Strip, Which};
+use super::part::{parts_of, Alone, Part, BLACK};
+use super::{Cut, Linked, Note, Piece, Place, Source, Strip, Track, Which};
 use crate::doc::{new_id, new_key, Project, MAX_FRAME};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,8 +37,14 @@ pub struct Letter {
     pub version: u32,
     /// Another one each time that something is sent.
     pub key: u64,
-    /// The film that it comes from.
+    /// The film that it comes from: what its file is called, and what stays the
+    /// same if that is changed.
     pub film: String,
+    #[serde(default)]
+    pub film_key: u64,
+    /// What the file of the scene is called.
+    #[serde(default)]
+    pub scene: String,
     /// In seconds since 1970.
     pub time: u64,
     #[serde(default)]
@@ -50,6 +56,16 @@ pub struct Letter {
     pub takes: Option<Vec<Take>>,
     #[serde(default)]
     pub notes: Vec<Note>,
+}
+
+/// A film keeps this number when it is saved under another name. One that was
+/// saved without it gets the same one each time that it is opened.
+pub fn film_key(path: Option<&Path>) -> u64 {
+    path.map_or_else(new_key, |p| super::part::key_of("film", &p.to_string_lossy()))
+}
+
+fn stem_of(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// What a scene says to a letter.
@@ -217,6 +233,8 @@ impl Draft {
             version: VERSION,
             key: new_key(),
             film: film.to_owned(),
+            film_key: 0,
+            scene: String::new(),
             time: now(),
             text,
             was: self.was,
@@ -239,40 +257,79 @@ impl Letter {
         self.takes.as_ref().map(|t| changes(&self.was, t)).unwrap_or_default()
     }
 
-    /// Where the letter of a film to a scene is.
-    pub fn path(scene: &Path, film: &str) -> PathBuf {
-        let stem = scene.file_stem().unwrap_or_default().to_string_lossy();
-        scene.with_file_name(format!("{stem} from {}.{EXTENSION}", super::xml::file_name(film)))
+    /// Whether this film has sent it.
+    pub fn is_by(&self, film: &str, key: u64) -> bool {
+        if self.film_key == 0 || key == 0 {
+            self.film == film
+        } else {
+            self.film_key == key
+        }
+    }
+
+    /// Whether it was sent to this scene. The name of the file may look like it
+    /// for "SC010" if the scene is "SC010 from above".
+    pub fn is_for(&self, scene: &Path) -> bool {
+        self.scene.is_empty() || self.scene == stem_of(scene)
+    }
+
+    /// Where a letter to a scene is written. Other films may have the same name.
+    fn place(&self, scene: &Path) -> PathBuf {
+        let start = format!("{} from {}", stem_of(scene), super::xml::file_name(&self.film));
+        let name = |n: u32| match n {
+            1 => format!("{start}.{EXTENSION}"),
+            n => format!("{start} ({n}).{EXTENSION}"),
+        };
+        let free = |p: &PathBuf| !p.exists() || Letter::read(p).is_ok_and(|l| l.is_by(&self.film, self.film_key));
+        let mut all = (1..100).map(|n| scene.with_file_name(name(n)));
+        all.find(free).unwrap_or_else(|| scene.with_file_name(name(1)))
     }
 
     /// All files beside a scene that look like letters to it.
     pub fn files(scene: &Path) -> Vec<PathBuf> {
-        let start = format!("{} from ", scene.file_stem().unwrap_or_default().to_string_lossy());
-        let dir = scene.parent().map(std::fs::read_dir);
-        let names = dir.into_iter().flatten().flatten().flatten().map(|e| e.path());
-        let ours = |p: &PathBuf| {
-            p.extension().is_some_and(|e| e == EXTENSION)
-                && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&start))
-        };
-        let mut out: Vec<PathBuf> = names.filter(ours).collect();
+        let mut out = Self::all_in(scene.parent().unwrap_or(Path::new("")));
+        out.retain(|p| Self::looks_like(p, scene));
+        out
+    }
+
+    /// All letters in a folder.
+    pub fn all_in(dir: &Path) -> Vec<PathBuf> {
+        let names = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        let mut out: Vec<PathBuf> = names.filter(|p| p.extension().is_some_and(|e| e == EXTENSION)).collect();
         out.sort();
         out
     }
 
+    /// Whether a file beside a scene looks like a letter to it.
+    pub fn looks_like(path: &Path, scene: &Path) -> bool {
+        let rest = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        rest.is_some_and(|n| n.strip_prefix(&stem_of(scene)).is_some_and(|n| n.starts_with(" from ")))
+    }
+
+    /// Deletes what a film has sent to a scene, all of it or but for one file.
+    pub fn take_back(scene: &Path, film: &str, key: u64, but: Option<&Path>) -> std::io::Result<()> {
+        let ours = |p: &PathBuf| Letter::read(p).is_ok_and(|l| l.is_by(film, key) && l.is_for(scene));
+        let mut old = Self::files(scene);
+        old.retain(|p| but != Some(p) && ours(p));
+        old.iter().try_for_each(std::fs::remove_file)
+    }
+
     /// Writes it, in place of the last one that the film sent.
     pub fn send(&self, scene: &Path) -> Result<PathBuf, String> {
-        let path = Self::path(scene, &self.film);
+        let path = self.place(scene);
         let error = |e: std::io::Error| format!("{}: {e}", path.display());
         if !scene.parent().is_some_and(|d| d.is_dir()) {
             return Err("the folder of the scene was not found".into());
         }
-        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let letter = Letter { scene: stem_of(scene), ..self.clone() };
+        let json = serde_json::to_vec(&letter).map_err(|e| e.to_string())?;
         // Somebody may be reading the last one.
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             error(e)
         })?;
+        // The film may have been called something else then.
+        let _ = Self::take_back(scene, &self.film, self.film_key, Some(&path));
         Ok(path)
     }
 
@@ -310,26 +367,46 @@ impl Cut {
     pub fn takes(&self, scene: &Arc<Linked>, fps: f32) -> Vec<Take> {
         let extent = scene.extent();
         let rate = extent.rate(fps);
-        let mut strips: Vec<Strip> = Vec::new();
-        for s in self.active(true).flat_map(|t| &t.strips).filter(|s| s.on) {
+        // One on top of another hides it. A scene has them in a row.
+        let mut row = Track::new("");
+        let ours = |s: &&Arc<Strip>| s.on && s.source.scene().is_some_and(|l| l.id == scene.id);
+        for s in self.active(true).flat_map(|t| &t.strips).filter(ours) {
+            row.put((**s).clone(), &mut Default::default());
+        }
+        // The whole scene once more says nothing about how it should be cut.
+        let mut seen = Vec::new();
+        row.strips.retain(|s| {
+            let new = !seen.contains(&(s.from, s.len, s.speed));
+            seen.extend(matches!(s.source, Source::Linked(_)).then_some((s.from, s.len, s.speed)));
+            new || !matches!(s.source, Source::Linked(_))
+        });
+        let mut out: Vec<(Take, f64)> = Vec::new();
+        let mut parts: Vec<Strip> = Vec::new();
+        for s in &row.strips {
             match &s.source {
-                Source::Linked(l) if l.id == scene.id => strips.extend(parts_of(s, l, fps).into_iter().map(|p| p.1)),
-                Source::Part(o) if o.scene.id == scene.id => strips.push((**s).clone()),
-                _ => {}
+                // Nothing was done to it, even if a short clip has no frame here.
+                Source::Linked(l) if s.whole => {
+                    let part = |p: &Piece| Source::Part(Arc::new(Part::new(l.clone(), p.which.clone())));
+                    parts
+                        .extend(extent.pieces.iter().map(|p| Strip { whole: true, ..Strip::new(part(p), s.start, 1) }));
+                }
+                Source::Linked(l) => parts.extend(parts_of(s, l, fps).into_iter().map(|p| p.1)),
+                _ => parts.push((**s).clone()),
             }
         }
-        strips.sort_by_key(|s| s.start);
-        let mut out: Vec<(Take, f64)> = Vec::new();
-        for s in &strips {
+        for s in &parts {
             let Source::Part(o) = &s.source else { continue };
-            let (from, len) = (s.from * rate, s.len as f64 * rate);
+            let (from, len, speed) = match o.piece().filter(|_| s.whole) {
+                Some(p) => (p.from, p.len as f64, p.speed),
+                None => (s.from * rate, s.len as f64 * rate, s.speed),
+            };
             // Cut in two, but it goes on as if it was not.
             let on = |(t, len): &(Take, f64)| {
-                t.which == o.which && alike(t.speed, s.speed) && near(t.from + len * t.speed, from, s.speed)
+                t.which == o.which && alike(t.speed, speed) && near(t.from + len * t.speed, from, speed)
             };
             match out.last_mut().filter(|l| on(l)) {
                 Some(l) => l.1 += len,
-                None => out.push((Take { which: o.which.clone(), from, speed: s.speed, len: 1 }, len)),
+                None => out.push((Take { which: o.which.clone(), from, speed, len: 1 }, len)),
             }
         }
         // A frame of the film may be more than one of the scene, or less.
@@ -343,7 +420,13 @@ impl Cut {
             }
             t
         };
-        out.into_iter().map(take).collect()
+        let mut out: Vec<Take> = out.into_iter().map(take).collect();
+        // Nor does all of it once more after it was broken up.
+        let again = |k: &usize| out.len().is_multiple_of(*k) && out.chunks(*k).all(|c| *c == out[..*k]);
+        if let Some(k) = (extent.pieces.len().clamp(1, 2)..=out.len() / 2).find(again) {
+            out.truncate(k);
+        }
+        out
     }
 
     /// What there is to say to a scene.
@@ -357,7 +440,8 @@ impl Cut {
         let there = scene.loaded().map(|l| l.project);
         let has = |n: &Note| {
             let there = there.iter().flat_map(|p| &p.notes).find(|o| o.key == n.key);
-            there.is_some_and(|o| o.says(n))
+            // It may have moved along with its shot there, see `follow_notes`.
+            there.is_some_and(|o| o.says(n) || o.time == n.time && o.text == n.text)
         };
         let notes = p.notes.iter().filter(|n| n.is_about(scene) && !n.done && !n.is_empty());
         let (old, new): (Vec<_>, Vec<_>) = notes.partition(|n| has(n));
@@ -658,7 +742,10 @@ mod tests {
         );
         let got = Letter::read(&sent).unwrap();
         assert!(
-            got == letter && got.says(&d) && got.changes() == d.changes() && before == std::fs::read(&path).unwrap()
+            got == Letter { scene: stem_of(&path), ..letter.clone() }
+                && got.says(&d)
+                && got.changes() == d.changes()
+                && before == std::fs::read(&path).unwrap()
         );
         assert!(s.take_letter(&got, true, true).is_empty());
         assert_eq!((s.cuts.len(), &*s.film().name, s.shots.len()), (2, "From Feature: cut 3", 4));
@@ -825,6 +912,66 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_that_lies_on_another_one_hides_it_in_the_letter_too() {
+        let dir = Folder::new("over");
+        let path = dir.at("a.anima");
+        let mut s = scene(6, 7);
+        save(&s, &path);
+        let l = open(&path);
+        let mut p = film(&[&l]);
+        let (a, fps) = (id(&p, 0), p.fps);
+        p.film_mut().break_up(&[a], fps);
+        let b = id(&p, 1);
+        p.film_mut().add_track(true);
+        // The second one comes sooner, on top of the end of the first.
+        p.film_mut().shift(&[b], -2, (1, 0), false);
+        assert_eq!((p.film().len(), p.film().video[1].strips.len()), (11, 1));
+        assert_eq!(p.film().takes(&l, 24.0).iter().map(|t| t.len).collect::<Vec<_>>(), [4, 7]);
+        send(&p, &l, &mut s);
+        same_film(&p, &s);
+    }
+
+    #[test]
+    fn notes_are_where_their_drawing_is_seen_first() {
+        let dir = Folder::new("first");
+        for (round, fps) in [24.0, 12.0, 30.0].into_iter().enumerate() {
+            let path = dir.at(&format!("{round}.anima"));
+            let mut s = Project { fps, ..scene(9, 8) };
+            let ids: Vec<u64> = s.film_mut().strips().map(|s| s.1.id).collect();
+            s.film_mut().set_speed(&[ids[0]], [-1.0, 0.5, 2.0][round], true);
+            save(&s, &path);
+            let l = open(&path);
+            for (speed, apart, trim) in [
+                (1.0, false, 0),
+                (-1.0, false, 2),
+                (0.5, false, 3),
+                (2.0, false, 1),
+                (1.0, true, 1),
+                (-0.5, true, 1),
+                (0.0, true, 0),
+            ] {
+                let mut p = film(&[&l]);
+                let one = id(&p, 0);
+                p.film_mut().set_speed(&[one], speed, true);
+                if apart {
+                    p.film_mut().break_up(&[one], 24.0);
+                }
+                let (q, one) = (p.clone(), id(&p, 0));
+                p.film_mut().trim(&q, one, Edge::Start, trim, Trim::Plain);
+                let cut = p.film();
+                let seen: Vec<_> = (0..cut.len()).map(|f| cut.pin(&p, f).map(|p| (p.strip, p.shot, p.frame))).collect();
+                for (f, pin) in seen.iter().enumerate() {
+                    let Some(pin) = pin else { continue };
+                    let first = seen.iter().position(|o| o.as_ref() == Some(pin)).unwrap() as u32;
+                    let note = Note::new(cut.pin(&p, f as u32).unwrap());
+                    let places = cut.places_of(&p, &note);
+                    assert!(places.contains(&(pin.0, first)), "{fps} {speed} {apart} {f}: {places:?}, not {first}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn letters_that_are_no_good_are_not_read() {
         let dir = Folder::new("letters");
         let scene = dir.at("a.anima");
@@ -916,5 +1063,77 @@ mod tests {
         assert!(!letter.says(&q.film().draft(&q, &l)));
         // In the scene it is seen in its own film.
         assert_eq!(s.film().places_of(&s, &s.notes[0]).iter().map(|p| p.1).collect::<Vec<_>>(), [8]);
+    }
+
+    #[test]
+    fn letters_are_known_by_their_film_and_their_scene() {
+        let dir = Folder::new("films");
+        let (scene, other) = (dir.at("SC010.anima"), dir.at("SC010 from X.anima"));
+        let letter = |film: &str, key: u64| Letter { film_key: key, ..Draft::default().letter(film, String::new()) };
+        // Two films of the same name, in different folders.
+        let one = letter("Feature", 1).send(&scene).unwrap();
+        let two = letter("Feature", 2).send(&scene).unwrap();
+        assert_eq!(Letter::files(&scene), [&*two, &*one]);
+        // A film that has another name now has only one letter there.
+        let new = letter("Feature v2", 1).send(&scene).unwrap();
+        assert!(!one.exists() && two.exists() && new.exists());
+        // This one goes to a scene whose name begins like a letter to the first.
+        let far = letter("Feature", 1).send(&other).unwrap();
+        let ours: Vec<_> =
+            Letter::files(&scene).into_iter().filter(|f| Letter::read(f).unwrap().is_for(&scene)).collect();
+        assert!(ours.len() == 2 && !ours.contains(&far) && Letter::read(&far).unwrap().is_for(&other));
+        Letter::take_back(&scene, "Feature v2", 1, None).unwrap();
+        assert!(!new.exists() && two.exists() && far.exists());
+        // Those from before films had a key go by the name.
+        assert!(letter("Feature", 0).is_by("Feature", 1) && !letter("Feature", 0).is_by("Feature v2", 1));
+        assert_ne!(film_key(None), film_key(None));
+        assert_eq!(film_key(Some(&scene)), film_key(Some(&scene)));
+    }
+
+    #[test]
+    fn a_scene_that_the_film_shows_twice_has_nothing_new() {
+        let dir = Folder::new("twice");
+        let path = dir.at("a.anima");
+        save(&scene(3, 4), &path);
+        let l = open(&path);
+        let mut p = film(&[&l, &l]);
+        assert!(!p.film().draft(&p, &l).is_news());
+        // The other one is still there if the first is cut.
+        let first = id(&p, 0);
+        p.film_mut().break_up(&[first], 24.0);
+        assert!(!p.film().draft(&p, &l).is_news());
+        let last = id(&p, 2);
+        p.film_mut().break_up(&[last], 24.0);
+        assert!(p.film().video[0].strips.len() == 4 && !p.film().draft(&p, &l).is_news());
+        // What is done to one of them is news.
+        let a = id(&p, 0);
+        p.film_mut().remove(&[a], true);
+        assert!(p.film().draft(&p, &l).is_news());
+    }
+
+    #[test]
+    fn notes_are_only_about_shots() {
+        let dir = Folder::new("titles");
+        let path = dir.at("a.anima");
+        let mut s = scene(3, 4);
+        let title = Source::Title(Arc::new(crate::film::Title { text: "The end".into(), ..Default::default() }));
+        s.film_mut().video[0].strips.push(Arc::new(Strip::new(title, 7, 5)));
+        save(&s, &path);
+        let p = film(&[&open(&path)]);
+        assert_eq!(p.film().pin(&p, 5).map(|n| (n.shot.name, n.frame)), Some(("b".into(), 2)));
+        assert_eq!(p.film().pin(&p, 8), None);
+    }
+
+    #[test]
+    fn notes_stay_with_a_drawing_whose_shot_is_cut_in_two() {
+        let mut p = scene(6, 4);
+        p.film_mut();
+        for frame in [1, 4] {
+            p.notes.push(Arc::new(Note::new(p.film().pin(&p, frame).unwrap())));
+        }
+        assert!(p.split_shot(0, 2));
+        let at = |n: &Note| p.film().places_of(&p, n).iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!((at(&p.notes[0]), at(&p.notes[1])), (vec![1], vec![4]));
+        assert_eq!((p.notes[1].shot.key, p.notes[1].frame), (p.shots[1].key, 2));
     }
 }

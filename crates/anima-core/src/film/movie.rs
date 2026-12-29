@@ -38,7 +38,9 @@ pub struct Movie {
     pub unsaid: bool,
     pub sound: Option<Arc<Clip>>,
     small: Mutex<Option<Arc<Small>>>,
-    full: Mutex<Option<Reader>>,
+    /// Two, as a dissolve may lead from one part of it to another. The one
+    /// used last is the last.
+    full: Arc<Mutex<Vec<Reader>>>,
 }
 
 impl std::fmt::Debug for Movie {
@@ -86,7 +88,7 @@ impl Movie {
             unsaid: false,
             sound: None,
             small: Mutex::new(None),
-            full: Mutex::new(None),
+            full: Arc::default(),
         }
     }
 
@@ -191,20 +193,48 @@ impl Movie {
     /// A frame in full size. Fast for one after the other, or almost.
     pub fn full(&self, frame: u32, fps: f32) -> Option<Arc<Decoded>> {
         let frame = frame.min(self.frames(fps) - 1);
-        let mut slot = self.full.lock().unwrap();
-        let usable =
-            slot.as_ref().is_some_and(|r| r.fps == fps && (r.has(frame) || (r.next..r.next + 60).contains(&frame)));
-        if !usable {
-            *slot = None;
-            // Going backwards, the ones before it come next.
-            *slot = Some(Reader::start(self, frame.saturating_sub(12), fps).ok()?);
+        // The sound may go on when there are no more pictures.
+        let small =
+            self.small.lock().unwrap().clone().filter(|s| s.fps == fps && s.state.load(Ordering::Acquire) == DONE);
+        let frame = small.and_then(|s| s.last(frame)).unwrap_or(frame);
+        let mut open = self.full.lock().unwrap();
+        let usable = |r: &Reader| r.fps == fps && (r.has(frame) || (r.next..r.next + 60).contains(&frame));
+        let mut reader = match open.iter().position(usable) {
+            Some(i) => open.remove(i),
+            None => {
+                if open.len() > 1 {
+                    open.remove(0);
+                }
+                // Going backwards, the ones before it come next.
+                let new = Reader::start(self, frame.saturating_sub(12), fps).ok()?;
+                self.opened();
+                new
+            }
+        };
+        let found = reader.get(frame);
+        open.push(reader);
+        found
+    }
+
+    /// Each of them runs a program and keeps many pictures, so there are only
+    /// a few at a time: the one that was opened first goes.
+    fn opened(&self) {
+        const MOST: usize = 4;
+        static OPEN: Mutex<Vec<Weak<Mutex<Vec<Reader>>>>> = Mutex::new(Vec::new());
+        let mut open = OPEN.lock().unwrap();
+        open.retain(|o| o.strong_count() > 0 && !std::ptr::eq(o.as_ptr(), Arc::as_ptr(&self.full)));
+        open.push(Arc::downgrade(&self.full));
+        while open.len() > MOST {
+            let Some(old) = open.remove(0).upgrade() else { continue };
+            // Whoever reads from it right now may go on.
+            let closed = old.try_lock().map(|mut o| std::mem::take(&mut *o));
+            drop(closed);
         }
-        slot.as_mut()?.get(frame)
     }
 
     /// Lets go of the file.
     pub fn close(&self) {
-        *self.full.lock().unwrap() = None;
+        self.full.lock().unwrap().clear();
     }
 }
 
@@ -239,8 +269,10 @@ impl Small {
 
     /// The frame to show for this one, if it is there.
     fn last(&self, frame: u32) -> Option<u32> {
+        // In this order: it is only done after all of them are there.
+        let state = self.state.load(Ordering::Acquire);
         let ready = self.ready.load(Ordering::Acquire);
-        match self.state.load(Ordering::Acquire) {
+        match state {
             WORKING => (frame < ready).then_some(frame),
             _ => Some(frame.min(ready.checked_sub(1)?)),
         }

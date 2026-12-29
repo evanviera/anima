@@ -132,7 +132,9 @@ pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -
     use image::codecs::gif::{GifEncoder, Repeat};
     let list = frames(p, range);
     progress.total.store(list.len() as u32, Ordering::Relaxed);
-    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    // What was there before stays until all of the new one is.
+    let part = Temporary(path.with_extension("part.gif"));
+    let f = std::fs::File::create(&part.0).map_err(|e| e.to_string())?;
     let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(f), 10);
     enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
     let delay = image::Delay::from_numer_denom_ms((1000.0 * 100.0 / p.fps) as u32, 100);
@@ -142,7 +144,8 @@ pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -
         enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
         progress.step()?;
     }
-    Ok(())
+    drop(enc);
+    std::fs::rename(&part.0, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Where to look for ffmpeg. Programs started from the macOS Finder do not get
@@ -292,6 +295,8 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     if let Some(wav) = &sound {
         mix.write_wav(&wav.0, from, list.len() as f64 / p.fps as f64).map_err(|e| format!("Sound: {e}"))?;
     }
+    // What was there before stays until all of the new one is.
+    let part = Temporary(path.with_extension(if mov { "part.mov" } else { "part.mp4" }));
     let _movies = Movies(p);
     // Only a single shot can be laid over something else. A film is a film.
     let background = !mov || range == Range::Film;
@@ -301,7 +306,7 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
         (true, _) => Codec::ProResAlpha,
     };
     Recording {
-        path,
+        path: &part.0,
         size: (p.width, p.height),
         fps: p.fps,
         codec,
@@ -309,6 +314,7 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
         at_once: at_once(p, range, 8),
     }
     .write(list.len() as u32, |i| frame_rgba(p, list[i as usize], background), progress)?;
+    std::fs::rename(&part.0, path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(without(&mix))
 }
 
@@ -491,7 +497,14 @@ mod tests {
         assert_eq!(l.instances[1].image.get(7, 7), [200, 100, 50, 255]);
         assert!(l.instances[2].image.is_blank());
         export_gif(&p, Range::Shot(0), &dir.join("x.gif"), &Progress::default()).unwrap();
-        assert!(std::fs::metadata(dir.join("x.gif")).unwrap().len() > 100);
+        let gif = std::fs::read(dir.join("x.gif")).unwrap();
+        assert!(gif.len() > 100);
+        // One that is cancelled leaves what was there before.
+        let stopped = Progress::default();
+        stopped.cancel.store(true, Ordering::Relaxed);
+        assert!(export_gif(&p, Range::Shot(0), &dir.join("x.gif"), &stopped).is_err());
+        assert_eq!(std::fs::read(dir.join("x.gif")).unwrap(), gif);
+        assert!(!dir.join("x.part.gif").exists());
         progress.cancel.store(true, Ordering::Relaxed);
         assert!(export_sequence(&p, Range::Project, true, &dir, "y", &progress).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

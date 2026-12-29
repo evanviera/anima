@@ -310,6 +310,9 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
         if let (What::Film, Some(_)) = (e.what, app.cut().marks) {
             ui.weak("From in to out. Clear the marks for all of it.");
         }
+        if e.what == What::Film && app.leaves_out_looks() {
+            ui.weak("Some scenes are shown without their looks here, and are exported like that.");
+        }
     }
     if matches!(e.format, Format::Png | Format::Frame) {
         ui.checkbox(&mut e.background, "Include the paper colour").on_hover_text("Off keeps the picture transparent");

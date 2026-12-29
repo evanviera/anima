@@ -198,7 +198,7 @@ impl App {
     /// Reads files from where they are now. It is an error if `wanted` is not
     /// among those that are there.
     fn relink(&mut self, list: Vec<(Source, PathBuf)>, wanted: Option<Source>) {
-        self.files.task("Looking for files".into(), None, move || {
+        self.files.task_here("Looking for files".into(), move || {
             let read = list.into_iter().map(|(old, path)| {
                 let new = match old {
                     Source::Movie(_) => Movie::open(&path).map(|m| Source::Movie(Arc::new(m))),

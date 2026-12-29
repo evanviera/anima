@@ -437,7 +437,7 @@ The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` dupl
 
 **Node groups** make one node out of several. Select them and press `Ctrl+G`; `Tab` goes in and out. Each shot that uses the group can set its values in its own way, while a change inside goes to all of them. A group can be kept for all your projects. `Ctrl+Alt+G` takes it apart.
 
-**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are. *Look › Save for all projects* puts any look among the presets.
+**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are: scenes bring their own looks, which you can [turn off](#a-film-of-many-projects). *Look › Save for all projects* puts any look among the presets.
 
 **The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
 
@@ -486,6 +486,7 @@ If each scene of your film is a project of its own, make one more project for th
 - **A scene is one clip** at first, with the pictures and sounds of its own edit. If its film has an in and an out, the clip begins and ends there. Lines show where its shots change.
 - **Scenes with another size or frame rate** are fitted in. Anima tells you when you import one.
 - **Scenes can have scenes in them,** for a reel of its own for example.
+- **Scenes come with their final look.** *View › Scenes with their looks* turns that off for all of them, to cut faster or to grade the film somewhere else. With nothing selected, *Looks* under *Scenes* on the right can also leave out only the look for the whole film and keep that of each shot. A single clip has the same choice when it is selected. An export looks like what you see. The files of the scenes are not changed.
 
 #### Working on the shots of a scene
 
@@ -499,13 +500,13 @@ If each scene of your film is a project of its own, make one more project for th
 
 *Clip › Note about this shot…* (`Shift+N`) lets you write what should be different, and draw on the picture to show it. The picture itself is locked, so nobody draws on a scene by accident. A note stays with its drawing, wherever the shot goes, and is in no export.
 
-It works in any project: notes about its own shots are seen over the canvas while you draw, until you tick them off. *View › Notes…* lists them.
+It works in any project: notes about its own shots are seen over the canvas while you draw, until you tick them off. *View › Notes…* lists them. Notes about something that is not in the film any more are at the end of the list on the right.
 
 #### Sending it back to the scenes
 
 *File › Send to the scenes…* tells the people who draw the scenes what you did: which shots are longer, shorter, moved or left out, and your notes. For every scene you see what will be sent, and you can add a few words.
 
-- **The scene itself is not touched.** What you send is a small file next to it, `SC010 from Feature.animacut`. Sending again replaces it.
+- **The scene itself is not touched.** What you send is a small file next to it, `SC010 from Feature.animacut`. Sending again replaces it. If you change your cut back to that of the scene, *Send to the scenes…* takes away what nobody has taken yet.
 - **Who draws the scene decides.** When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before stays, all drawings stay, and it is one step to undo. *Ask something…* sends a question back.
 - **You see the answer** in the film, as soon as they have saved the scene: *Taken*, or what they want to know.
 - Both can go on working meanwhile. If the scene has changed since you sent the cut, what is new there stays in.
