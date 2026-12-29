@@ -201,7 +201,7 @@ impl App {
             Do::Link => self.film.selected.len() > 1 || self.linked_selection(),
             Do::Detach => self.subject().and_then(|id| cut.strip(id)).is_some_and(|s| !s.silent && self.has_sound(s)),
             Do::Whole => {
-                let trimmed = |s: &Arc<Strip>| matches!(s.source, Source::Shot(_)) && !s.whole;
+                let trimmed = |s: &Arc<Strip>| s.can_be_whole() && !s.whole;
                 self.subjects().iter().filter_map(|id| cut.strip(*id)).any(trimmed)
             }
             Do::ResetZoom => {
@@ -231,6 +231,7 @@ impl App {
         match &s.source {
             Source::Shot(id) => self.project.shot_by_id(*id).is_some_and(|s| !s.sounds.is_empty()),
             Source::Movie(m) => m.sound.is_some(),
+            Source::Linked(l) => self.scene_mix(l).is_some_and(|m| !m.is_empty()),
             Source::Sound(_) => true,
             _ => false,
         }
@@ -451,9 +452,9 @@ impl App {
             }
             Do::Whole => {
                 let ids = self.subjects();
-                self.try_cut("Follow the shot", 0, |_, c| {
+                self.try_cut("Follow the length", 0, |_, c| {
                     for id in ids {
-                        if let Some(s) = c.strip_mut(id).filter(|s| matches!(s.source, Source::Shot(_))) {
+                        if let Some(s) = c.strip_mut(id).filter(|s| s.can_be_whole()) {
                             (s.whole, s.speed) = (true, 1.0);
                         }
                     }

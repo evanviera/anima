@@ -82,6 +82,8 @@ pub enum Dialog {
     Resize(resizing::Sizes),
     Export(Export),
     Unsaved(After),
+    /// To leave the film for one of its scenes.
+    OpenScene(PathBuf),
     Recover(Vec<PathBuf>),
     Shortcuts(shortcuts::Editor),
     Presets(presets::Editor),
@@ -123,6 +125,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Dialog::Resize(s) => resizing::dialog(ui, s, app),
             Dialog::Export(e) => export_dialog(ui, e, app),
             Dialog::Unsaved(after) => unsaved(ui, after),
+            Dialog::OpenScene(path) => film::open_scene_dialog(ui, path),
             Dialog::Recover(files) => recover(ui, files),
             Dialog::Shortcuts(e) => match shortcuts::show(ui, e, app) {
                 true => Outcome::Close,
@@ -363,7 +366,7 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
                 p.push(format!(".{ext}"));
                 path = p.into();
             }
-            let project = app.project.clone();
+            let (project, own) = (app.project.clone(), app.path.clone());
             let (s, frame) = (app.cursor.shot, app.cursor.frame);
             let range = match what {
                 What::Film => Range::Film,
@@ -371,23 +374,30 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
                 What::Shot => Range::Shot(s),
             };
             let still = if film { Still::Film(app.film.frame) } else { Still::Shot(s, frame) };
+            let of_film = if format == Format::Frame { film } else { range == Range::Film };
             let progress = Arc::new(Progress::default());
             let shown = (format != Format::Frame).then(|| progress.clone());
             app.files.task("Exporting".into(), shown, move || {
                 let none = |()| Vec::new();
-                let r = match format {
-                    Format::Mp4 | Format::Mov => export::export_movie(&project, range, &path, &progress),
+                let write = |project: &Project| match format {
+                    Format::Mp4 | Format::Mov => export::export_movie(project, range, &path, &progress),
                     Format::Png => {
-                        export::export_sequence(&project, range, background, &path, &name, &progress).map(none)
+                        export::export_sequence(project, range, background, &path, &name, &progress).map(none)
                     }
-                    Format::Gif => export::export_gif(&project, range, &path, &progress).map(none),
-                    Format::Frame => export::export_frame(&project, still, background, &path).map(none),
+                    Format::Gif => export::export_gif(project, range, &path, &progress).map(none),
+                    Format::Frame => export::export_frame(project, still, background, &path).map(none),
+                };
+                let r = match of_film {
+                    // With the scenes that are linked, as they are now.
+                    true => project.to_export(own.as_deref()).and_then(|(p, notes)| Ok([notes, write(&p)?].concat())),
+                    false => write(&project),
                 };
                 Box::new(move |app| match r {
                     Ok(notes) => {
                         app.toast(format!("Exported to {}", path.display()));
                         if !notes.is_empty() {
-                            app.dialog = Some(Dialog::Notes { title: "Something is missing".into(), lines: notes });
+                            app.dialog =
+                                Some(Dialog::Notes { title: "Something is missing or old".into(), lines: notes });
                         }
                     }
                     Err(e) => app.error(e),

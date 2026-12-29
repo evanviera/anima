@@ -1,4 +1,5 @@
-//! The film: shots cut together with sounds, pictures, movies and titles.
+//! The film: shots cut together with sounds, pictures, movies and titles, and
+//! with scenes that are projects of their own.
 //!
 //! A [`Strip`] points at its source and never holds a picture of it, so a
 //! change to a shot is in the film at once. A project whose film was never
@@ -9,6 +10,7 @@
 
 mod edit;
 pub mod fonts;
+pub mod linked;
 pub mod movie;
 mod picture;
 #[cfg(test)]
@@ -17,6 +19,7 @@ mod title;
 pub mod xml;
 
 pub use edit::{Edge, Trim};
+pub use linked::{Extent, Linked};
 pub use movie::Movie;
 pub use picture::{final_px, Moment};
 pub use title::{Align, Title};
@@ -39,6 +42,8 @@ pub enum Source {
     Sound(Arc<sound::Clip>),
     Picture(Arc<File>),
     Movie(Arc<Movie>),
+    /// The film of another project.
+    Linked(Arc<Linked>),
     Title(Arc<Title>),
 }
 
@@ -49,6 +54,7 @@ impl PartialEq for Source {
             (Source::Sound(a), Source::Sound(b)) => a.id == b.id,
             (Source::Picture(a), Source::Picture(b)) => a.id == b.id,
             (Source::Movie(a), Source::Movie(b)) => a.id == b.id,
+            (Source::Linked(a), Source::Linked(b)) => a.id == b.id,
             (Source::Title(a), Source::Title(b)) => a == b,
             _ => false,
         }
@@ -56,11 +62,13 @@ impl PartialEq for Source {
 }
 
 impl Source {
-    /// Reads a movie, a sound or a picture.
+    /// Reads a movie, a sound, a picture or a project.
     pub fn read(path: &std::path::Path) -> Result<Source, String> {
         let ending = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let sound = || sound::Clip::read(path).map(|c| Source::Sound(Arc::new(c)));
-        if movie::EXTENSIONS.contains(&ending.as_str()) {
+        if ending == crate::file::EXTENSION {
+            Linked::open(path).map(|l| Source::Linked(Arc::new(l)))
+        } else if movie::EXTENSIONS.contains(&ending.as_str()) {
             // There are such files with nothing but sound in them.
             match Movie::open(path) {
                 Ok(m) => Ok(Source::Movie(Arc::new(m))),
@@ -95,8 +103,8 @@ pub struct Strip {
     /// Frames of the source per frame of the film. Below 0 it runs backwards,
     /// at 0 it stands still.
     pub speed: f64,
-    /// Stands for a whole shot and gets longer and shorter with it, until
-    /// somebody trims it.
+    /// Stands for a whole shot or scene and gets longer and shorter with it,
+    /// until somebody trims it.
     pub whole: bool,
     pub on: bool,
     /// Strips with the same number are moved and cut together.
@@ -109,7 +117,8 @@ pub struct Strip {
     pub view: View,
     pub opacity: Keyed<f32>,
     pub blend: BlendMode,
-    /// Shots only: with the paper, or see-through where nothing is painted.
+    /// Shots and scenes: with the paper, or see-through where nothing is
+    /// painted.
     pub paper: bool,
 
     /// 1 is as recorded.
@@ -160,9 +169,28 @@ impl Strip {
             },
             Source::Sound(c) => (c.audio().seconds() * p.fps as f64).ceil() as u32,
             Source::Movie(m) => m.frames(p.fps),
+            Source::Linked(l) => {
+                let (from, len) = l.extent().span(p.fps);
+                return Strip { from, whole: true, ..Strip::new(source.clone(), 0, len) };
+            }
             Source::Picture(_) | Source::Title(_) => still_len(p.fps),
         };
         Strip::new(source.clone(), 0, len)
+    }
+
+    /// The part of its source that a strip has as long as it is whole: from
+    /// where on, and how long.
+    pub fn whole_of(&self, p: &Project) -> Option<(f64, u32)> {
+        match &self.source {
+            Source::Shot(id) => p.shot_by_id(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start)),
+            Source::Linked(l) => Some(l.extent().span(p.fps)),
+            _ => None,
+        }
+    }
+
+    /// There is something that it can stand for as a whole.
+    pub fn can_be_whole(&self) -> bool {
+        matches!(self.source, Source::Shot(_) | Source::Linked(_))
     }
 
     /// Sets the speed of a strip that is not on a track yet. The part of the
@@ -241,6 +269,7 @@ impl Strip {
                 Some(0.0..c.ready()?.seconds() * p.fps as f64)
             }
             Source::Movie(m) => Some(0.0..m.frames(p.fps) as f64),
+            Source::Linked(l) => Some(0.0..l.extent().frames(p.fps)),
             Source::Picture(_) | Source::Title(_) => None,
         }
     }
@@ -272,6 +301,7 @@ impl Strip {
             Source::Sound(c) => &c.name,
             Source::Picture(f) => &f.name,
             Source::Movie(m) => &m.name,
+            Source::Linked(l) => &l.name,
             Source::Title(t) => t.first_line(),
         }
     }
@@ -617,16 +647,10 @@ impl Project {
         Arc::make_mut(&mut self.cuts[self.cut])
     }
 
-    /// Brings strips that stand for whole shots up to date with their shots.
-    /// What comes after them moves along. True if anything had to change.
+    /// Brings strips that stand for whole shots and scenes up to date with
+    /// them. What comes after them moves along. True if anything had to change.
     pub fn follow_shots(&mut self) -> bool {
-        let fits = |s: &Strip| match (&s.source, s.whole) {
-            (Source::Shot(id), true) => self.shot_by_id(*id).is_none_or(|shot| {
-                let r = shot.range();
-                s.from == r.start as f64 && s.len == r.end - r.start
-            }),
-            _ => true,
-        };
+        let fits = |s: &Strip| !s.whole || s.whole_of(self).is_none_or(|w| w == (s.from, s.len));
         let late: Vec<bool> = self.cuts.iter().map(|c| !c.strips().all(|(_, s)| fits(s))).collect();
         for (i, _) in late.iter().enumerate().filter(|l| *l.1) {
             let mut cut = (*self.cuts[i]).clone();
@@ -637,8 +661,8 @@ impl Project {
     }
 
     /// Remembers a file that was imported for the film, whether it is in use
-    /// or not. If it is there already, returns that one. A movie that was read
-    /// again takes the place of the old one everywhere, as its file has.
+    /// or not. If it is there already, returns that one. A movie or a scene that
+    /// was read again takes the place of the old one everywhere, as its file has.
     pub fn add_media(&mut self, source: Source) -> Source {
         let source = match source {
             Source::Shot(_) | Source::Title(_) => return source,
@@ -655,6 +679,12 @@ impl Project {
                 let old: Vec<_> = self.movies().into_iter().filter(|o| o.path == m.path).cloned().collect();
                 let new = Source::Movie(m);
                 old.into_iter().for_each(|o| self.replace_media(&Source::Movie(o), &new));
+                new
+            }
+            Source::Linked(l) => {
+                let old: Vec<_> = self.scenes().into_iter().filter(|o| o.path == l.path).cloned().collect();
+                let new = Source::Linked(l);
+                old.into_iter().for_each(|o| self.replace_media(&Source::Linked(o), &new));
                 new
             }
         };
@@ -683,18 +713,20 @@ impl Project {
         new
     }
 
-    /// Sounds and movies whose file is not where it was. Looks on the disk.
+    /// Sounds, movies and scenes whose file is not where it was. Looks on the
+    /// disk.
     pub fn missing_files(&self) -> Vec<PathBuf> {
         let sounds = self.clips().into_iter().filter_map(|c| c.path());
-        let all = sounds.chain(self.movies().into_iter().map(|m| &*m.path));
+        let movies = self.movies().into_iter().map(|m| &*m.path);
+        let all = sounds.chain(movies).chain(self.scenes().into_iter().map(|l| &*l.path));
         let mut gone: Vec<PathBuf> = all.filter(|p| !p.is_file()).map(Path::to_owned).collect();
         gone.sort();
         gone.dedup();
         gone
     }
 
-    /// Puts a sound, picture or movie in the place of another one, wherever
-    /// that is used.
+    /// Puts a sound, picture, movie or scene in the place of another one,
+    /// wherever that is used.
     pub fn replace_media(&mut self, old: &Source, new: &Source) {
         if old == new {
             return;

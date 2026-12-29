@@ -10,11 +10,15 @@
 //! [`Tile::px`] unpacks what is asked for. When more than a set amount of
 //! memory is in use for unpacked tiles, a thread puts away the ones that were
 //! not used for the longest time.
+//!
+//! The scenes that a film is linked to are read from their files piece by piece:
+//! the tiles of those are on a [`Shelf`] until somebody looks at them.
 
 use super::pack::{self, RAW};
 use super::{tile_rect, Px, TILE_LEN, TILE_US};
 use crate::geom::IRect;
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
@@ -112,9 +116,79 @@ impl std::ops::Deref for Pixels {
     }
 }
 
+/// A file with packed tiles that are read when they are looked at. Nobody may
+/// change it as long as it is in use.
+pub struct Shelf {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl Shelf {
+    pub fn open(path: &Path) -> std::io::Result<Shelf> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Shelf { file, len })
+    }
+
+    /// Bytes in the file.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Several threads can read at the same time.
+    pub fn read(&self, mut at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        if at.checked_add(len as u64).is_none_or(|end| end > self.len) {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut out = vec![0; len];
+        let mut rest = &mut out[..];
+        while !rest.is_empty() {
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, rest, at);
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, rest, at);
+            match n {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    rest = &mut rest[n..];
+                    at += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Where a tile is on a shelf.
+struct Spot {
+    shelf: Arc<Shelf>,
+    at: u64,
+    len: u32,
+}
+
+impl Spot {
+    /// What is not there, or is damaged, is blank. The program goes on.
+    fn read(&self) -> Arc<[u8]> {
+        match self.shelf.read(self.at, self.len as usize) {
+            Ok(bytes) => bytes.into(),
+            Err(e) => {
+                static SAID: OnceLock<()> = OnceLock::new();
+                SAID.get_or_init(|| eprintln!("Part of a drawing could not be read: {e}"));
+                pack::solid([0; 4])
+            }
+        }
+    }
+}
+
 pub struct Tile {
     id: u64,
-    look: Look,
+    /// Found out when somebody wants to know, if it is on a shelf.
+    look: OnceLock<Look>,
     digest: OnceLock<Box<Digest>>,
     /// None if the look says it all.
     store: Option<Arc<Store>>,
@@ -126,12 +200,22 @@ impl Tile {
         assert_eq!(px.len(), TILE_LEN);
         let look = Look::of(&px);
         let store = matches!(look, Look::Opaque | Look::Mixed).then(|| Store::new(Some(px), None));
-        Self { id: next_id(), look, digest: OnceLock::new(), store }
+        Self::with_look(look, store)
+    }
+
+    fn with_look(look: Look, store: Option<Arc<Store>>) -> Self {
+        Self { id: next_id(), look: look.into(), digest: OnceLock::new(), store }
     }
 
     pub fn solid(color: Px) -> Self {
         let look = if color[3] == 0 { Look::Blank } else { Look::Solid(color) };
-        Self { id: next_id(), look, digest: OnceLock::new(), store: None }
+        Self::with_look(look, None)
+    }
+
+    /// One that stays in a file of version 11 or newer until it is needed.
+    pub fn on_shelf(shelf: Arc<Shelf>, at: u64, len: u32) -> Self {
+        let store = Store::of(Kept::default(), Some(Spot { shelf, at, len }));
+        Self { id: next_id(), look: OnceLock::new(), digest: OnceLock::new(), store: Some(store) }
     }
 
     /// From what [`Tile::packed`] or [`Tile::small`] has made. None if it is
@@ -148,7 +232,7 @@ impl Tile {
     fn from_packed(packed: Arc<[u8]>) -> Option<Self> {
         let look = scratch(&packed, Look::of)?;
         let store = matches!(look, Look::Opaque | Look::Mixed).then(|| Store::new(None, Some(packed)));
-        Some(Self { id: next_id(), look, digest: OnceLock::new(), store })
+        Some(Self::with_look(look, store))
     }
 
     /// Unique per tile content for the lifetime of the process.
@@ -156,19 +240,19 @@ impl Tile {
         self.id
     }
     pub fn look(&self) -> Look {
-        self.look
+        *self.look.get_or_init(|| self.with(Look::of))
     }
     pub fn is_blank(&self) -> bool {
-        self.look == Look::Blank
+        self.look() == Look::Blank
     }
     /// Whether nothing of what is below can be seen.
     pub fn is_opaque(&self) -> bool {
-        matches!(self.look, Look::Opaque | Look::Solid([_, _, _, 255]))
+        matches!(self.look(), Look::Opaque | Look::Solid([_, _, _, 255]))
     }
 
     /// The one that all pixels have, if there is one.
     pub fn color(&self) -> Option<Px> {
-        match self.look {
+        match self.look() {
             Look::Solid(p) => Some(p),
             Look::Blank => Some([0; 4]),
             _ => None,
@@ -197,7 +281,7 @@ impl Tile {
         let raw = s.kept().raw.clone();
         match raw {
             Some(raw) => f(&raw),
-            None => scratch(&s.packed(), f).expect("it was fine before"),
+            None => s.look_at(f),
         }
     }
 
@@ -214,7 +298,7 @@ impl Tile {
 
     /// Where there is paint, within the tile.
     pub fn bounds(&self) -> IRect {
-        match self.look {
+        match self.look() {
             Look::Blank => IRect::new(0, 0, 0, 0),
             Look::Solid(_) | Look::Opaque => tile_rect((0, 0)),
             Look::Mixed => self.digest().bounds,
@@ -232,7 +316,7 @@ impl Tile {
     }
 
     pub fn same_pixels(&self, o: &Tile) -> bool {
-        self.id == o.id || (self.look == o.look && (self.store.is_none() || self.px()[..] == o.px()[..]))
+        self.id == o.id || (self.look() == o.look() && (self.store.is_none() || self.px()[..] == o.px()[..]))
     }
 
     /// Bytes that it needs when it is in use.
@@ -255,7 +339,7 @@ fn scratch<T>(packed: &[u8], f: impl FnOnce(&[Px]) -> T) -> Option<T> {
     })
 }
 
-/// Has at least one of the two.
+/// Has at least one of the two, unless it is on a shelf.
 #[derive(Default)]
 struct Kept {
     raw: Option<Pixels>,
@@ -264,6 +348,7 @@ struct Kept {
 
 struct Store {
     kept: Mutex<Kept>,
+    spot: Option<Spot>,
     /// When it was used last, see [`now`].
     used: AtomicU32,
 }
@@ -271,12 +356,15 @@ struct Store {
 impl Store {
     fn new(raw: Option<Vec<Px>>, packed: Option<Arc<[u8]>>) -> Arc<Store> {
         let counted = raw.is_some();
-        let kept = Mutex::new(Kept { raw: raw.map(|r| Pixels(Arc::new(r))), packed });
-        let s = Arc::new(Store { kept, used: AtomicU32::new(now()) });
+        let s = Store::of(Kept { raw: raw.map(|r| Pixels(Arc::new(r))), packed }, None);
         if counted {
             Attic::note(&s);
         }
         s
+    }
+
+    fn of(kept: Kept, spot: Option<Spot>) -> Arc<Store> {
+        Arc::new(Store { kept: Mutex::new(kept), spot, used: AtomicU32::new(now()) })
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
@@ -290,9 +378,11 @@ impl Store {
             return raw.clone();
         }
         let mut px = vec![[0; 4]; TILE_LEN];
-        let packed = kept.packed.as_ref().expect("a tile always has its pixels");
-        let fine = pack::unpack(packed, &mut px);
-        debug_assert!(fine.is_some(), "it was fine before");
+        let packed = kept.packed.clone().unwrap_or_else(|| self.spot().read());
+        if pack::unpack(&packed, &mut px).is_none() {
+            debug_assert!(self.spot.is_some(), "it was fine before");
+            px.fill([0; 4]);
+        }
         let raw = Pixels(Arc::new(px));
         kept.raw = Some(raw.clone());
         drop(kept);
@@ -300,11 +390,34 @@ impl Store {
         raw
     }
 
+    fn spot(&self) -> &Spot {
+        self.spot.as_ref().expect("a tile always has its pixels")
+    }
+
+    /// Unpacks them only for this.
+    fn look_at<T>(&self, f: impl FnOnce(&[Px]) -> T) -> T {
+        let packed = self.packed();
+        let mut f = Some(f);
+        let mut look = |px: &[Px]| (f.take().expect("once"))(px);
+        match scratch(&packed, &mut look) {
+            Some(seen) => seen,
+            None => {
+                debug_assert!(self.spot.is_some(), "it was fine before");
+                look(&vec![[0; 4]; TILE_LEN])
+            }
+        }
+    }
+
+    /// What is on a shelf is not kept here as well.
     fn packed(&self) -> Arc<[u8]> {
         let raw = {
             let kept = self.kept();
             if let Some(p) = &kept.packed {
                 return p.clone();
+            }
+            if let Some(spot) = &self.spot {
+                drop(kept);
+                return spot.read();
             }
             kept.raw.clone().expect("a tile always has its pixels")
         };
@@ -320,6 +433,7 @@ impl Store {
         };
         let small = match (raw, packed) {
             (_, Some(p)) if pack::is_small(&p) => return p,
+            _ if self.spot.is_some() => self.look_at(pack::small),
             (Some(raw), _) => pack::small(&raw),
             (None, p) => {
                 let p = p.expect("a tile always has its pixels");
@@ -331,7 +445,9 @@ impl Store {
     }
 
     fn put_away(&self) {
-        self.packed();
+        if self.spot.is_none() {
+            self.packed();
+        }
         if self.kept().raw.take().is_some() {
             ATTIC.raw.fetch_sub(RAW, Relaxed);
         }
@@ -395,7 +511,7 @@ impl Attic {
             ATTIC.wake.notify_one();
         }
         drop(all);
-        if raw > limit * 2 {
+        if raw > limit * 2 && s.spot.is_none() {
             // One thread cannot keep up with whoever makes so many.
             s.packed();
         }
@@ -485,6 +601,34 @@ mod tests {
         assert!(Tile::unpack(&small).unwrap().same_pixels(&t));
         let old = lz4_flex::block::compress(px.as_flattened());
         assert!(Tile::unpack_old(&old).unwrap().same_pixels(&t));
+    }
+
+    #[test]
+    fn tiles_on_a_shelf_are_read_when_somebody_looks() {
+        let path = std::env::temp_dir().join(format!("anima-shelf-{}", std::process::id()));
+        let (px, plain) = (noise(9), Tile::solid([5, 6, 7, 255]));
+        let (one, two) = (Tile::new(px.clone()).small(), plain.small());
+        std::fs::write(&path, [&one[..], &two[..], b"nonsense"].concat()).unwrap();
+        let shelf = Arc::new(Shelf::open(&path).unwrap());
+        let at = |at: usize, len: usize| Tile::on_shelf(shelf.clone(), at as u64, len as u32);
+        let t = at(0, one.len());
+        let store = t.store.as_ref().unwrap();
+        assert!(t.look.get().is_none());
+        assert_eq!((t.look(), t.get(77)), (Look::Mixed, px[77]));
+        assert!(store.kept().raw.is_some() && store.kept().packed.is_none());
+        store.put_away();
+        assert!(store.kept().raw.is_none() && store.kept().packed.is_none(), "it is still on the shelf");
+        assert!(t.px()[..] == px[..] && t.with(|p| p == px) && t.same_pixels(&Tile::new(px)));
+        assert!(Tile::unpack(&t.small()).unwrap().same_pixels(&t));
+        let t = at(one.len(), two.len());
+        assert_eq!((t.color(), t.is_opaque(), t.bounds()), (Some([5, 6, 7, 255]), true, tile_rect((0, 0))));
+        assert!(t.same_pixels(&plain) && plain.same_pixels(&t) && t.px()[..] == plain.px()[..]);
+        // What is damaged or gone is blank and does no harm.
+        for t in [at(one.len() + two.len(), 8), at(1 << 40, 100), at(one.len(), 1 << 30)] {
+            assert!(t.is_blank() && t.px().iter().all(|p| *p == [0; 4]) && t.bounds().is_empty());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(at(0, one.len()).look(), Look::Mixed, "it stays open");
     }
 
     #[test]

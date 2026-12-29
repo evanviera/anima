@@ -1,0 +1,224 @@
+//! Scenes: other projects that the film is linked to.
+//!
+//! Whoever draws a scene saves it, and a moment later the film shows the new
+//! version. The film never writes into the file of a scene.
+
+use crate::app::App;
+use crate::dialogs::{self, After, Outcome};
+use crate::prefs;
+use anima_core::film::linked::{self, same_file};
+use anima_core::film::{Linked, Source, Strip};
+use anima_core::sound::Mix;
+use egui::Ui;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+/// How long to wait before looking at the files again.
+const PAUSE: Duration = Duration::from_secs(2);
+
+pub struct Watch {
+    /// Somebody is looking at the files.
+    busy: bool,
+    next: Instant,
+    /// What of [`linked::changes`] is in the film already.
+    seen: u64,
+    /// What is heard of each scene, to paint it.
+    mixes: RefCell<HashMap<u64, Arc<Mix>>>,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Watch { busy: false, next: Instant::now(), seen: linked::changes(), mixes: RefCell::default() }
+    }
+}
+
+/// Where the copies are that the film works with.
+pub fn copies() -> PathBuf {
+    prefs::dir().join("scenes")
+}
+
+/// What to say when somebody has saved these.
+fn news(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!("The film has the new version of “{one}”")),
+        [a, b] => Some(format!("The film has the new versions of “{a}” and “{b}”")),
+        all => Some(format!("The film has new versions of {} scenes", all.len())),
+    }
+}
+
+/// Why a scene is not seen as it is, in a few words. For small places.
+pub fn trouble(l: &Linked) -> Option<&'static str> {
+    l.trouble()?;
+    Some(if l.loaded().is_some() { "not up to date" } else { "not found" })
+}
+
+impl App {
+    /// Looks every now and then whether a scene was saved again.
+    pub fn watch_scenes(&mut self) {
+        if self.film.watch.seen != linked::changes() && !self.film_in_hand() {
+            self.scenes_changed();
+        }
+        let (w, now) = (&self.film.watch, Instant::now());
+        if !w.busy && now < w.next {
+            return self.files.ctx.request_repaint_after(w.next - now);
+        }
+        let scenes = self.project.scenes();
+        let waiting = scenes.iter().any(|l| l.is_waiting());
+        // While somebody draws, the film does not have to be the latest.
+        if scenes.is_empty() || !(self.film.on || waiting) {
+            return;
+        }
+        if waiting {
+            // Each of them is shown as soon as it is there.
+            self.files.ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if self.film.watch.busy {
+            return;
+        }
+        self.film.watch.busy = true;
+        let (project, own) = (self.project.clone(), self.path.clone());
+        self.files.aside(move || {
+            let (start, scenes) = (Instant::now(), project.scenes());
+            let before: Vec<_> = scenes.iter().map(|l| l.loaded()).collect();
+            project.refresh_scenes(own.as_deref());
+            let other = |(l, old): (&&Arc<Linked>, Option<linked::Loaded>)| {
+                let (old, new) = (old?, l.loaded()?);
+                (!Arc::ptr_eq(&old.project, &new.project)).then(|| l.name.clone())
+            };
+            let names: Vec<String> = scenes.iter().zip(before).filter_map(other).collect();
+            // A slow disk is not asked all the time.
+            let pause = PAUSE.max(start.elapsed() * 5).min(PAUSE * 30);
+            Box::new(move |app| {
+                (app.film.watch.busy, app.film.watch.next) = (false, Instant::now() + pause);
+                if let Some(text) = news(&names) {
+                    app.toast(text);
+                }
+            })
+        });
+    }
+
+    /// Something in the film is being dragged or heard, and must not move.
+    fn film_in_hand(&self) -> bool {
+        self.film.view.live.is_some() || self.film.play.is_some() || self.film.recording()
+    }
+
+    /// Shows what is new in the scenes.
+    fn scenes_changed(&mut self) {
+        self.film.watch.seen = linked::changes();
+        self.film.watch.mixes.borrow_mut().clear();
+        self.film.monitor.forget();
+        self.film.stills.forget();
+        if let Some(s) = &mut self.film.source {
+            s.of = Weak::new();
+        }
+        self.follow_scenes();
+        self.film_changed();
+        self.prepare_film();
+    }
+
+    /// Clips that stand for whole scenes get as long as those are now. Nobody
+    /// did that here, so it is no step to undo, and nothing that has to be
+    /// saved.
+    pub fn follow_scenes(&mut self) {
+        if self.project.cuts.is_empty() || self.project.scenes().is_empty() {
+            return;
+        }
+        let (clean, mut p) = (!self.dirty(), (*self.project).clone());
+        if p.follow_shots() {
+            self.project = Arc::new(p);
+            if clean {
+                self.saved = self.project.clone();
+            }
+        }
+    }
+
+    /// What is heard of a scene, once it was read.
+    pub fn scene_mix(&self, l: &Linked) -> Option<Arc<Mix>> {
+        if let Some(m) = self.film.watch.mixes.borrow().get(&l.id) {
+            return Some(m.clone());
+        }
+        let now = l.loaded()?;
+        let mix = Arc::new(Mix::film(&now.project, &now.cut));
+        self.film.watch.mixes.borrow_mut().insert(l.id, mix.clone());
+        Some(mix)
+    }
+
+    /// Whether a file is this project itself.
+    pub fn is_own_file(&self, path: &Path) -> bool {
+        self.path.as_ref().is_some_and(|own| same_file(own, path))
+    }
+
+    /// Scenes that are in the bin but not in the film.
+    pub fn missing_scenes(&self) -> Vec<Source> {
+        let cut = self.cut();
+        let used = |s: &Source| cut.strips().any(|(_, o)| o.source == *s);
+        self.scenes_by_name().into_iter().filter(|s| !used(s)).collect()
+    }
+
+    pub fn scenes_by_name(&self) -> Vec<Source> {
+        let mut all: Vec<&Arc<Linked>> = self.project.scenes();
+        all.sort_by_cached_key(|l| anima_core::export::natural_key(&l.name));
+        all.into_iter().cloned().map(Source::Linked).collect()
+    }
+
+    pub fn add_missing_scenes(&mut self) {
+        let strips = self.missing_scenes().iter().map(|s| Strip::all_of(&self.project, s)).collect();
+        self.append(strips);
+    }
+
+    /// Says so if a scene was made for another kind of film.
+    pub fn compare_scenes(&mut self, list: &[Source]) {
+        let p = &self.project;
+        let other = list.iter().find_map(|s| match s {
+            Source::Linked(l) => Some((l.name.clone(), l.extent()))
+                .filter(|(_, e)| e.fps != p.fps || e.size.0 * p.height != p.width * e.size.1),
+            _ => None,
+        });
+        if let Some((name, e)) = other {
+            let (w, h) = e.size;
+            let theirs = format!("“{name}” is {w} × {h} with {} frames per second", e.fps);
+            self.toast(format!("{theirs}, the film {} × {} with {}", p.width, p.height, p.fps));
+        }
+    }
+}
+
+/// For the menus: to work on the scene itself.
+pub fn open_item(app: &mut App, ui: &mut Ui, s: &Source) {
+    let Source::Linked(l) = s else { return };
+    let r = ui.button("Open the scene itself…").on_hover_text(l.path.display().to_string());
+    if r.clicked() {
+        app.dialog = Some(dialogs::Dialog::OpenScene(l.path.clone()));
+        ui.close();
+    }
+}
+
+pub fn open_dialog(ui: &mut Ui, path: &Path) -> Outcome {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    ui.heading(format!("Open “{name}” itself?"));
+    ui.label("This opens the project of the scene in place of the film.");
+    ui.label("What you save there is the scene from then on, for everybody. Make sure that nobody else has it open.");
+    match dialogs::buttons(ui, "Open the scene", true) {
+        Some(true) => {
+            let path = path.to_owned();
+            Outcome::Do(Box::new(move |app| app.ask_then(After::Open(vec![path]))))
+        }
+        Some(false) => Outcome::Close,
+        None => Outcome::Stay,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_is_short() {
+        let of = |n: usize| news(&(0..n).map(|i| format!("SC0{i}")).collect::<Vec<_>>());
+        assert_eq!((of(0), of(1).unwrap().contains("“SC00”")), (None, true));
+        assert!(of(2).unwrap().contains("“SC01”") && of(30).unwrap().contains("30 scenes"));
+    }
+}

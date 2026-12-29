@@ -29,7 +29,7 @@ pub struct Bin {
     rename: Option<(u64, String, bool)>,
 }
 
-const SECTIONS: [&str; 4] = ["Shots", "Sounds", "Pictures", "Movies"];
+const SECTIONS: [&str; 5] = ["Shots", "Scenes", "Sounds", "Pictures", "Movies"];
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(theme::PANEL).inner_margin(8);
@@ -58,19 +58,20 @@ fn sections(app: &mut App, ui: &mut Ui) {
         let p = &app.project;
         let all: Vec<Source> = match kind {
             0 => p.shots.iter().map(|s| Source::Shot(s.id)).collect(),
-            1 => {
+            1 => app.scenes_by_name(),
+            2 => {
                 // Not those that belong to a movie.
                 let own = |c: &Arc<Clip>| p.movies().iter().any(|m| m.sound.as_ref().is_some_and(|s| s.id == c.id));
                 p.clips().into_iter().filter(|c| !own(c)).cloned().map(Source::Sound).collect()
             }
-            2 => p.media.iter().filter(|m| matches!(m, Source::Picture(_))).cloned().collect(),
+            3 => p.media.iter().filter(|m| matches!(m, Source::Picture(_))).cloned().collect(),
             _ => p.movies().into_iter().cloned().map(Source::Movie).collect(),
         };
         all.into_iter().filter(|s| search.is_empty() || name(app, s).to_lowercase().contains(&search)).collect()
     };
-    let lists: Vec<Vec<Source>> = (0..4).map(|k| of(app, k)).collect();
+    let lists: Vec<Vec<Source>> = (0..SECTIONS.len()).map(|k| of(app, k)).collect();
     let all: Vec<Source> = lists.concat();
-    let missing = app.missing_shots();
+    let (missing, new_scenes) = (app.missing_shots(), app.missing_scenes());
     for (kind, list) in lists.iter().enumerate() {
         if list.is_empty() && kind > 0 {
             continue;
@@ -95,11 +96,20 @@ fn sections(app: &mut App, ui: &mut Ui) {
                     }
                 });
             }
+            if kind == 1 && !new_scenes.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = format!("Add {} new", new_scenes.len());
+                    let tip = "Scenes that are not in the film yet go to its end, by name";
+                    if ui.small_button(text).on_hover_text(tip).clicked() {
+                        app.add_missing_scenes();
+                    }
+                });
+            }
         });
         if !open {
             continue;
         }
-        if kind == 1 {
+        if kind == 2 {
             for s in list {
                 sound_row(app, ui, s, &all);
             }
@@ -115,7 +125,7 @@ fn sections(app: &mut App, ui: &mut Ui) {
             for (i, s) in line.iter().enumerate() {
                 let r = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, h));
                 if ui.is_rect_visible(r) {
-                    let new = matches!(s, Source::Shot(id) if missing.contains(id));
+                    let new = matches!(s, Source::Shot(id) if missing.contains(id)) || new_scenes.contains(s);
                     tile(app, ui, r, s, &all, new);
                 }
             }
@@ -124,6 +134,7 @@ fn sections(app: &mut App, ui: &mut Ui) {
     if lists[1..].iter().all(|l| l.is_empty()) && search.is_empty() {
         ui.add_space(12.0);
         ui.weak("Import sounds, pictures and movies here, or drop them on the window.");
+        ui.weak("Other Anima projects too: they stay files of their own, and the film always shows how they are now.");
     }
 }
 
@@ -182,6 +193,7 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
         Source::Shot(id) => *id,
         Source::Picture(f) => f.id,
         Source::Movie(m) => m.id,
+        Source::Linked(l) => l.id,
         _ => 0,
     };
     let b = ui.interact(r, Id::unique(("bin", id)), Sense::click_and_drag());
@@ -227,6 +239,13 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
             _ => {}
         }
     }
+    if let Source::Linked(l) = s {
+        match super::scenes::trouble(l) {
+            Some(why) => badge(why, theme::DANGER, true),
+            None if l.is_waiting() => badge("loading", theme::ACCENT, true),
+            None => {}
+        }
+    }
     let name = Rect::from_min_max(pos2(r.left(), picture.bottom()), r.max);
     if app.film.bin.rename.as_ref().is_some_and(|n| n.0 == id) {
         rename(app, ui, name);
@@ -235,6 +254,13 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
         let at = name.left_center() + vec2(2.0, 0.0);
         p.text(at, Align2::LEFT_CENTER, strip.title(&project), FontId::proportional(11.0), theme::TEXT);
     }
+    let b = match s {
+        Source::Linked(l) => b.on_hover_text(match l.trouble() {
+            Some(why) => format!("{}\n{why}", l.path.display()),
+            None => l.path.display().to_string(),
+        }),
+        _ => b,
+    };
     handle(app, ui, &b, s, all);
 }
 
@@ -331,6 +357,7 @@ fn menu(app: &mut App, ui: &mut Ui, s: &Source) {
         return;
     }
     app.file_items(ui, s);
+    super::scenes::open_item(app, ui, s);
     let free =
         !app.project.cuts.iter().any(|c| c.strips().any(|(_, o)| o.source == *s)) && app.project.media.contains(s);
     let button = ui.add_enabled(free, egui::Button::new("Remove from the project"));
@@ -372,25 +399,39 @@ pub fn carry(app: &mut App, ctx: &egui::Context) {
 
 /// What can become part of the film.
 pub fn is_media(e: &str) -> bool {
-    sound::EXTENSIONS.contains(&e) || PICTURES.contains(&e) || movie::EXTENSIONS.contains(&e)
+    sound::EXTENSIONS.contains(&e)
+        || PICTURES.contains(&e)
+        || movie::EXTENSIONS.contains(&e)
+        || e == anima_core::file::EXTENSION
 }
 
 impl App {
     pub fn pick_media(&mut self) {
+        let scene = [anima_core::file::EXTENSION];
         let all: Vec<&'static str> =
-            sound::EXTENSIONS.iter().chain(&PICTURES).chain(&movie::EXTENSIONS).copied().collect();
+            sound::EXTENSIONS.iter().chain(&PICTURES).chain(&movie::EXTENSIONS).chain(&scene).copied().collect();
         self.pick(Pick {
             title: "Import into the film".into(),
             kind: PickKind::OpenMany,
-            filters: vec![("Sounds, pictures and movies", all)],
+            filters: vec![("Sounds, pictures, movies and scenes", all), ("Scenes", scene.to_vec())],
             then: Box::new(|app, paths| app.import_media(paths, None)),
         });
     }
 
     /// Reads files for the film. With a place they are put there, or else they
     /// are only in the bin.
-    pub fn import_media(&mut self, paths: Vec<PathBuf>, at: Option<(Option<Place>, u32)>) {
+    pub fn import_media(&mut self, mut paths: Vec<PathBuf>, at: Option<(Option<Place>, u32)>) {
+        if paths.iter().any(|p| self.is_own_file(p)) {
+            self.toast("A film cannot be a scene of itself");
+            paths.retain(|p| !self.is_own_file(p));
+        }
         let n = paths.len();
+        if n == 0 {
+            return;
+        }
+        // Scene 9 comes before scene 10.
+        let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        paths.sort_by_cached_key(|p| anima_core::export::natural_key(&name(p)));
         let label = if n == 1 {
             format!("Importing {}", paths[0].file_name().unwrap_or_default().to_string_lossy())
         } else {
@@ -412,14 +453,23 @@ impl App {
     }
 
     fn add_sources(&mut self, list: Vec<Source>, at: Option<(Option<Place>, u32)>) {
-        let list: Vec<Source> = self.edit("Import", |p, _| list.into_iter().map(|s| p.add_media(s)).collect());
+        let scenes = list.iter().any(|s| matches!(s, Source::Linked(_)));
+        let list: Vec<Source> = self.edit("Import", |p, _| {
+            // A new project begins with an empty shot. Nobody wants that in
+            // front of their scenes.
+            if scenes && p.cuts.is_empty() && p.shots.len() == 1 && p.shots[0].is_fresh(p.second()) {
+                p.film_mut().video.iter_mut().for_each(|t| t.strips.clear());
+            }
+            list.into_iter().map(|s| p.add_media(s)).collect()
+        });
         // Several are not selected, or dragging one of them takes all along.
         self.film.bin.picked = if list.len() == 1 { list.clone() } else { Vec::new() };
         for s in &list {
             let title = match s {
-                Source::Sound(_) => SECTIONS[1],
-                Source::Picture(_) => SECTIONS[2],
-                _ => SECTIONS[3],
+                Source::Linked(_) => SECTIONS[1],
+                Source::Sound(_) => SECTIONS[2],
+                Source::Picture(_) => SECTIONS[3],
+                _ => SECTIONS[4],
             };
             self.prefs.film.folded.retain(|f| f != title);
         }
@@ -445,5 +495,6 @@ impl App {
         } else {
             self.toast(format!("{} files are in the list on the left", list.len()));
         }
+        self.compare_scenes(&list);
     }
 }

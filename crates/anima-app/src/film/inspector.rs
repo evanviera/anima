@@ -225,6 +225,14 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
             app.open_source(s.source.clone(), s.source_frame(0).max(0) as u32);
         }
     });
+    if let (true, Source::Linked(l)) = (one, &s.source) {
+        let e = l.extent();
+        let text = format!("A scene of its own: {} x {}, {} pictures a second", e.size.0, e.size.1, e.fps);
+        ui.weak(text).on_hover_text(l.path.display().to_string());
+        if let Some(why) = l.trouble() {
+            ui.colored_label(theme::DANGER, format!("Not up to date: {why}"));
+        }
+    }
 
     if let (true, Source::Title(t)) = (one, &s.source) {
         title(app, ui, &s, t);
@@ -246,10 +254,12 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
                     c.trim(p, s.id, anima_core::film::Edge::End, by, Default::default());
                 });
             }
+            let what = if matches!(s.source, Source::Linked(_)) { "scene" } else { "shot" };
             if s.whole {
-                ui.weak("whole shot").on_hover_text("It gets longer and shorter with the shot, until you trim it");
-            } else if matches!(s.source, Source::Shot(_))
-                && ui.small_button("Whole shot").on_hover_text(Cmd::Film(Do::Whole).label()).clicked()
+                let tip = format!("It gets longer and shorter with the {what}, until you trim it");
+                ui.weak(format!("whole {what}")).on_hover_text(tip);
+            } else if s.can_be_whole()
+                && ui.small_button(format!("Whole {what}")).on_hover_text(Cmd::Film(Do::Whole).label()).clicked()
             {
                 app.run(Cmd::Film(Do::Whole), ui.ctx());
             }
@@ -320,7 +330,7 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
                 }
             });
         });
-        if matches!(s.source, Source::Shot(_)) {
+        if s.can_be_whole() {
             row(ui, "Paper", |ui| {
                 let mut paper = s.paper;
                 let tip = "Off: where nothing is painted, the tracks below can be seen";
@@ -490,6 +500,11 @@ fn film(app: &mut App, ui: &mut Ui) {
     ui.weak(format!("{} x {}, {} pictures a second", p.width, p.height, p.fps));
     let shots = cut.strips().filter(|(_, s)| matches!(s.source, Source::Shot(_))).count();
     ui.weak(format!("{} from {}", count(shots, "clip"), count(p.shots.len(), "shot")));
+    let scenes = p.scenes().len();
+    if scenes > 0 {
+        let clips = cut.strips().filter(|(_, s)| matches!(s.source, Source::Linked(_))).count();
+        ui.weak(format!("{} from {}", count(clips, "clip"), count(scenes, "scene")));
+    }
     ui.add_space(4.0);
     let missing = app.missing_shots().len();
     if missing > 0 {

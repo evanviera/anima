@@ -1,6 +1,7 @@
 //! The picture of the film at one moment. What is seen while editing is made
 //! by the same code as what is exported, only smaller.
 
+use super::linked::Loaded;
 use super::{Cut, Source, Strip};
 use crate::blend::{self, BlendMode};
 use crate::camera::Pose;
@@ -84,6 +85,12 @@ fn rows(cut: &Cut, frame: u32) -> Vec<Row<'_>> {
     out
 }
 
+/// The frame of a scene that a strip shows, as a frame of that scene.
+struct Inside {
+    scene: Loaded,
+    frame: u32,
+}
+
 /// Zooms are rounded up to these, so that a slow push does not need another
 /// picture of a drawing for every frame.
 fn step(zoom: f32) -> f32 {
@@ -128,11 +135,16 @@ impl<'a> Moment<'a> {
     /// Nothing below can be seen.
     fn hides(&self, row: &Row) -> bool {
         let Row::One(s) = row else { return false };
-        let opaque = matches!(s.strip.source, Source::Shot(_))
+        let opaque = match &s.strip.source {
+            Source::Shot(_) => self.project.background.is_some() && self.shot(s).is_some(),
+            Source::Linked(l) => l.loaded().is_some_and(|l| l.project.background.is_some() && self.covers(&l)),
+            _ => false,
+        };
+        opaque
             && self.with_paper(s.strip)
-            && self.project.background.is_some()
-            && self.shot(s).is_some();
-        opaque && s.alpha >= 1.0 && s.strip.blend == BlendMode::Normal && self.fills(&s.strip.view.at(s.n as i32))
+            && s.alpha >= 1.0
+            && s.strip.blend == BlendMode::Normal
+            && self.fills(&s.strip.view.at(s.n as i32))
     }
 
     /// What is seen, the lowest first.
@@ -162,6 +174,39 @@ impl<'a> Moment<'a> {
         Some(Scene { scale, paper, cancel: self.cancel, memo: self.memo, ..Scene::new(self.project, shot, frame) })
     }
 
+    /// A scene has the shape of the film, with no bars beside it.
+    fn covers(&self, l: &Loaded) -> bool {
+        l.project.width as u64 * self.project.height as u64 == l.project.height as u64 * self.project.width as u64
+    }
+
+    fn inside(&self, s: &Shown) -> Option<Inside> {
+        let Source::Linked(l) = &s.strip.source else { return None };
+        let scene = l.loaded()?;
+        // Not the same frame for all of a second if it has fewer of them.
+        let rate = scene.project.fps as f64 / self.project.fps as f64;
+        let at = s.strip.position(s.n as f64) * rate;
+        let frame = if s.strip.speed < 0.0 { (at - 1e-4).ceil() - 1.0 } else { (at + 1e-4).floor() };
+        let frame = frame.clamp(0.0, scene.cut.len().max(1) as f64 - 1.0) as u32;
+        Some(Inside { scene, frame })
+    }
+
+    /// That frame as a picture of its own, as large as it is seen here but not
+    /// larger than it is.
+    fn moment<'b>(&'b self, s: &Shown, inside: &'b Inside, zoom: f32) -> Moment<'b> {
+        let p = &*inside.scene.project;
+        let fit = (self.project.width as f32 / p.width as f32).min(self.project.height as f32 / p.height as f32);
+        let paper = self.with_paper(s.strip);
+        Moment {
+            scale: (self.scale * fit * step(zoom)).min(if zoom > 1.0 { 2.0 } else { 1.0 }),
+            paper,
+            black: paper && p.background.is_some(),
+            full: self.full,
+            cancel: self.cancel,
+            memo: self.memo,
+            ..Moment::new(p, &inside.scene.cut, inside.frame)
+        }
+    }
+
     fn movie_frame(&self, s: &Shown) -> u32 {
         s.strip.source_frame(s.n).max(0) as u32
     }
@@ -177,6 +222,10 @@ impl<'a> Moment<'a> {
                 (2, m.id, frame, m.is_ready(frame)).hash(h)
             }
             Source::Title(t) => (3, title_key(t)).hash(h),
+            Source::Linked(l) => {
+                let inside = self.inside(s);
+                (4, l.id, inside.map(|i| self.moment(s, &i, pose.zoom).stamp())).hash(h)
+            }
             Source::Sound(_) => {}
         }
     }
@@ -201,12 +250,13 @@ impl<'a> Moment<'a> {
         h.finish()
     }
 
-    /// A movie that is seen is still being prepared.
+    /// A movie or a scene that is seen is still being prepared.
     pub fn waits(&self) -> bool {
         let one = |s: &Shown| match &s.strip.source {
             Source::Movie(m) => {
                 !self.full && !m.is_ready(self.movie_frame(s)) && m.progress() != super::movie::Progress::Failed
             }
+            Source::Linked(l) => l.is_waiting() || self.inside(s).is_some_and(|i| self.moment(s, &i, 1.0).waits()),
             _ => false,
         };
         self.rows().iter().any(|r| match r {
@@ -254,6 +304,19 @@ impl<'a> Moment<'a> {
         pic::warp_as(&base, &m, self.rect(), Outside::Frame)
     }
 
+    /// A picture that shows all of `size`, fitted into the frame and seen
+    /// through `pose`.
+    fn placed(&self, pic: &Pic, of: (u32, u32), size: (u32, u32), pose: &Pose) -> Pic {
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let (fw, fh) = (self.project.width as f32, self.project.height as f32);
+        let fit = (fw / w).min(fh / h);
+        let m = Affine::scale(w / of.0 as f32 * fit, h / of.1 as f32 * fit)
+            .then(&Affine::translate((fw - w * fit) / 2.0, (fh - h * fit) / 2.0))
+            .then(&pose.to_frame(self.project.canvas(), 1.0))
+            .then(&self.reduce());
+        pic::warp_as(pic, &m, self.rect(), Outside::Frame)
+    }
+
     /// What a strip shows, without its opacity. None if there is nothing, or
     /// if it was cancelled.
     fn source(&self, s: &Shown) -> Option<Pic> {
@@ -290,6 +353,28 @@ impl<'a> Moment<'a> {
                 let n = self.movie_frame(s);
                 let px = if self.full { m.full(n, self.project.fps)? } else { Arc::new(m.small(n)?) };
                 Some(self.fitted(&px, None, &pose))
+            }
+            Source::Linked(_) => {
+                let inside = self.inside(s)?;
+                let m = self.moment(s, &inside, pose.zoom);
+                let pic = match self.memo.filter(|_| s.strip.view.is_keyed()) {
+                    None => Arc::new(m.picture()?),
+                    // The same picture is often seen for several frames.
+                    Some(memo) => {
+                        let key = m.stamp();
+                        let known = memo.lock().unwrap().get(key);
+                        known.or_else(|| {
+                            let p = Arc::new(m.picture()?);
+                            memo.lock().unwrap().put(key, p.clone());
+                            Some(p)
+                        })?
+                    }
+                };
+                if plain && self.covers(&inside.scene) && m.size() == self.size() {
+                    return Some(Arc::unwrap_or_clone(pic));
+                }
+                let p = &inside.scene.project;
+                Some(self.placed(&pic, m.size(), (p.width, p.height), &pose))
             }
             Source::Title(t) => {
                 // Letters are drawn as large as they are seen.
@@ -378,6 +463,13 @@ pub fn final_px(project: &Project, cut: &Cut, frame: u32, paper: bool) -> Vec<Px
             m.shot(s).filter(|_| m.hides(row) && s.strip.view.at(s.n as i32) == Pose::default())
         {
             return comp::final_px(project, shot, frame, paper);
+        }
+        // And so does a scene of the same size.
+        if let Some(i) = m.inside(s).filter(|_| m.hides(row) && s.strip.view.at(s.n as i32) == Pose::default()) {
+            let p = &i.scene.project;
+            if (p.width, p.height) == (project.width, project.height) {
+                return final_px(p, &i.scene.cut, i.frame, true);
+            }
         }
     }
     m.picture().expect("nobody can cancel it").to_px()

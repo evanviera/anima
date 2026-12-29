@@ -628,9 +628,8 @@ impl Cut {
         for id in whole {
             let Some((at, i)) = self.find(id) else { continue };
             let s = self.track(at).strips[i].clone();
-            let Source::Shot(shot) = &s.source else { continue };
-            let Some(r) = p.shot_by_id(*shot).map(|s| s.range()) else { continue };
-            let (len, end) = (r.end - r.start, s.end());
+            let Some((from, len)) = s.whole_of(p) else { continue };
+            let end = s.end();
             if len > s.len {
                 let tied = !at.video && s.link.is_some();
                 let next = self.track(at).neighbours(i).1.map_or(u32::MAX, |n| n.start);
@@ -641,7 +640,7 @@ impl Cut {
             }
             let strip = Arc::make_mut(&mut self.track_mut(at).strips[i]);
             let old = strip.len;
-            (strip.from, strip.len) = (r.start as f64, len);
+            (strip.from, strip.len) = (from, len);
             stretch_push(&mut strip.view, 0, old, len);
             if len < s.len {
                 let tied = !at.video && s.link.is_some();
@@ -651,7 +650,7 @@ impl Cut {
                     for o in sound {
                         if let Some(o) = self.strip_mut(o).filter(|o| o.whole && o.source == s.source && o.end() == end)
                         {
-                            (o.from, o.len) = (r.start as f64, len);
+                            (o.from, o.len) = (from, len);
                         }
                     }
                     self.close_gap(&(s.start + len..end));

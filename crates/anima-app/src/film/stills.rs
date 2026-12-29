@@ -47,6 +47,7 @@ fn name(s: &Source) -> u64 {
         Source::Sound(c) => c.id,
         Source::Picture(f) => f.id,
         Source::Movie(m) => m.id,
+        Source::Linked(l) => l.id,
         Source::Title(t) => {
             let mut h = DefaultHasher::new();
             format!("{t:?}").hash(&mut h);
@@ -64,6 +65,11 @@ fn frame_of(source: &Source, frame: u32) -> Cut {
 }
 
 impl Stills {
+    /// What is known by its name may look different now.
+    pub fn forget(&mut self) {
+        self.stamps = Default::default();
+    }
+
     pub fn begin(&mut self, ctx: &egui::Context) {
         self.clock += 1;
         while let Ok((content, image)) = self.rx.try_recv() {

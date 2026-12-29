@@ -1003,6 +1003,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
     };
     if let Some(source) = app.cut().strip(id).map(|s| s.source.clone()) {
         app.file_items(ui, &source);
+        super::scenes::open_item(app, ui, &source);
     }
     let cut = app.cut();
     let Some((at, _)) = cut.find(id) else { return };
@@ -1032,7 +1033,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
         item(app, ui, Do::Freeze);
         item(app, ui, Do::ResetZoom);
     }
-    if shot && at.video {
+    if s.can_be_whole() && at.video {
         item(app, ui, Do::Whole);
     }
     item(app, ui, Do::Dissolve);

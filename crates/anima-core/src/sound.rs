@@ -279,7 +279,8 @@ struct Part {
     from: f64,
     to: f64,
     gain: f32,
-    curve: Option<Curve>,
+    /// Each makes it louder or quieter over time.
+    curves: Vec<Curve>,
 }
 
 /// How loud a part is over time.
@@ -287,7 +288,7 @@ struct Part {
 struct Curve {
     /// When the first point is.
     from: f64,
-    /// Points per second.
+    /// Points per second. Below 0 they go backwards.
     rate: f64,
     points: Arc<[f32]>,
 }
@@ -332,7 +333,7 @@ impl Mix {
         for s in sounds.iter().filter(|s| !s.muted && s.volume > 0.0) {
             let at = (s.start + offset) as f64 / fps;
             let clip = s.clip.clone();
-            self.parts.push(Part { clip, at, begin: 0.0, speed: 1.0, from, to, gain: s.volume, curve: None });
+            self.parts.push(Part { clip, at, begin: 0.0, speed: 1.0, from, to, gain: s.volume, curves: Vec::new() });
         }
     }
 
@@ -353,7 +354,8 @@ impl Mix {
         let gain = gain * if curve.is_some() { 1.0 } else { s.volume.value };
         let mut add = |clip: &Arc<Clip>, begin: f64, gain: f32| {
             let (at, from, to) = (s.start as f64 / fps, from as f64 / fps, to as f64 / fps);
-            let part = Part { clip: clip.clone(), at, begin, speed: s.speed, from, to, gain, curve: curve.clone() };
+            let curves = curve.iter().cloned().collect();
+            let part = Part { clip: clip.clone(), at, begin, speed: s.speed, from, to, gain, curves };
             if gain > 0.0 {
                 self.parts.push(part);
             }
@@ -367,8 +369,48 @@ impl Mix {
                     add(&o.clip, (s.from - o.start as f64) / fps, gain * o.volume);
                 }
             }
+            Source::Linked(l) => {
+                let Some(l) = l.loaded() else { return };
+                // Second `x` of the film is second `begin + (x - at) * speed` of
+                // the scene.
+                let (at, begin, speed) = (s.start as f64 / fps, s.from / fps, s.speed);
+                let when = |t: f64| at + (t - begin) / speed;
+                let (from, to) = (from as f64 / fps, to as f64 / fps);
+                for part in Mix::film(&l.project, &l.cut).parts {
+                    let ends = [when(part.from), when(part.to)];
+                    let turned = |c: Curve| Curve { from: when(c.from), rate: c.rate * speed, points: c.points };
+                    let part = Part {
+                        at,
+                        begin: part.begin + (begin - part.at) * part.speed,
+                        speed: part.speed * speed,
+                        from: ends[0].min(ends[1]).max(from),
+                        to: ends[0].max(ends[1]).min(to),
+                        gain: part.gain * gain,
+                        curves: part.curves.into_iter().map(turned).chain(curve.clone()).collect(),
+                        clip: part.clip,
+                    };
+                    if part.gain > 0.0 && part.from < part.to {
+                        self.parts.push(part);
+                    }
+                }
+            }
             Source::Picture(_) | Source::Title(_) => {}
         }
+    }
+
+    /// Lowest and highest value (-1..=1) between two times, as far as it can be
+    /// told without mixing: the widest of all that is heard there.
+    pub fn peak(&self, from: f64, to: f64) -> Option<(f32, f32)> {
+        let heard = self.parts.iter().filter(|p| p.from < to && p.to > from);
+        let of = |p: &Part| {
+            let (a, b) = (from.max(p.from), to.min(p.to));
+            let at = |t: f64| p.begin + (t - p.at) * p.speed;
+            let (start, end) = (at(a).min(at(b)), at(a).max(at(b)));
+            let (low, high) = p.clip.ready().filter(|_| end > 0.0)?.peak(start.max(0.0), end)?;
+            let gain = p.curves.iter().fold(p.gain, |g, c| g * c.at((a + b) / 2.0));
+            Some((low * gain, high * gain))
+        };
+        heard.filter_map(of).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
     /// The film. Its frame 0 is at 0 seconds.
@@ -408,7 +450,7 @@ impl Mix {
             part.at += shift;
             part.from = (part.from + shift).max(heard.start);
             part.to = (part.to + shift).min(heard.end);
-            part.curve.iter_mut().for_each(|c| c.from += shift);
+            part.curves.iter_mut().for_each(|c| c.from += shift);
             if part.from < part.to {
                 self.parts.push(part);
             }
@@ -500,7 +542,7 @@ impl Mix {
             for i in first..last {
                 let now = time + i as f64 * step;
                 let pos = (p.begin + (now - p.at) * p.speed) * audio.rate as f64;
-                let gain = p.curve.as_ref().map_or(gain, |c| gain * c.at(now));
+                let gain = p.curves.iter().fold(gain, |g, c| g * c.at(now));
                 let base = pos.floor();
                 let (t, i0) = ((pos - base) as f32, base as i64);
                 let near = [at(i0 - 1), at(i0), at(i0 + 1), at(i0 + 2)];
@@ -573,7 +615,7 @@ mod tests {
                 from: 0.0,
                 to: 9.0,
                 gain: 1.0,
-                curve: None,
+                curves: Vec::new(),
             }],
         };
         let mut out = vec![[0f32; 2]; 48_000];
@@ -771,7 +813,7 @@ mod tests {
                 from: 0.0,
                 to: 9.0,
                 gain: 0.5,
-                curve: None,
+                curves: Vec::new(),
             }],
         };
         let path = std::env::temp_dir().join(format!("anima-sound-{}.wav", std::process::id()));

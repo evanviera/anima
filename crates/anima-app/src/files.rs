@@ -711,7 +711,7 @@ impl App {
         }
         let is_photoshop = |p: &PathBuf| PHOTOSHOP.contains(&extension(p).as_str());
         if projects.len() > 1 {
-            self.toast("One project at a time: only the first was opened");
+            self.toast("One project at a time: only the first was opened. In Edit, several can be linked as scenes");
         }
         if !projects.is_empty() {
             projects.truncate(1);

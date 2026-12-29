@@ -24,6 +24,8 @@ const HEIGHT: std::ops::RangeInclusive<f32> = 26.0..=160.0;
 
 const SHOT: Color32 = Color32::from_rgb(70, 84, 122);
 const MOVIE: Color32 = Color32::from_rgb(58, 104, 112);
+/// Scenes, which are projects of their own.
+const SCENE: Color32 = Color32::from_rgb(98, 102, 58);
 const PICTURE: Color32 = Color32::from_rgb(104, 88, 62);
 const TITLE: Color32 = Color32::from_rgb(112, 74, 104);
 pub const SOUND: Color32 = Color32::from_rgb(52, 96, 84);
@@ -427,6 +429,7 @@ fn color_of(s: &Strip, video: bool) -> Color32 {
         (_, _) if !video => SOUND,
         (Source::Shot(_), _) => SHOT,
         (Source::Movie(_), _) => MOVIE,
+        (Source::Linked(_), _) => SCENE,
         (Source::Picture(_), _) => PICTURE,
         (Source::Title(_), _) => TITLE,
         (Source::Sound(_), _) => SOUND,
@@ -572,7 +575,15 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
     let have = s.available(project);
 
     let time = |x: f32| s.position((x / g.cell) as f64) / fps;
-    let loud = |a: f64, b: f64| peak(project, &s.source, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0);
+    let mix = if let Source::Linked(l) = &s.source { app.scene_mix(l) } else { None };
+    let loud = |a: f64, b: f64| {
+        let (a, b) = (a.min(b).max(0.0), a.max(b));
+        match &mix {
+            _ if b <= 0.0 => None,
+            Some(m) => m.peak(a, b),
+            None => peak(project, &s.source, a, b),
+        }
+    };
     let title = match &s.source {
         Source::Title(t) if bar => Some(t),
         _ => None,
@@ -642,6 +653,19 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
         }
     }
 
+    // Where the pictures of a scene are cut.
+    if let Source::Linked(l) = &s.source {
+        let now = l.loaded().filter(|_| bar && at.video && s.speed != 0.0);
+        let rate = now.as_ref().map_or(1.0, |l| fps / l.project.fps as f64);
+        let cuts = now.iter().flat_map(|l| l.cut.active(true)).flat_map(|t| &t.strips).map(|o| o.start as f64 * rate);
+        for f in cuts {
+            let x = r.left() + ((f - s.from) / s.speed) as f32 * g.cell;
+            if x > r.left() + 3.0 && x < r.right() - 3.0 {
+                p.vline(x, picture.y_range(), Stroke::new(1.0, Color32::from_black_alpha(190)));
+            }
+        }
+    }
+
     // Past the end of what there is, the last picture stays.
     if let Some(have) = have.filter(|_| s.speed != 0.0) {
         for (edge, before) in [(have.start, true), (have.end, false)] {
@@ -681,8 +705,8 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
             x = r.right() + 7.0;
         };
         say(if title.is_some() { "Title" } else { s.title(project) }, theme::TEXT);
-        if crate::sounds::is_lost(&s.source) {
-            say("not found", theme::DANGER);
+        if let Some(why) = crate::sounds::trouble(&s.source) {
+            say(why, theme::DANGER);
         }
         if r.width() > 60.0 {
             let small = Color32::from_rgb(244, 208, 140);

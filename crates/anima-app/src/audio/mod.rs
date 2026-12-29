@@ -262,7 +262,8 @@ impl App {
     /// Reads all sounds of the project and opens the device if there are any.
     pub fn prepare_sounds(&mut self) {
         let p = &self.project;
-        let clips: Vec<Arc<Clip>> = p.clips().into_iter().cloned().collect();
+        let mut clips: Vec<Arc<Clip>> = p.clips().into_iter().cloned().collect();
+        p.loaded_scenes().iter().for_each(|l| clips.extend(l.project.clips().into_iter().cloned()));
         if !clips.is_empty() {
             prepare(clips, &self.files.ctx);
             self.speaker.warm_up();

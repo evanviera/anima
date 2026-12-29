@@ -84,6 +84,21 @@ fn large_textures() -> egui_wgpu::WgpuSetup {
     setup.into()
 }
 
+/// Every scene that the film is linked to is a file that stays open. macOS
+/// allows only 256 of them if nobody asks for more.
+#[cfg(unix)]
+fn allow_many_files() {
+    use rustix::process::{getrlimit, setrlimit, Resource::Nofile};
+    let mut limit = getrlimit(Nofile);
+    let most = limit.maximum.unwrap_or(u64::MAX).min(8192);
+    if limit.current.is_some_and(|n| n < most) {
+        limit.current = Some(most);
+        if let Err(e) = setrlimit(Nofile, limit) {
+            log::warn!("no more than the usual number of files: {e}");
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut args = std::env::args_os().skip(1).peekable();
@@ -121,6 +136,8 @@ fn main() -> eframe::Result {
         }
     }
 
+    #[cfg(unix)]
+    allow_many_files();
     let viewport = egui::ViewportBuilder::default()
         .with_title("Anima")
         .with_app_id("anima")

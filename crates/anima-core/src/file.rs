@@ -12,21 +12,25 @@
 //! packed to be small when a project is saved, which is only work for those
 //! that have changed. Saving goes to a temporary file that is renamed into
 //! place: a crash never damages the previous version.
+//!
+//! [`load`] reads all of a file. [`open`] only looks at what is in it and gets
+//! the drawings when they are seen, for scenes that a film is linked to.
 
 use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, Dial, File, Kind, Look, Node, Source, Value, OLD_OUTLINE};
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::export::has_ffmpeg;
-use crate::film::{self, Cut, Marker, Movie, Strip, Title, Track};
+use crate::film::{self, Cut, Linked, Marker, Movie, Strip, Title, Track};
 use crate::guide::{self, Guide};
-use crate::image::{Image, Tile};
+use crate::image::{Image, Shelf, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::motion::{self, Beyond, Channel, Curve, Grip, Motion};
 use crate::sound::{Clip, Sound};
 use crate::timing::Timing;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{BufWriter, Read as _, Seek, SeekFrom, Write};
@@ -41,8 +45,12 @@ const HEADER: u64 = 24;
 /// on beyond its keys, kinds of handles and more ways to ease. 7: cameras that go
 /// by curves. 8: guides for drawing. 9: more nodes for looks, groups of nodes, and
 /// a look for the whole film. 10: outlines that follow a shape. 11: everything is
-/// packed better, and sounds stay where they are.
-const VERSION: u32 = 11;
+/// packed better, and sounds stay where they are. 12: films that are linked to
+/// other projects.
+const VERSION: u32 = 12;
+/// What a project is that is not linked to others. The last version of the
+/// program can still open those.
+const UNLINKED: u32 = 11;
 /// The first one with a manifest that is packed, and marks in front of tiles
 /// that say how they are.
 const SMALL: u32 = 11;
@@ -115,6 +123,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     movies: Vec<MovieDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scenes: Vec<SceneDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media: Vec<SourceDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cuts: Vec<CutDto>,
@@ -146,7 +156,21 @@ struct MovieDto {
     sound: Option<u32>,
 }
 
-/// By place in the lists of shots, clips, pictures and movies.
+/// Another project that the film shows: where it is, and what was known of it,
+/// so that the film keeps its timing when it cannot be found.
+#[derive(Serialize, Deserialize)]
+struct SceneDto {
+    name: String,
+    path: String,
+    size: (u32, u32),
+    fps: f32,
+    /// First frame that is played, the one after the last, and all there are.
+    from: u32,
+    to: u32,
+    len: u32,
+}
+
+/// By place in the lists of shots, clips, pictures, movies and scenes.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SourceDto {
@@ -154,6 +178,7 @@ enum SourceDto {
     Sound(u32),
     Picture(u32),
     Movie(u32),
+    Scene(u32),
     Title(Title),
 }
 
@@ -424,6 +449,7 @@ struct Files<'a> {
     clips: Vec<&'a Clip>,
     pictures: Vec<Arc<File>>,
     movies: Vec<&'a Movie>,
+    scenes: Vec<&'a Linked>,
 }
 
 /// The place of an item with this id. If it is new, it is added.
@@ -452,6 +478,7 @@ impl<'a> Files<'a> {
             film::Source::Sound(c) => SourceDto::Sound(self.clip(c)),
             film::Source::Picture(f) => SourceDto::Picture(place(&mut self.pictures, |o| o.id == f.id, || f.clone())),
             film::Source::Movie(m) => SourceDto::Movie(place(&mut self.movies, |o| o.id == m.id, || m)),
+            film::Source::Linked(l) => SourceDto::Scene(place(&mut self.scenes, |o| o.id == l.id, || l)),
             film::Source::Title(t) => SourceDto::Title(Title::clone(t).sane()),
         })
     }
@@ -506,6 +533,7 @@ struct Read {
     clips: Vec<Arc<Clip>>,
     pictures: Vec<Arc<File>>,
     movies: Vec<Arc<Movie>>,
+    scenes: Vec<Arc<Linked>>,
 }
 
 impl Read {
@@ -515,6 +543,7 @@ impl Read {
             SourceDto::Sound(i) => film::Source::Sound(self.clips.get(i as usize)?.clone()),
             SourceDto::Picture(i) => film::Source::Picture(self.pictures.get(i as usize)?.clone()),
             SourceDto::Movie(i) => film::Source::Movie(self.movies.get(i as usize)?.clone()),
+            SourceDto::Scene(i) => film::Source::Linked(self.scenes.get(i as usize)?.clone()),
             SourceDto::Title(t) => film::Source::Title(Arc::new(t.sane())),
         })
     }
@@ -1007,6 +1036,12 @@ fn write(
             sound: m.sound.as_ref().filter(|c| !c.is_of_movie()).map(|c| files.clip(c)),
         })
         .collect();
+    let scene = |l: &Linked| {
+        let film::Extent { size, fps, range, len } = l.extent();
+        let path = l.path.to_string_lossy().into_owned();
+        SceneDto { name: l.name.clone(), path, size, fps, from: range.start, to: range.end, len }
+    };
+    let scenes: Vec<SceneDto> = files.scenes.iter().map(|l| scene(l)).collect();
     let Files { clips, pictures, .. } = files;
 
     let mut f = BufWriter::with_capacity(1 << 20, file);
@@ -1073,8 +1108,9 @@ fn write(
     let clips: Vec<_> = clips.collect::<Result<_, _>>()?;
     let pictures = pictures.iter().map(|p| store(&mut w.pictures, p.id, &p.name, &p.bytes));
     let pictures: Vec<_> = pictures.collect::<Result<_, _>>()?;
+    let version = if scenes.is_empty() { UNLINKED } else { VERSION };
     let manifest = Manifest {
-        version: VERSION,
+        version,
         name: project.name.clone(),
         width: project.width,
         height: project.height,
@@ -1096,6 +1132,7 @@ fn write(
         node_groups,
         pictures,
         movies,
+        scenes,
         media,
         cuts,
         cut: project.cut as u32,
@@ -1103,7 +1140,7 @@ fn write(
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     let packed = zstd::bulk::compress(&json, 3)?;
     f.write_all(&packed)?;
-    let start = Start { version: VERSION, manifest: (w.end, packed.len() as u64) };
+    let start = Start { version, manifest: (w.end, packed.len() as u64) };
     w.end += packed.len() as u64;
     let start = serde_json::to_vec(&start).map_err(std::io::Error::other)?;
     f.write_all(&start)?;
@@ -1122,7 +1159,45 @@ fn write(
 }
 
 pub fn load(path: &Path) -> Result<Project, FileError> {
-    parse(&std::fs::read(path)?, path.parent())
+    parse(Data::Memory(&std::fs::read(path)?), path.parent())
+}
+
+/// Reads a project without its drawings, which are read when they are looked
+/// at. So this takes no time and next to no memory, but nobody may change the
+/// file as long as the project is around. `folder` is where the project really
+/// is, if this is a copy of it. Files of older versions are read as a whole.
+pub fn open(path: &Path, folder: Option<&Path>) -> Result<Project, FileError> {
+    parse(Data::Shelf(Arc::new(Shelf::open(path)?)), folder)
+}
+
+/// What a project is read from.
+enum Data<'a> {
+    Memory(&'a [u8]),
+    Shelf(Arc<Shelf>),
+}
+
+impl Data<'_> {
+    fn get(&self, at: u64, len: u64) -> Result<Cow<'_, [u8]>, FileError> {
+        let all = match self {
+            Data::Memory(d) => d.len() as u64,
+            Data::Shelf(s) => s.len(),
+        };
+        let end = at.checked_add(len).filter(|e| *e <= all).ok_or_else(|| damaged("it is cut short"))?;
+        Ok(match self {
+            Data::Memory(d) => d[at as usize..end as usize].into(),
+            Data::Shelf(s) => s.read(at, len as usize)?.into(),
+        })
+    }
+
+    fn tile(&self, at: u64, len: u32, small: bool) -> Result<Tile, FileError> {
+        if let (Data::Shelf(s), true) = (self, small) {
+            let fits = at.checked_add(len as u64).is_some_and(|end| end <= s.len());
+            return if fits { Ok(Tile::on_shelf(s.clone(), at, len)) } else { Err(damaged("it is cut short")) };
+        }
+        let bytes = self.get(at, len as u64)?;
+        let t = if small { Tile::unpack(&bytes) } else { Tile::unpack_old(&bytes) };
+        t.ok_or_else(|| damaged("incomplete tile"))
+    }
 }
 
 /// Where a file is that was at `path` when the project was saved in the folder
@@ -1153,27 +1228,24 @@ fn inflate(packed: &[u8], most: u64) -> Option<Vec<u8>> {
 }
 
 /// `folder` is where files are looked for that are not where they were.
-fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
-    if data.len() < HEADER as usize || &data[..8] != MAGIC {
+fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
+    let head = data.get(0, HEADER).map_err(|e| if let FileError::Io(_) = e { e } else { FileError::NotAProject })?;
+    if &head[..8] != MAGIC {
         return Err(FileError::NotAProject);
     }
-    let int = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
-    let slice = |at: u64, len: u64| -> Result<&[u8], FileError> {
-        let end = at.checked_add(len).filter(|e| *e <= data.len() as u64);
-        end.map(|e| &data[at as usize..e as usize]).ok_or_else(|| damaged("it is cut short"))
-    };
-    let json = slice(int(8), int(16))?;
-    let start: Start = serde_json::from_slice(json).map_err(damaged)?;
+    let int = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
+    let json = data.get(int(8), int(16))?;
+    let start: Start = serde_json::from_slice(&json).map_err(damaged)?;
     if start.version > VERSION {
         return Err(FileError::TooNew(start.version));
     }
     let small = start.version >= SMALL;
     let m: Manifest = if small {
-        let packed = slice(start.manifest.0, start.manifest.1)?;
-        let json = inflate(packed, MAX_MANIFEST).ok_or_else(|| damaged("the list of contents is broken"))?;
+        let packed = data.get(start.manifest.0, start.manifest.1)?;
+        let json = inflate(&packed, MAX_MANIFEST).ok_or_else(|| damaged("the list of contents is broken"))?;
         serde_json::from_slice(&json).map_err(damaged)?
     } else {
-        serde_json::from_slice(json).map_err(damaged)?
+        serde_json::from_slice(&json).map_err(damaged)?
     };
     if !(1..=Project::MAX_SIZE).contains(&m.width) || !(1..=Project::MAX_SIZE).contains(&m.height) {
         return Err(damaged("bad canvas size"));
@@ -1182,20 +1254,19 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
     let tiles = m
         .blobs
         .par_iter()
-        .map(|(at, len)| {
-            let bytes = slice(*at, *len as u64)?;
-            let t = if small { Tile::unpack(bytes) } else { Tile::unpack_old(bytes) };
-            Ok(Arc::new(t.ok_or_else(|| damaged("incomplete tile"))?))
-        })
+        .map(|(at, len)| data.tile(*at, *len, small).map(Arc::new))
         .collect::<Result<Vec<_>, FileError>>()?;
     let mut images = Vec::with_capacity(m.images.len());
     for list in &m.images {
-        let mut img = Image::new();
-        for (x, y, blob) in list {
+        let tile = |(x, y, blob): &(i32, i32, u32)| {
             let t = tiles.get(*blob as usize).ok_or_else(|| damaged("missing tile"))?;
-            img.set_tile((*x, *y), Some(t.clone()));
-        }
-        images.push(Arc::new(img));
+            Ok(((*x, *y), t.clone()))
+        };
+        let list = list.iter().map(tile).collect::<Result<Vec<_>, FileError>>()?;
+        images.push(Arc::new(match data {
+            Data::Memory(_) => Image::from_tiles(list.into_iter().filter(|(_, t)| !t.is_blank())),
+            Data::Shelf(_) => Image::from_tiles(list),
+        }));
     }
 
     let mut project = Project::new(m.name, m.width, m.height, m.fps);
@@ -1210,7 +1281,7 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
                 clip
             }
             None => {
-                let clip = Clip::new(name, slice(at, len)?.to_vec());
+                let clip = Clip::new(name, data.get(at, len)?.into_owned());
                 // Older versions made all sounds a part of the project. If the
                 // file is right beside it, that one will do.
                 let near = folder.filter(|_| Path::new(&clip.name).file_name().is_some_and(|n| *n == *clip.name));
@@ -1236,7 +1307,7 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
     }
     let mut pictures = Vec::new();
     for (name, at, len) in m.pictures {
-        pictures.push(Arc::new(File::new(name, slice(at, len)?.to_vec())));
+        pictures.push(Arc::new(File::new(name, data.get(at, len)?.into_owned())));
     }
     // They can use each other, so all have their ids before any is read.
     let ids: Vec<u64> = m.node_groups.iter().map(|_| crate::doc::new_id()).collect();
@@ -1329,7 +1400,16 @@ fn parse(data: &[u8], folder: Option<&Path>) -> Result<Project, FileError> {
         Arc::new(m)
     };
     let movies = m.movies.into_iter().map(movie).collect();
-    let read = Read { shots: shots.iter().map(|s| s.id).collect(), clips, pictures, movies };
+    let scene = |d: SceneDto| {
+        let fps = if d.fps.is_finite() && d.fps > 0.0 { d.fps.clamp(0.1, 1000.0) } else { m.fps };
+        let size = (d.size.0.clamp(1, Project::MAX_SIZE), d.size.1.clamp(1, Project::MAX_SIZE));
+        let len = d.len.clamp(1, MAX_FRAME);
+        let from = d.from.min(MAX_FRAME - 1);
+        let extent = film::Extent { size, fps, range: from..d.to.clamp(from + 1, MAX_FRAME), len };
+        Arc::new(Linked::new(d.name, find(&d.path), extent))
+    };
+    let scenes = m.scenes.into_iter().map(scene).collect();
+    let read = Read { shots: shots.iter().map(|s| s.id).collect(), clips, pictures, movies, scenes };
     project.media = m.media.into_iter().filter_map(|s| read.source(s)).collect();
     project.cuts = m.cuts.into_iter().take(MAX_TRACKS).map(|c| Arc::new(read.cut(c))).collect();
     project.cut = (m.cut as usize).min(project.cuts.len().saturating_sub(1));
@@ -1346,7 +1426,7 @@ mod tests {
     use crate::image::Px;
 
     fn parse(data: &[u8]) -> Result<Project, FileError> {
-        super::parse(data, None)
+        super::parse(Data::Memory(data), None)
     }
 
     use crate::geom::IRect;
@@ -1526,11 +1606,69 @@ mod tests {
         assert_eq!(probe.version, 11);
         // And so can this one.
         let mut newer = file.clone();
-        let json = br#"{"version":12}"#;
+        let json = br#"{"version":13}"#;
         newer.extend(json);
         newer[8..16].copy_from_slice(&(file.len() as u64).to_le_bytes());
         newer[16..24].copy_from_slice(&(json.len() as u64).to_le_bytes());
-        assert!(matches!(parse(&newer), Err(FileError::TooNew(12))));
+        assert!(matches!(parse(&newer), Err(FileError::TooNew(13))));
+    }
+
+    #[test]
+    fn a_project_can_be_opened_without_reading_all_of_it() {
+        let path = temp("open");
+        let p = with_film();
+        save(&p, &path).unwrap();
+        let (all, some) = (load(&path).unwrap(), open(&path, None).unwrap());
+        assert_eq!((some.cuts.len(), some.media.len(), &some.name), (2, 3, &all.name));
+        let clips = |p: &Project| p.clips().iter().map(|c| c.inside().map(<[u8]>::to_vec)).collect::<Vec<_>>();
+        assert_eq!(clips(&all), clips(&some));
+        for (a, b) in all.shots.iter().flat_map(|s| &s.layers).zip(some.shots.iter().flat_map(|s| &s.layers)) {
+            for (i, j) in a.instances.iter().zip(&b.instances) {
+                assert!(i.image.same_pixels(&j.image) && i.image.content_bounds() == j.image.content_bounds());
+            }
+        }
+        // It can even be saved again.
+        assert_eq!(bytes(&some, "o1").len(), bytes(&all, "o2").len());
+        let whole = std::fs::read(&path).unwrap();
+        for n in [0, 5, 30, whole.len() / 2, whole.len() - 1] {
+            std::fs::write(&path, &whole[..n]).unwrap();
+            assert!(open(&path, None).is_err(), "{n} bytes");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_link_to_another_project_is_kept() {
+        let mut p = project();
+        let extent = film::Extent { size: (4096, 2160), fps: 25.0, range: 10..90, len: 100 };
+        let l = Arc::new(Linked::new("SC010".into(), "/somewhere/SC010.anima".into(), extent.clone()));
+        let s = p.add_media(film::Source::Linked(l));
+        let strip = film::Strip::all_of(&p, &s);
+        let (from, len) = (strip.from, strip.len);
+        p.film_mut().place(vec![(film::Place::video(0), strip)], true);
+        let file = bytes(&p, "linked");
+        assert_eq!(start(&file).version, 12, "older versions would lose it");
+        let mut q = parse(&file).unwrap();
+        let l = q.scenes()[0].clone();
+        assert_eq!((l.name.as_str(), &*l.path, l.extent()), ("SC010", Path::new("/somewhere/SC010.anima"), extent));
+        assert_eq!((q.scenes().len(), q.media.len()), (1, 1));
+        let s = q.film().strips().find(|(_, s)| s.source == film::Source::Linked(l.clone())).unwrap().1.clone();
+        assert_eq!((s.from, s.len, s.whole), (from, len, true));
+        assert!(!q.follow_shots() && q.missing_files() == [&*l.path]);
+        // Damaged numbers are no danger.
+        let text = manifest(&file);
+        let at = text.find("\"scenes\"").unwrap();
+        for i in 0..400usize {
+            let mut bad = text.clone().into_bytes();
+            bad[at + i % 140] = b"0123456789-.e\",[]{}nul"[i % 22];
+            if let Ok(p) = parse(&with_manifest(&file, &bad)) {
+                for l in p.scenes() {
+                    let e = l.extent();
+                    assert!(e.range.start < e.range.end && e.fps > 0.0 && e.span(24.0).1 > 0 && e.size.0 > 0);
+                }
+                film::Moment { scale: 0.1, ..film::Moment::new(&p, &p.film(), 3) }.picture();
+            }
+        }
     }
 
     #[test]

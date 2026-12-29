@@ -26,8 +26,8 @@ pub fn tools() -> Vec<Tool> {
             title: "Import files into a shot",
             about:
                 "Puts files into a shot: pictures as a layer with one drawing after the other, Photoshop files with \
-                    all their layers, sound files below the layers. For movies, and for sounds and pictures that are \
-                    part of the film and not of a shot, use add_clips.",
+                    all their layers, sound files below the layers. For movies and other projects, and for sounds and \
+                    pictures that are part of the film and not of a shot, use add_clips.",
             kind: Kind::Changes,
             takes: json!({
                 "files": { "type": "array", "items": { "type": "string" }, "description": "Full paths on the user's computer" },
@@ -476,9 +476,14 @@ impl App {
             export::ffmpeg()?;
         }
         let (project, film, format) = (self.project.clone(), self.project.name.clone(), a.format);
+        let own = self.path.clone();
         let work = move |progress: &Progress| -> Result<(PathBuf, Vec<String>), String> {
             let dir = |p: &Path| std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()));
-            let mut notes = Vec::new();
+            // With the scenes that are linked, as they are now.
+            let (project, mut notes) = match range {
+                Range::Film => project.to_export(own.as_deref())?,
+                _ => ((*project).clone(), Vec::new()),
+            };
             match format.as_str() {
                 "gif" => export::export_gif(&project, range, &path, progress)?,
                 "png_frame" => export::export_frame(&project, still.expect("set above"), paper, &path)?,
@@ -490,10 +495,10 @@ impl App {
                 "premiere" => {
                     dir(&path)?;
                     let sent = xml::send(&project, &project.film(), &path, &film, progress)?;
-                    notes = sent.notes;
+                    notes.extend(sent.notes);
                     return Ok((sent.file, notes));
                 }
-                _ => notes = export::export_movie(&project, range, &path, progress)?,
+                _ => notes.extend(export::export_movie(&project, range, &path, progress)?),
             }
             Ok((path, notes))
         };

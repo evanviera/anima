@@ -89,6 +89,7 @@ fn path_of(source: &Source) -> Option<&Path> {
     match source {
         Source::Sound(c) => c.path(),
         Source::Movie(m) => Some(&m.path),
+        Source::Linked(l) => Some(&l.path),
         _ => None,
     }
 }
@@ -100,7 +101,16 @@ pub fn is_lost(source: &Source) -> bool {
         Source::Movie(m) => {
             m.progress() == movie::Progress::Failed || m.sound.as_ref().is_some_and(|s| s.lost().is_some())
         }
+        Source::Linked(l) => l.trouble().is_some(),
         _ => false,
+    }
+}
+
+/// What to say about that in a small place.
+pub fn trouble(source: &Source) -> Option<&'static str> {
+    match source {
+        Source::Linked(l) => film::trouble_of_scene(l),
+        s => is_lost(s).then_some("not found"),
     }
 }
 
@@ -129,16 +139,17 @@ impl App {
         self.dialog = Some(Dialog::Notes { title: "Files that were not found".into(), lines });
     }
 
-    /// Sounds and movies of the project that cannot be read, and where they
-    /// should be.
+    /// Sounds, movies and scenes of the project that cannot be read, and where
+    /// they should be.
     fn lost_files(&self) -> Vec<(Source, PathBuf)> {
         let clips = self.project.clips().into_iter().cloned().map(Source::Sound);
         let movies = self.project.movies().into_iter().cloned().map(Source::Movie);
-        let lost = clips.chain(movies).filter(is_lost);
+        let scenes = self.project.scenes().into_iter().cloned().map(Source::Linked);
+        let lost = clips.chain(movies).chain(scenes).filter(is_lost);
         lost.filter_map(|s| Some((s.clone(), path_of(&s)?.to_owned()))).collect()
     }
 
-    /// What can be done about the file of a sound or a movie, for its menu.
+    /// What can be done about the file of a sound, movie or scene, for its menu.
     pub fn file_items(&mut self, ui: &mut Ui, source: &Source) {
         let own = matches!(source, Source::Sound(c) if c.inside().is_some_and(|f| !f.is_empty()));
         if is_lost(source) && path_of(source).is_some() {
@@ -165,6 +176,7 @@ impl App {
         let Some(name) = path_of(&source).and_then(|p| p.file_name()) else { return };
         let filter = match source {
             Source::Movie(_) => ("Movie", movie::EXTENSIONS.to_vec()),
+            Source::Linked(_) => ("Scene", vec![anima_core::file::EXTENSION]),
             _ => ("Sound", sound::EXTENSIONS.to_vec()),
         };
         self.pick(Pick {
@@ -189,6 +201,7 @@ impl App {
             let read = list.into_iter().map(|(old, path)| {
                 let new = match old {
                     Source::Movie(_) => Movie::open(&path).map(|m| Source::Movie(Arc::new(m))),
+                    Source::Linked(_) => Source::read(&path),
                     _ => Clip::read(&path).map(|c| Source::Sound(Arc::new(c))),
                 };
                 (old, new.map_err(|e| format!("Could not read {}: {e}", path.display())))
