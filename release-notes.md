@@ -31,7 +31,7 @@ For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple.
 - What is imported during a drag, and what you do with a key during a drag, is not lost when you let go.
 - Turning the loop on or off counts at once, also while the film plays.
 
-Projects with notes, films with scenes that are broken up, and scenes that have answered a film cannot be opened by older versions. For all others nothing changes.
+Projects with notes, films with scenes that are broken up or with a final look that is turned off, and scenes that have answered a film cannot be opened by older versions. For all others nothing changes.
 
 ## If you come from 0.12
 
