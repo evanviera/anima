@@ -120,7 +120,7 @@ impl Shot {
         let carried = (0..self.layers.len()).rev().filter(|i| paint(*i) && on[*i]);
         let carried = carried.map(|i| self.layers[i].name.clone()).collect();
         let layer = layer.or_else(|| (0..self.layers.len()).rev().find(|i| paint(*i) && !on[*i]));
-        let mut shot = Shot { layers: layers.into_iter().map(Arc::new).collect(), ..Shot::new(name) };
+        let mut shot = Shot { layers: layers.into_iter().map(Arc::new).collect(), home: self.home, ..Shot::new(name) };
         shot.last_for(len);
         Next { shot, layer: layer.unwrap_or(0), carried }
     }
@@ -330,7 +330,7 @@ impl Cut {
     }
 
     /// Where a shot is over: its track and the first frame after it.
-    fn end_of_shot(&self, shot: u64, near: Option<u64>) -> Option<(Place, u32)> {
+    pub(crate) fn end_of_shot(&self, shot: u64, near: Option<u64>) -> Option<(Place, u32)> {
         let shows = |s: &Strip| s.source == Source::Shot(shot);
         let all = || self.strips().filter(|(at, s)| at.video && shows(s));
         let (at, strip) = all().find(|(_, s)| Some(s.id) == near).or_else(|| all().max_by_key(|(_, s)| s.end()))?;

@@ -10,6 +10,7 @@ use anima_core::film::linked::same_file;
 use anima_core::film::movie::{self, Progress};
 use anima_core::film::{Place, Source, Strip};
 use anima_core::sound::{self, Clip};
+use anima_core::Shot;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -238,6 +239,16 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
     }
     if new {
         badge("not in the film", theme::ACCENT, true);
+    } else if let Source::Shot(id) = s {
+        // Drawn here, but for a scene.
+        let shot = project.shot_by_id(*id);
+        if let Some((shot, l)) = shot.and_then(|s| Some((s, project.home_of(s)?))) {
+            let short: String = l.name.chars().take(12).collect();
+            match project.is_given(shot) {
+                true => badge(&format!("in {short} now"), Color32::WHITE, true),
+                false => badge(&format!("new for {short}"), theme::ACCENT, true),
+            }
+        }
     }
     if let Source::Movie(m) = s {
         match m.progress() {
@@ -375,8 +386,11 @@ fn menu(app: &mut App, ui: &mut Ui, s: &Source) {
     }
     app.file_items(ui, s);
     super::scenes::open_item(app, ui, s);
-    let free =
-        !app.project.cuts.iter().any(|c| c.strips().any(|(_, o)| shows(&o.source))) && app.project.media.contains(s);
+    let p = &app.project;
+    // Shots that were drawn for it would not know where to go.
+    let waits = |shot: &Shot| s.scene().is_some_and(|l| shot.home == Some(l.id)) && !p.is_given(shot);
+    let used = p.cuts.iter().any(|c| c.strips().any(|(_, o)| shows(&o.source)));
+    let free = !used && p.media.contains(s) && !p.shots.iter().any(|s| waits(s));
     let button = ui.add_enabled(free, egui::Button::new("Remove from the project"));
     if button.on_disabled_hover_text("It is used in the film or in a shot").clicked() {
         app.edit("Remove file", |p, _| p.media.retain(|m| m != s));

@@ -532,6 +532,9 @@ impl Project {
         for n in self.notes.iter_mut().filter(|n| n.is_about(old)) {
             Arc::make_mut(n).scene = Some(new.clone());
         }
+        for s in self.shots.iter_mut().filter(|s| s.home == Some(old.id)) {
+            Arc::make_mut(s).home = Some(new.id);
+        }
         let uses = |c: &Cut| c.apart(old.id).is_some() || c.strips().any(|(_, s)| of(&s.source));
         for cut in self.cuts.iter_mut().filter(|c| uses(c)) {
             let cut = Arc::make_mut(cut);
@@ -658,7 +661,7 @@ pub(super) mod tests {
     /// A drawing that is different for each `n` and not the same everywhere.
     pub fn drawing(n: u32) -> Instance {
         let r = IRect::new(4, 4, 40, 28);
-        let px: Vec<Px> = (0..r.area()).map(|i| [(i % 200) as u8, n as u8 * 5, 7, 255]).collect();
+        let px: Vec<Px> = (0..r.area()).map(|i| [(i % 200) as u8, (n as u8).wrapping_mul(5), 7, 255]).collect();
         Instance::new(Arc::new(Image::from_pixels(r, &px)), 1)
     }
 

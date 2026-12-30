@@ -100,7 +100,8 @@ impl App {
         let near = self.film.drawn;
         let (name, carried, in_film) = self.edit("New shot", |p, c| {
             let at = c.shot + 1;
-            let next = p.shots[c.shot].next(c.layer, p.shot_name_at(at), p.second());
+            let name = p.name_after(&p.shots[c.shot], at, near);
+            let next = p.shots[c.shot].next(c.layer, name, p.second());
             let name = next.shot.name.clone();
             p.shots.insert(at, Arc::new(next.shot));
             *c = Cursor { shot: at, layer: next.layer, frame: 0 };

@@ -5,7 +5,7 @@ use crate::app::App;
 use crate::commands::{Cmd, Place as Belongs};
 use crate::dialogs::Dialog;
 use anima_core::comp::Looks;
-use anima_core::film::{still_len, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
+use anima_core::film::{still_len, Cut, Edge, Linked, Marker, Place, Source, Strip, Title, Track, Trim};
 use anima_core::keyed::{Key, Keyed};
 use anima_core::{doc::new_id, Shot};
 use std::collections::{HashMap, HashSet};
@@ -268,12 +268,14 @@ impl App {
         }
     }
 
-    /// Shots that are nowhere in the film.
+    /// Shots that are nowhere in the film. Not those that a scene has now: the
+    /// film shows them as they are there.
     pub fn missing_shots(&self) -> Vec<u64> {
         let cut = self.cut();
         let of = |s: &Arc<Strip>| if let Source::Shot(id) = s.source { Some(id) } else { None };
         let there: HashSet<u64> = cut.video.iter().flat_map(|t| &t.strips).filter_map(of).collect();
-        self.project.shots.iter().map(|s| s.id).filter(|id| !there.contains(id)).collect()
+        let p = &self.project;
+        p.shots.iter().filter(|s| !there.contains(&s.id) && !p.is_given(s)).map(|s| s.id).collect()
     }
 
     /// Commands that work in both modes but mean something else here. True if
@@ -810,13 +812,40 @@ impl App {
         }
     }
 
-    /// An empty shot in the gap at the playhead, or after the clip there.
+    /// The scene that something new at a frame of the film is for: that of the
+    /// clip before it, or else of the one after it, or of what lies below. And
+    /// the track where that is.
+    fn home_at(&self, cut: &Cut, track: usize, at: u32) -> Option<(Arc<Linked>, usize)> {
+        let p = &self.project;
+        let of = |s: &Arc<Strip>| match &s.source {
+            // One of our own may also belong to the film itself.
+            Source::Shot(id) => Some(p.shot_by_id(*id).and_then(|s| p.home_of(s)).cloned()),
+            s => s.scene().map(|l| Some(l.clone())),
+        };
+        let strips = &cut.video[track].strips;
+        let before = strips.iter().rev().filter(|s| s.start < at).find_map(of);
+        let found = before.or_else(|| strips.iter().filter(|s| s.start >= at).find_map(of)).map(|l| Some((l?, track)));
+        let below = || cut.video.iter().enumerate().find_map(|(i, t)| Some((of(t.at(at)?)??, i)));
+        found.unwrap_or_else(below)
+    }
+
+    /// An empty shot in the gap at the playhead, or after the clip there. Next
+    /// to a scene it is one for that.
     pub fn new_shot_here(&mut self) {
-        let (cut, frame) = (self.cut(), self.film.frame);
+        let (mut cut, frame) = ((*self.cut()).clone(), self.film.frame);
         let (track, frame) = match self.film.gap {
             Some((at, f)) if at.video => (at.track, f),
             _ => (self.film.targets[0], frame),
         };
+        // In the middle of a scene it comes after the shot that is seen there.
+        let whole = cut.video[track].at(frame).filter(|s| matches!(s.source, Source::Linked(_))).cloned();
+        if let Some(s) = whole {
+            let mut apart = cut.clone();
+            apart.break_up(&[s.id], self.project.fps);
+            if apart.video[track].at(frame).is_some_and(|o| o.end() < s.end()) {
+                cut = apart;
+            }
+        }
         let t = &cut.video[track];
         let usual = self.project.second();
         let (start, len, insert) = match (t.at(frame), t.gap(frame)) {
@@ -830,7 +859,10 @@ impl App {
             _ => None,
         });
         let at = before.map_or(self.project.shots.len(), |i| i + 1);
-        let shot = Shot::empty(self.project.shot_name_at(at), len);
+        let home = self.home_at(&cut, track, start);
+        let name = home.as_ref().and_then(|(l, i)| self.project.name_for(l, &cut.video[*i], start));
+        let mut shot = Shot::empty(name.unwrap_or_else(|| self.project.shot_name_at(at)), len);
+        shot.home = home.as_ref().map(|h| h.0.id);
         let strip = Strip::of_shot(&shot, start);
         let (id, name) = (strip.id, shot.name.clone());
         self.edit("New shot", |p, c| {
@@ -839,15 +871,29 @@ impl App {
             if at <= c.shot {
                 c.shot += 1;
             }
+            cut.place(vec![(Place::video(track), strip)], insert);
             let i = p.cut;
-            let film = Arc::make_mut(&mut p.cuts[i]);
-            film.place(vec![(Place::video(track), strip)], insert);
+            p.cuts[i] = Arc::new(cut);
         });
         self.film.selected = vec![id];
         self.film.gap = None;
         self.film.on_source = false;
         self.go_to(start);
-        self.toast(format!("“{name}” is {len} frames long and empty. Double-click it to draw"));
+        self.toast(match home {
+            Some((l, _)) => format!("“{name}” is a new shot for “{}”. Double-click it to draw, then send it", l.name),
+            None => format!("“{name}” is {len} frames long and empty. Double-click it to draw"),
+        });
+    }
+
+    /// Says for which scene shots were drawn, or that they belong to the film.
+    pub fn set_home(&mut self, shots: &[u64], home: Option<&Linked>) {
+        self.edit("Belongs to", |p, _| {
+            for i in 0..p.shots.len() {
+                if shots.contains(&p.shots[i].id) {
+                    p.shot_mut(i).home = home.map(|l| l.id);
+                }
+            }
+        });
     }
 
     fn new_title(&mut self) {

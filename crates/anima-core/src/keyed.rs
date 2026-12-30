@@ -295,6 +295,12 @@ impl<T: Between> Keyed<T> {
         self.keys.iter().map(|k| k.frame).find(|f| *f > frame)
     }
 
+    /// Spreads all keys out from frame 0, or brings them together.
+    pub(crate) fn stretch(&mut self, k: f64) {
+        let keys = std::mem::take(&mut self.keys);
+        let at = |f: i32| (f as f64 * k).round() as i32;
+        keys.into_iter().for_each(|key| self.insert(Key { frame: at(key.frame), ..key }));
+    }
     pub fn shift(&mut self, by: i32) {
         self.keys.iter_mut().for_each(|k| k.frame = k.frame.saturating_add(by));
     }

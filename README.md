@@ -504,6 +504,15 @@ If each scene of your film is a project of its own, make one more project for th
 - **New shots in the scene** are not put into your cut without asking. The scene says *1 new shot*, and *Add* puts it where it is in the scene.
 - *Clip › Put back as one clip* makes one clip of it again, cut the way the scene is.
 
+#### New shots for a scene
+
+If the film needs a shot that no scene has, make it right there. *Film › New empty shot here* (`Ctrl+Shift+N`) puts an empty one after the clip at the playhead, or into the gap there, and double-clicking it lets you draw. Next to a scene, or in the middle of one, the new shot is one for that scene, with a number that fits between those around it.
+
+- **It belongs to the film until the scene has it.** *Belongs to* on the right says which scene gets it, or that it stays a shot of the film.
+- *File › Send to the scenes…* sends it along with your cut. An empty shot can be sent too, to say that one is needed there.
+- **When the scene has taken it, it is one of its shots.** Your clip shows it as it is there, with the final look of that scene, and follows what is drawn on it from then on. What you drew stays in your project as a copy.
+- Scenes with another size or frame rate get it made to fit.
+
 #### Notes
 
 *Clip › Note about this shot…* (`Shift+N`) lets you write what should be different, and draw on the picture to show it. The picture itself is locked, so nobody draws on a scene by accident. A note stays with its drawing, wherever the shot goes, and is in no export.
@@ -512,12 +521,13 @@ It works in any project: notes about its own shots are seen over the canvas whil
 
 #### Sending it back to the scenes
 
-*File › Send to the scenes…* tells the people who draw the scenes what you did: which shots are longer, shorter, moved or left out, and your notes. For every scene you see what will be sent, and you can add a few words.
+*File › Send to the scenes…* tells the people who draw the scenes what you did: which shots are longer, shorter, moved, left out or new, and your notes. For every scene you see what will be sent, and you can add a few words.
 
 - **The scene itself is not touched.** What you send is a small file next to it, `SC010 from Feature.animacut`. Sending again replaces it. If you change your cut back to that of the scene, *Send to the scenes…* takes away what nobody has taken yet.
-- **Who draws the scene decides.** When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before stays, all drawings stay, and it is one step to undo. *Ask something…* sends a question back.
+- **Who draws the scene decides.** When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before stays, all drawings stay, and it is one step to undo. If there are new shots, you see what they look like before you take them. *Ask something…* sends a question back.
 - **You see the answer** in the film, as soon as they have saved the scene: *Taken*, or what they want to know.
 - Both can go on working meanwhile. If the scene has changed since you sent the cut, what is new there stays in.
+- A scene that is still one clip in the film is in its shots after you have sent a new cut of it. Otherwise it would change once they take it.
 
 This works well in a shared folder such as Google Drive. The film plays from its own copy of each scene, so nobody is kept from saving, and it goes on when you are offline. A scene that is only half synced is not taken: the last good version stays until the new one is complete. The copies are in the settings folder and take as much room as the scenes themselves; those that were not needed for 45 days are deleted.
 

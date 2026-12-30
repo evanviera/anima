@@ -14,6 +14,7 @@ pub mod letter;
 pub mod linked;
 pub mod movie;
 pub mod note;
+pub mod parcel;
 mod part;
 mod picture;
 #[cfg(test)]
@@ -700,18 +701,17 @@ impl Project {
     /// Brings strips that stand for whole shots and scenes up to date with
     /// them. What comes after them moves along. True if anything had to change.
     pub fn follow_shots(&mut self) -> bool {
-        let fits = |s: &Strip| {
-            let lasts = || s.whole_of(self).is_none_or(|w| w == (s.from, s.len, s.speed));
-            !s.is_renamed() && if s.whole { lasts() } else { !s.agrees(self) }
-        };
-        let late: Vec<bool> =
-            self.cuts.iter().map(|c| !c.strips().all(|(_, s)| fits(s)) || !c.corrected().is_empty()).collect();
-        for (i, _) in late.iter().enumerate().filter(|l| *l.1) {
+        let (given, mut any) = (self.given(), false);
+        for i in 0..self.cuts.len() {
             let mut cut = (*self.cuts[i]).clone();
+            cut.give(self, &given);
             cut.follow(self);
-            self.cuts[i] = Arc::new(cut);
+            if cut != *self.cuts[i] {
+                self.cuts[i] = Arc::new(cut);
+                any = true;
+            }
         }
-        self.follow_notes() | late.contains(&true)
+        self.give_notes(&given) | self.follow_notes() | any
     }
 
     /// A note that its scene has already moves along with its shot there, and

@@ -845,6 +845,13 @@ impl Motion {
     pub fn shift(&mut self, by: i32) {
         self.curves.iter_mut().for_each(|c| c.shift(by));
     }
+    /// Spreads all keys out from frame 0, or brings them together.
+    pub(crate) fn stretch(&mut self, k: f64) {
+        for c in &mut self.curves {
+            let all: Vec<i32> = c.keys.iter().map(|k| k.frame).collect();
+            c.scale_keys(&all, (0.0, 0.0), (k as f32, 1.0));
+        }
+    }
 
     /// How it goes on from the keys at a frame. None if they differ.
     pub fn ease_at(&self, frame: i32) -> Option<Ease> {
