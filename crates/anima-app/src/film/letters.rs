@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::dialogs::{self, Dialog, Outcome};
 use crate::files::stem;
 use crate::theme;
-use anima_core::film::{linked, Answer, Draft, Letter, Linked, Which};
+use anima_core::film::{linked, Answer, Draft, Letter, Linked, Note, Which};
 use anima_core::Project;
 use egui::{Color32, RichText, Ui};
 use std::cell::RefCell;
@@ -49,10 +49,18 @@ fn count(n: usize, what: &str) -> String {
 
 // ---- The film ------------------------------------------------------------------
 
+/// The files beside a scene that look like letters to it, and the newest one
+/// that this film has sent.
+#[derive(Clone, Default)]
+struct Letters {
+    files: Vec<(PathBuf, Option<Stamp>)>,
+    own: Option<Arc<Letter>>,
+}
+
 /// What a film has sent.
 #[derive(Clone, Default)]
 pub struct Sent {
-    list: HashMap<u64, (Option<Stamp>, Arc<Letter>)>,
+    list: HashMap<u64, Letters>,
     /// Another number whenever there is something else in it, and what that was
     /// when somebody went to look at the files.
     count: u64,
@@ -63,23 +71,25 @@ pub struct Sent {
 
 impl Sent {
     /// What lies beside the scenes now.
-    pub fn look(&self, own: &Path, scenes: &[&Arc<Linked>]) -> Sent {
-        let film = stem(own);
+    pub fn look(&self, film: &str, key: u64, scenes: &[&Arc<Linked>]) -> Sent {
         let mut out = Sent { base: self.count, count: self.count, ..Sent::default() };
+        let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
         for l in scenes {
-            let path = Letter::path(&l.path, &film);
-            let (now, old) = (stamp(&path), self.list.get(&l.id));
+            let dir = l.path.parent().unwrap_or(Path::new(""));
+            let all = folders.entry(dir).or_insert_with(|| Letter::all_in(dir));
+            let files = all.iter().filter(|f| Letter::looks_like(f, &l.path)).map(|f| (f.clone(), stamp(f)));
+            let (files, old) = (files.collect::<Vec<_>>(), self.list.get(&l.id));
             // A folder that is not there right now says nothing.
-            let away = now.is_none() && !l.path.is_file();
-            if let Some(old) = old.filter(|o| away || o.0 == now) {
+            let away = files.is_empty() && !l.path.is_file();
+            if let Some(old) = old.filter(|o| away || o.files == files) {
                 out.list.insert(l.id, old.clone());
                 continue;
             }
-            let new = now.and_then(|_| Letter::read(&path).ok()).map(|new| (now, Arc::new(new)));
-            if new.is_some() || old.is_some() {
-                out.count += 1;
-            }
-            out.list.extend(new.map(|n| (l.id, n)));
+            let read = files.iter().filter_map(|f| Letter::read(&f.0).ok());
+            let own = read.filter(|n| n.is_by(film, key) && n.is_for(&l.path)).max_by_key(|n| (n.time, n.key));
+            let before = old.and_then(|o| o.own.as_ref());
+            out.count += (own.as_ref() != before.map(|b| &**b)) as u64;
+            out.list.insert(l.id, Letters { files, own: own.map(Arc::new) });
         }
         out
     }
@@ -107,7 +117,13 @@ impl Talk {
 
     /// And has not said it yet.
     pub fn is_unsent(&self) -> bool {
-        self.is_news() && !self.same
+        self.is_news() && !self.same || self.is_outdated()
+    }
+
+    /// What was sent is not wanted any more, and nobody has taken it yet.
+    fn is_outdated(&self) -> bool {
+        let taken = self.answer.as_ref().is_some_and(|a| a.taken);
+        !self.is_news() && !self.same && !taken && self.last.is_some()
     }
 
     /// What the scene wants to know.
@@ -125,6 +141,7 @@ impl Talk {
             (Some(_), Some(a)) if !self.is_news() || self.same => {
                 (format!("Taken {}. {}", ago(a.time), a.text).trim_end().into(), theme::USED)
             }
+            _ if self.is_outdated() => ("Changed back since it was sent".into(), theme::ACCENT),
             _ if !self.is_news() => return None,
             (Some(l), _) if self.same => (format!("Sent {}, not taken yet", ago(l.time)), theme::DIM),
             (Some(_), _) => ("Changed since it was sent".into(), theme::ACCENT),
@@ -140,6 +157,8 @@ pub struct Talks {
     seen: (u64, u64),
     pub list: Vec<Talk>,
     pub flags: Vec<Flag>,
+    /// Notes about what is not in the film any more. They are still sent.
+    pub away: Vec<Arc<Note>>,
 }
 
 impl Talks {
@@ -170,15 +189,15 @@ impl App {
         let (p, cut) = (&self.project, self.cut());
         let talk = |l: &Arc<Linked>| {
             let draft = cut.draft(p, l);
-            let last = self.film.watch.sent.list.get(&l.id).map(|s| s.1.clone());
+            let last = self.film.watch.sent.list.get(&l.id).and_then(|s| s.own.clone());
             let answer = last.as_ref().and_then(|s| l.loaded()?.project.answer_to(s.key).cloned());
             let same = last.as_ref().is_some_and(|l| l.says(&draft));
             Talk { scene: l.clone(), lines: draft.changes(), new: cut.new_parts(l), draft, last, same, answer }
         };
         let mut list: Vec<Talk> = p.scenes().into_iter().map(talk).collect();
         list.sort_by_cached_key(|t| anima_core::export::natural_key(&t.scene.name));
-        let flags = super::notes::flags(p, &cut);
-        *cache = Rc::new(Talks { of: Arc::downgrade(p), seen, list, flags });
+        let (flags, away) = super::notes::flags(p, &cut);
+        *cache = Rc::new(Talks { of: Arc::downgrade(p), seen, list, flags, away });
         cache.clone()
     }
 
@@ -206,7 +225,8 @@ impl App {
             let (Some(last), Some(a)) = (&t.last, &t.answer) else { continue };
             let fresh = self.film.watch.sent.heard.insert((last.key, a.time));
             // What was there from the start is nothing new.
-            if fresh && before.list.get(&t.scene.id).is_some_and(|b| b.1.key == last.key) {
+            let known = before.list.get(&t.scene.id).and_then(|b| b.own.as_ref());
+            if fresh && known.is_some_and(|b| b.key == last.key) {
                 self.toast(match a.taken {
                     true => format!("“{}” has taken what you sent", t.scene.name),
                     false => format!("“{}” asks: {}", t.scene.name, a.text),
@@ -220,7 +240,7 @@ impl App {
             return self.toast("Save the film first. Its name tells the scenes who is writing");
         }
         let talks = self.talks();
-        if !talks.list.iter().any(|t| t.is_news()) {
+        if !talks.list.iter().any(|t| t.is_news() || t.is_outdated()) {
             return self.toast("The film shows every scene as it is cut there. There is nothing to send");
         }
         let to = talks.list.iter().filter(|t| t.is_unsent() || t.is_news() && t.asks().is_some());
@@ -228,39 +248,50 @@ impl App {
         self.dialog = Some(Dialog::Tell(Sending { to: to.collect(), cut: true, notes: true, text: String::new() }));
     }
 
-    fn send_letters(&mut self, s: Sending) {
+    pub(super) fn send_letters(&mut self, s: Sending) {
         let Some(own) = self.path.clone() else { return };
-        let film = stem(&own);
+        let (film, key) = (stem(&own), self.project.film_key);
+        // Without a letter, the last one is taken back.
         let letter = |t: &Talk| {
-            let mut l = t.draft.clone().letter(&film, s.text.trim().to_owned());
+            if t.is_outdated() {
+                return Some((t.scene.clone(), None));
+            }
+            let mut l = Letter { film_key: key, ..t.draft.clone().letter(&film, s.text.trim().to_owned()) };
             l.takes = l.takes.filter(|_| s.cut);
             l.notes.retain(|_| s.notes);
-            (l.takes.is_some() || !l.notes.is_empty()).then(|| (t.scene.clone(), l))
+            (l.takes.is_some() || !l.notes.is_empty()).then(|| (t.scene.clone(), Some(l)))
         };
         let list: Vec<_> = self.talks().list.iter().filter(|t| s.to.contains(&t.scene.id)).filter_map(letter).collect();
         self.files.task("Sending".into(), None, move || {
-            let send = |(l, letter): (Arc<Linked>, Letter)| {
-                let path = letter.send(&l.path).map_err(|e| format!("Could not send to “{}”: {e}", l.name))?;
-                Ok((l, stamp(&path), Arc::new(letter)))
+            let send = |(l, letter): (Arc<Linked>, Option<Letter>)| {
+                match &letter {
+                    Some(n) => _ = n.send(&l.path).map_err(|e| format!("Could not send to “{}”: {e}", l.name))?,
+                    None => Letter::take_back(&l.path, &film, key, None)
+                        .map_err(|e| format!("Could not take back what was sent to “{}”: {e}", l.name))?,
+                }
+                let files = Letter::files(&l.path).into_iter().map(|f| (f.clone(), stamp(&f))).collect();
+                Ok((l, Letters { files, own: letter.map(Arc::new) }))
             };
             let done: Vec<Result<_, String>> = list.into_iter().map(send).collect();
             Box::new(move |app| {
-                let mut names = Vec::new();
+                let (mut sent, mut back) = (Vec::new(), Vec::new());
                 for d in done {
                     match d {
                         Err(e) => app.error(e),
-                        Ok((l, stamp, letter)) if app.path.as_ref() == Some(&own) => {
-                            names.push(l.name.clone());
-                            app.film.watch.sent.list.insert(l.id, (stamp, letter));
+                        Ok((l, letters)) if app.path.as_ref() == Some(&own) => {
+                            if letters.own.is_some() { &mut sent } else { &mut back }.push(l.name.clone());
+                            app.film.watch.sent.list.insert(l.id, letters);
                             app.film.watch.sent.count += 1;
                         }
                         Ok(_) => {}
                     }
                 }
-                match &names[..] {
-                    [] => {}
-                    [one] => app.toast(format!("Sent to “{one}”")),
-                    all => app.toast(format!("Sent to {} scenes", all.len())),
+                for (what, names) in [("Sent to", sent), ("Took back what was sent to", back)] {
+                    match &names[..] {
+                        [] => {}
+                        [one] => app.toast(format!("{what} “{one}”")),
+                        all => app.toast(format!("{what} {} scenes", all.len())),
+                    }
                 }
             })
         });
@@ -285,13 +316,14 @@ impl App {
     pub(super) fn put_together(&mut self) {
         let cut = self.cut();
         let mut scenes: Vec<Arc<Linked>> = Vec::new();
-        for s in self.subjects().iter().filter_map(|id| cut.strip(*id)) {
+        let ids = self.subjects();
+        for s in ids.iter().filter_map(|id| cut.strip(*id)) {
             let new = |l: &&Arc<Linked>| scenes.iter().all(|o| o.id != l.id);
             scenes.extend(s.source.scene().filter(new).cloned());
         }
         let mut made = Vec::new();
         self.try_cut("Put back as one clip", 0, |p, c| {
-            made = scenes.iter().filter_map(|l| c.put_together(p, l)).collect();
+            made = scenes.iter().flat_map(|l| c.put_together(p, l, &ids)).collect();
         });
         if made.is_empty() {
             return self.toast("A track that a part of the scene is on is locked");
@@ -309,6 +341,9 @@ impl App {
                 made.extend(c.add_new_parts(p, &t.scene));
             }
         });
+        if self.talks().list.iter().any(|t| !t.new.is_empty() && only.is_none_or(|id| t.scene.id == id)) {
+            self.toast("The rest belongs on a track that is locked");
+        }
         if let Some(start) = made.iter().filter_map(|id| self.cut().strip(*id).map(|s| s.start)).min() {
             self.film.on_source = false;
             self.go_to(start);
@@ -325,7 +360,7 @@ pub fn tell_dialog(ui: &mut Ui, s: &mut Sending, app: &App) -> Outcome {
          changed.",
     );
     let talks = app.talks();
-    let news: Vec<&Talk> = talks.list.iter().filter(|t| t.is_news()).collect();
+    let news: Vec<&Talk> = talks.list.iter().filter(|t| t.is_news() || t.is_outdated()).collect();
     if let Some((name, q)) = news.iter().find_map(|t| Some((&t.scene.name, t.asks()?))) {
         ui.colored_label(theme::ACCENT, format!("“{name}” asks: “{q}” You can answer below."));
     }
@@ -348,6 +383,9 @@ pub fn tell_dialog(ui: &mut Ui, s: &mut Sending, app: &App) -> Outcome {
             });
             ui.indent(id, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
+                if t.is_outdated() {
+                    ui.label("The film shows it as it is cut there again. What you sent before is taken back.");
+                }
                 let notes = t.draft.notes.iter().map(|n| format!("A note on “{}”: {}", n.shot.name, n.title()));
                 for (line, on) in t.lines.iter().map(|l| (l.clone(), s.cut)).chain(notes.map(|n| (n, s.notes))) {
                     let color = if on { theme::TEXT } else { theme::DIM.gamma_multiply(0.6) };
@@ -365,7 +403,8 @@ pub fn tell_dialog(ui: &mut Ui, s: &mut Sending, app: &App) -> Outcome {
     let hint = "A few words to go with it, if you like";
     ui.add(egui::TextEdit::multiline(&mut s.text).desired_rows(2).desired_width(f32::INFINITY).hint_text(hint));
     let gets = |t: &&&Talk| {
-        s.to.contains(&t.scene.id) && (s.cut && !t.lines.is_empty() || s.notes && !t.draft.notes.is_empty())
+        let news = s.cut && !t.lines.is_empty() || s.notes && !t.draft.notes.is_empty();
+        s.to.contains(&t.scene.id) && (news || t.is_outdated())
     };
     let n = news.iter().filter(gets).count();
     let ok = if n < 2 { "Send".to_owned() } else { format!("Send to {n} scenes") };
@@ -408,7 +447,18 @@ fn collect(own: &Path, known: Vec<Got>) -> Vec<Got> {
             None => Got { letter: Letter::read(&path).map(Arc::new), path, stamp },
         }
     };
-    Letter::files(own).into_iter().map(read).collect()
+    let mut all: Vec<Got> = Letter::files(own).into_iter().map(read).collect();
+    all.retain(|g| g.letter.as_ref().is_ok_and(|l| l.is_for(own)) || g.letter.is_err());
+    // A film has only one letter to say. If there are more, whatever keeps the
+    // folder the same everywhere has made a copy of an old one.
+    let from: Vec<_> = all.iter().map(|g| g.letter.as_ref().ok().cloned()).collect();
+    let newer = |a: &Letter, b: &Letter| a.is_by(&b.film, b.film_key) && (a.time, a.key) > (b.time, b.key);
+    let mut twice = HashSet::new();
+    all.retain(|g| match &g.letter {
+        Ok(l) => twice.insert(l.key) && !from.iter().flatten().any(|o| newer(o, l)),
+        Err(_) => true,
+    });
+    all
 }
 
 /// The dialog about a letter.
@@ -432,13 +482,16 @@ impl App {
             return self.files.ctx.request_repaint_after(next - now);
         }
         self.film.inbox.busy = true;
-        let known = self.film.inbox.list.clone();
+        let (known, opened) = (self.film.inbox.list.clone(), self.files.opened);
         self.files.aside(move || {
             let start = Instant::now();
             let list = collect(&own, known);
             // A slow disk is not asked all the time.
             let next = Some(Instant::now() + PAUSE.max(start.elapsed() * 5).min(PAUSE * 10));
             Box::new(move |app| {
+                if app.files.opened != opened {
+                    return;
+                }
                 app.film.inbox.busy = false;
                 if app.path.as_ref() == Some(&own) {
                     app.film.inbox = Inbox { busy: false, next, list };
@@ -665,6 +718,16 @@ mod tests {
         let again = collect(&scene, got.clone());
         let same = |a: &Got, b: &Got| matches!((&a.letter, &b.letter), (Ok(a), Ok(b)) if Arc::ptr_eq(a, b));
         assert!(same(&got[1], &again[1]));
+        // An old one that came back under another name says nothing any more.
+        let old = Letter { time: letter.time - 9, key: 5, ..letter.clone() };
+        std::fs::write(dir.join("SC010 from Feature (1).animacut"), serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::copy(&path, dir.join("SC010 from Feature (2).animacut")).unwrap();
+        let got: Vec<u64> =
+            collect(&scene, again.clone()).iter().filter_map(|g| Some(g.letter.as_ref().ok()?.key)).collect();
+        assert_eq!(got, [letter.key]);
+        for n in 1..3 {
+            std::fs::remove_file(dir.join(format!("SC010 from Feature ({n}).animacut"))).unwrap();
+        }
         std::fs::remove_file(path).unwrap();
         assert_eq!(collect(&scene, again).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();

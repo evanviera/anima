@@ -14,6 +14,8 @@ mod record;
 mod scenes;
 mod stills;
 mod timeline;
+#[cfg(test)]
+mod trial;
 
 pub use timeline::{peak, wave_of, SOUND, WAVE};
 
@@ -30,6 +32,7 @@ use crate::files::{Pick, PickKind};
 use crate::keys::Keymap;
 use crate::theme::Icon;
 use crate::{panels, prefs};
+use anima_core::comp::Looks;
 use anima_core::export::Progress;
 use anima_core::film::{linked, movie, Cut, Edge, Place, Source, Strip, Track, Use};
 use anima_core::sound::Mix;
@@ -277,9 +280,9 @@ pub fn short(fps: f32) -> u32 {
 }
 
 /// One source on a track of its own.
-fn alone(p: &Project, source: &Source) -> Cut {
+fn alone(p: &Project, source: &Source, looks: Looks) -> Cut {
     let mut cut = Cut { id: 1, ..Cut::new("") };
-    let strip = Strip { id: 1, ..Strip::all_of(p, source) };
+    let strip = Strip { id: 1, looks, ..Strip::all_of(p, source) };
     let len = match source {
         // Also what the marks leave out.
         Source::Shot(id) => p.shot_by_id(*id).map_or(1, |s| s.len()),
@@ -329,11 +332,38 @@ impl App {
 
     /// Changes one clip.
     pub fn edit_strip(&mut self, label: &str, key: u64, id: u64, f: impl FnOnce(&mut Strip)) {
+        if self.is_held(&[id]) {
+            return;
+        }
         self.try_cut(label, key, |_, c| {
-            if let Some(s) = c.strip_mut(id) {
+            if let Some(s) = c.free_mut(id) {
                 f(s);
             }
         });
+    }
+
+    /// Changes each of these clips that is not on a locked track.
+    pub fn edit_strips(&mut self, label: &str, key: u64, ids: &[u64], f: impl Fn(&mut Strip)) {
+        if self.is_held(ids) {
+            return;
+        }
+        self.try_cut(label, key, |_, c| {
+            for id in ids {
+                if let Some(s) = c.free_mut(*id) {
+                    f(s);
+                }
+            }
+        });
+    }
+
+    /// Whether all of these are on locked tracks, and says so.
+    pub fn is_held(&mut self, ids: &[u64]) -> bool {
+        let cut = self.cut();
+        let held = !ids.is_empty() && !ids.iter().any(|id| cut.is_free(*id));
+        if held {
+            self.toast("This track is locked");
+        }
+        held
     }
 
     /// The film may have become shorter, or have lost clips.
@@ -352,6 +382,9 @@ impl App {
             track.is_some_and(|t| t.gap(*frame).is_some_and(|g| g.end != u32::MAX))
         });
         f.targets = [f.targets[0].min(cut.video.len() - 1), f.targets[1].min(cut.audio.len().max(1) - 1)];
+        // What was chosen in the list on the left may be gone.
+        let p = &self.project;
+        f.bin.picked.retain(|s| !matches!(s, Source::Shot(id) if p.shot_by_id(*id).is_none()));
         // A shot that is looked at may be gone.
         if let Some(Source::Shot(id)) = f.source.as_ref().map(|s| &s.source) {
             if self.project.shot_by_id(*id).is_none() {
@@ -605,7 +638,7 @@ impl App {
 
     pub fn open_source(&mut self, source: Source, frame: u32) {
         self.stop();
-        let cut = Arc::new(alone(&self.project, &source));
+        let cut = Arc::new(alone(&self.project, &source, self.looks_of(&source)));
         let of = Arc::downgrade(&self.project);
         let marks = match &source {
             Source::Shot(id) => self.project.shot_by_id(*id).and_then(|s| s.marks),
@@ -631,10 +664,12 @@ impl App {
 
     /// Follows changes to the shot that is looked at.
     fn update_source(&mut self) {
-        let Some(s) = &mut self.film.source else { return };
-        if s.of.as_ptr() != Arc::as_ptr(&self.project) {
+        let old = |s: &&SourceView| s.of.as_ptr() != Arc::as_ptr(&self.project);
+        let Some(source) = self.film.source.as_ref().filter(old).map(|s| s.source.clone()) else { return };
+        let looks = self.looks_of(&source);
+        if let Some(s) = &mut self.film.source {
             s.of = Arc::downgrade(&self.project);
-            s.cut = Arc::new(alone(&self.project, &s.source));
+            s.cut = Arc::new(alone(&self.project, &s.source, looks));
             let last = s.cut.len().max(1) - 1;
             s.frame = s.frame.min(last);
             s.marks = s.marks.filter(|m| m.0 <= last).map(|(a, b)| (a, b.min(last)));
@@ -645,7 +680,7 @@ impl App {
     /// what is selected in the bin.
     pub fn picked_strips(&self) -> Vec<Strip> {
         if let Some(v) = &self.film.source {
-            let mut s = Strip::all_of(&self.project, &v.source);
+            let mut s = self.clip_of(&v.source);
             if let Some((a, b)) = v.marks {
                 let used = s.used();
                 let (start, end) = (a as f64, b as f64 + 1.0);
@@ -657,7 +692,7 @@ impl App {
             }
             return vec![s];
         }
-        self.film.bin.picked.iter().map(|s| Strip::all_of(&self.project, s)).collect()
+        self.film.bin.picked.iter().map(|s| self.clip_of(s)).collect()
     }
 
     /// The track that something new goes to.
@@ -669,8 +704,8 @@ impl App {
     }
 
     /// Puts clips one after the other from a frame on, and selects them.
-    /// Returns where they end.
-    pub fn put_strips(&mut self, label: &str, strips: Vec<Strip>, at: u32, insert: bool) -> u32 {
+    /// Returns where they end, or None if they could not be put there.
+    pub fn put_strips(&mut self, label: &str, strips: Vec<Strip>, at: u32, insert: bool) -> Option<u32> {
         let mut ends = [at; 2];
         let mut list = Vec::new();
         for mut s in strips {
@@ -680,19 +715,20 @@ impl App {
             *end = s.end();
             list.push((place, s));
         }
-        self.put_at(label, list, insert);
-        ends[0].max(ends[1])
+        self.put_at(label, list, insert).then_some(ends[0].max(ends[1]))
     }
 
-    pub fn put_at(&mut self, label: &str, list: Vec<(Place, Strip)>, insert: bool) {
+    /// False if there is nothing to put there, or it is not possible.
+    pub fn put_at(&mut self, label: &str, list: Vec<(Place, Strip)>, insert: bool) -> bool {
         if list.is_empty() {
-            return;
+            return false;
         }
         let cut = self.cut();
         let track = |at: &Place| if at.video { &cut.video } else { &cut.audio }.get(at.track);
         if let Some(t) = list.iter().filter_map(|(at, _)| track(at)).find(|t| t.locked) {
             let text = format!("Track {} is locked", t.name);
-            return self.toast(text);
+            self.toast(text);
+            return false;
         }
         let ids: Vec<u64> = list.iter().map(|(_, s)| s.id).collect();
         self.edit_cut(label, 0, |_, c| c.place(list, insert));
@@ -702,6 +738,7 @@ impl App {
         }
         (self.film.edge, self.film.gap, self.film.joint) = (None, None, None);
         self.prepare_film();
+        true
     }
 
     /// Selects a clip with those that are linked to it.
@@ -733,7 +770,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> egui::Rect {
     app.update_source();
     app.film.monitor.begin(&ctx);
     app.film.stills.begin(&ctx);
-    if !app.hide_panels {
+    if app.hide_panels {
+        // Nobody would notice where it is let go.
+        app.drop_drag();
+    } else {
         panels::menu_bar(app, ui);
         timeline::show(app, ui);
         bin::show(app, ui);

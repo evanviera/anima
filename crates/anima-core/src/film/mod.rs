@@ -33,10 +33,11 @@ pub use title::{Align, Title};
 
 use crate::blend::BlendMode;
 use crate::camera::View;
-use crate::comp::File;
+use crate::comp::{File, Looks};
 use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::keyed::Keyed;
 use crate::sound;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -139,6 +140,8 @@ pub struct Strip {
     /// Shots and scenes: with the paper, or see-through where nothing is
     /// painted.
     pub paper: bool,
+    /// The looks that it is shown with.
+    pub looks: Looks,
 
     /// 1 is as recorded.
     pub volume: Keyed<f32>,
@@ -172,6 +175,7 @@ impl Strip {
             opacity: Keyed::new(1.0),
             blend: BlendMode::Normal,
             paper: true,
+            looks: Looks::All,
             volume: Keyed::new(1.0),
             silent: false,
             fade: [0; 2],
@@ -209,7 +213,7 @@ impl Strip {
         match &self.source {
             Source::Shot(id) => p.shot_by_id(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start, 1.0)),
             Source::Linked(l) => Some(l.extent().span(p.fps)).map(|(from, len)| (from, len, 1.0)),
-            Source::Part(o) => o.scene.extent().part(&o.which, p.fps),
+            Source::Part(o) => o.scene.extent().part(&o.piece()?.which, p.fps),
             _ => None,
         }
     }
@@ -224,7 +228,7 @@ impl Strip {
     pub fn run_at(&mut self, speed: f64) {
         self.whole &= speed == 1.0;
         if speed == 0.0 {
-            (self.speed, self.silent) = (0.0, true);
+            self.speed = 0.0;
             return;
         }
         if speed < 0.0 {
@@ -432,6 +436,9 @@ pub struct Cut {
     pub marks: Option<(u32, u32)>,
     /// Scenes that were broken up.
     pub apart: Vec<Apart>,
+    /// The looks that all shots and scenes are shown with at most. A clip can
+    /// leave out more.
+    pub looks: Looks,
 }
 
 /// What a clip shows of its shot, in frames of the shot.
@@ -454,6 +461,7 @@ impl Cut {
             markers: Vec::new(),
             marks: None,
             apart: Vec::new(),
+            looks: Looks::All,
         }
     }
 
@@ -541,9 +549,20 @@ impl Cut {
         Some(Arc::make_mut(&mut self.track_mut(at).strips[i]))
     }
 
+    /// The same, but nothing that is on a locked track.
+    pub fn free_mut(&mut self, id: u64) -> Option<&mut Strip> {
+        self.is_free(id).then(|| self.strip_mut(id))?
+    }
+
+    pub fn has_track(&self, at: Place) -> bool {
+        at.track < if at.video { self.video.len() } else { self.audio.len() }
+    }
+
     /// These strips and all that are linked to them.
     pub fn linked(&self, ids: &[u64]) -> Vec<u64> {
-        let links: Vec<u64> = ids.iter().filter_map(|id| self.strip(*id)?.link).collect();
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        let own = self.strips().filter(|(_, s)| ids.contains(&s.id));
+        let links: HashSet<u64> = own.filter_map(|(_, s)| s.link).collect();
         let with = |s: &Strip| ids.contains(&s.id) || s.link.is_some_and(|l| links.contains(&l));
         self.strips().filter(|(_, s)| with(s)).map(|(_, s)| s.id).collect()
     }
@@ -685,13 +704,31 @@ impl Project {
             let lasts = || s.whole_of(self).is_none_or(|w| w == (s.from, s.len, s.speed));
             !s.is_renamed() && if s.whole { lasts() } else { !s.agrees(self) }
         };
-        let late: Vec<bool> = self.cuts.iter().map(|c| !c.strips().all(|(_, s)| fits(s))).collect();
+        let late: Vec<bool> =
+            self.cuts.iter().map(|c| !c.strips().all(|(_, s)| fits(s)) || !c.corrected().is_empty()).collect();
         for (i, _) in late.iter().enumerate().filter(|l| *l.1) {
             let mut cut = (*self.cuts[i]).clone();
             cut.follow(self);
             self.cuts[i] = Arc::new(cut);
         }
-        late.contains(&true)
+        self.follow_notes() | late.contains(&true)
+    }
+
+    /// A note that its scene has already moves along with its shot there, and
+    /// becomes larger with the paper.
+    fn follow_notes(&mut self) -> bool {
+        let mut any = false;
+        for n in &mut self.notes {
+            let Some(there) = n.scene.as_ref().and_then(|l| l.loaded()) else { continue };
+            let same = |o: &&Arc<Note>| o.key == n.key && o.time == n.time && o.text == n.text;
+            let Some(o) = there.project.notes.iter().find(same) else { continue };
+            let new = Note { shot: o.shot.clone(), frame: o.frame, strokes: o.strokes.clone(), ..(**n).clone() };
+            if !new.says(n) {
+                *n = Arc::new(new);
+                any = true;
+            }
+        }
+        any
     }
 
     /// Remembers a file that was imported for the film, whether it is in use
@@ -716,7 +753,13 @@ impl Project {
                 new
             }
             Source::Linked(l) => {
-                let old: Vec<_> = self.scenes().into_iter().filter(|o| o.path == l.path).cloned().collect();
+                // Notes and what is known of it may be all that is left of it.
+                let notes = self.notes.iter().filter_map(|n| n.scene.as_ref());
+                let apart = self.cuts.iter().flat_map(|c| c.apart.iter().map(|a| &a.scene));
+                let known = self.scenes().into_iter().chain(notes).chain(apart).filter(|o| o.path == l.path);
+                let mut old: Vec<_> = known.cloned().collect();
+                old.sort_by_key(|o| o.id);
+                old.dedup_by_key(|o| o.id);
                 let new = Source::Linked(l);
                 old.into_iter().for_each(|o| self.replace_media(&Source::Linked(o), &new));
                 new

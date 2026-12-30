@@ -6,11 +6,32 @@ For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple.
 - Clips that you never trimmed get longer or shorter with their shots. Shots that are new in the scene are offered to you, and only come into your cut if you add them.
 - *File › Send to the scenes…* tells whoever draws a scene how you cut it. For every scene you see what will be sent, and you can add a few words.
 - The scene itself is not touched: what you send is a small file next to it. When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before and all drawings stay. *Ask something…* sends a question back.
-- In the film you see whether they took it, once they have saved the scene.
+- In the film you see whether they took it, once they have saved the scene. If you change your mind, *Send to the scenes…* takes back what nobody has taken yet.
 
 **Notes about a shot** (`Shift+N` in *Edit*): write what should be different, and draw over the picture to show it. The picture itself is locked. A note stays with its drawing and is in no export. While drawing, notes are seen over the canvas until you tick them off, and *View › Notes…* lists them.
 
-Projects with notes, films with scenes that are broken up, and scenes that have answered a film cannot be opened by older versions. For all others nothing changes.
+**The final look on and off** (`Shift+Y` in *Edit*, or the button under the picture): shows the film without any looks, both your own shots and linked scenes, to cut faster or to grade it elsewhere. On the right you can also leave out only the look for the whole film, or choose for a single clip. An export looks like what you see, also in Premiere and Resolve, and the scenes themselves stay as they are.
+
+**Better in long films**
+
+- The timeline is quicker with many clips, and long sounds take up much less memory.
+- Dissolves and splits within one movie play and export faster.
+- When a shot gets longer or shorter, clips on locked tracks move along, so that everything stays in time. A lock keeps you from changing clips by hand.
+
+**Fixed in the editor**
+
+- Dragging a clip to a new track and back again could make Anima quit.
+- Sounds stay in time with their pictures when you trim, delete or change the speed and close the gap, also where a sound begins before its picture or goes on after it.
+- The sound of `.m4a` files came a fiftieth of a second too late.
+- Exporting a movie or GIF over an older one keeps the old file until the new one is complete, also if you cancel.
+- In films sent to Premiere and Resolve: fades of shots without extra frames, files with the same name, and movies that are shorter than their clip.
+- A voice recording is kept when the microphone is unplugged on the way, and when you close Anima or open another project meanwhile.
+- If you go on working while another project is being opened, Anima asks before that work is gone. An import that is still going on does not end up in the other project.
+- Nothing changes clips on a locked track any more, neither commands nor the panel on the right.
+- What is imported during a drag, and what you do with a key during a drag, is not lost when you let go.
+- Turning the loop on or off counts at once, also while the film plays.
+
+Projects with notes, films with scenes that are broken up or with a final look that is turned off, and scenes that have answered a film cannot be opened by older versions. For all others nothing changes.
 
 ## If you come from 0.12
 

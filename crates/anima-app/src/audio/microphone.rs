@@ -109,10 +109,11 @@ impl Microphone {
         std::thread::sleep(Duration::from_millis(60));
         self.tape.done.store(true, Ordering::Relaxed);
         let mut s = self.tape.lock();
-        if let Some(e) = s.error.take() {
-            return Err(e);
-        }
-        let first = s.first.ok_or("the microphone gave no sound")?;
+        let error = s.error.take();
+        // If it was pulled out on the way, what was recorded before is still good.
+        let Some(first) = s.first.filter(|_| !s.samples.is_empty()) else {
+            return Err(error.unwrap_or_else(|| "the microphone gave no sound".into()));
+        };
         if s.samples.iter().all(|v| *v == [0.0; 2]) {
             return Err(SILENT.into());
         }
@@ -189,6 +190,18 @@ mod tests {
         assert!((audio.seconds() - 4801.0 / 48_000.0).abs() < 1e-3);
         let loud = audio.peak(0.0, 0.1).unwrap().1;
         assert!((loud - 0.5).abs() < 0.02, "as loud as it was, though it was on one side");
+    }
+
+    #[test]
+    fn what_was_recorded_before_the_microphone_failed_is_kept() {
+        let tape = Arc::new(Tape::default());
+        let failed = |tape: &Arc<Tape>| {
+            tape.lock().error = Some("it was pulled out".into());
+            Microphone { tape: tape.clone() }.finish()
+        };
+        assert!(failed(&tape).is_err());
+        tape.add(Instant::now(), 48_000, (0..4800).map(|_| [0.5, 0.5]));
+        assert!(failed(&tape).is_ok());
     }
 
     #[test]

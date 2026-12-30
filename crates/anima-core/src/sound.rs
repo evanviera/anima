@@ -5,8 +5,10 @@
 //! have no file of their own, such as recordings, are part of the project.
 //! They are decoded when they are first needed.
 
+use crate::big::Big;
 use crate::doc::{Project, MAX_FRAME};
 use crate::film::{movie, Cut, Source, Strip, Track};
+use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,7 +28,7 @@ pub const EXTENSIONS: [&str; 12] =
 #[derive(Debug, Default)]
 pub struct Audio {
     pub rate: u32,
-    pub frames: Vec<[i16; 2]>,
+    pub frames: Big<[i16; 2]>,
     /// Lowest and highest value of every [`PEAK`] frames, for drawing.
     peaks: Vec<(i16, i16)>,
 }
@@ -41,7 +43,7 @@ impl Audio {
             .chunks(PEAK)
             .map(|c| c.iter().flatten().fold((i16::MAX, i16::MIN), |r, v| (r.0.min(*v), r.1.max(*v))))
             .collect();
-        Audio { rate: rate.max(1), frames, peaks }
+        Audio { rate: rate.max(1), frames: Big::new(frames), peaks }
     }
 
     pub fn seconds(&self) -> f64 {
@@ -196,7 +198,9 @@ fn decode(file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, Str
     result.unwrap_or_else(|_| Err("the sound file is damaged".into()))
 }
 
-fn decode_inner(file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, String> {
+fn decode_inner(mut file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, String> {
+    let begins = crate::mp4::sound_begins(&mut *file).unwrap_or(0.0);
+    file.rewind().map_err(|e| e.to_string())?;
     let mut hint = Hint::new();
     if let Some(e) = ending {
         hint.with_extension(e);
@@ -235,6 +239,8 @@ fn decode_inner(file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audi
             break;
         }
     }
+    let before = (begins * rate as f64).round() as usize;
+    out.drain(..before.min(out.len()));
     if rate == 0 || out.is_empty() {
         return Err("there is no sound in this file".into());
     }
@@ -342,26 +348,44 @@ impl Inner {
     }
 }
 
+/// What is heard in the films of scenes. A scene that was broken up has many
+/// clips, and all of them are parts of the same film.
+#[derive(Default)]
+struct Scenes(HashMap<*const Cut, (Arc<Cut>, Mix)>);
+
+impl Scenes {
+    fn heard(&mut self, p: &Project, cut: &Arc<Cut>) -> &Mix {
+        let key = Arc::as_ptr(cut);
+        if !self.0.contains_key(&key) {
+            let mix = Mix::film_with(p, cut, self);
+            self.0.insert(key, (cut.clone(), mix));
+        }
+        &self.0[&key].1
+    }
+}
+
 impl Mix {
     /// Adds what is heard in a scene during some seconds of our film.
-    fn add_inner(&mut self, scene: Mix, inner: &Inner, seconds: Range<f64>, gain: f32, curve: &Option<Curve>) {
+    fn add_inner(&mut self, scene: &Mix, inner: &Inner, seconds: Range<f64>, gain: f32, curve: &Option<Curve>) {
         let (when, speed) = (|t| inner.when(t), inner.speed);
-        for part in scene.parts {
+        for part in &scene.parts {
             let ends = [when(part.from), when(part.to)];
-            let turned = |c: Curve| Curve { from: when(c.from), rate: c.rate * speed, points: c.points };
-            let part = Part {
+            let (from, to) = (ends[0].min(ends[1]).max(seconds.start), ends[0].max(ends[1]).min(seconds.end));
+            let gain = part.gain * gain;
+            if gain <= 0.0 || from >= to {
+                continue;
+            }
+            let turned = |c: &Curve| Curve { from: when(c.from), rate: c.rate * speed, points: c.points.clone() };
+            self.parts.push(Part {
                 at: inner.at,
                 begin: part.begin + (inner.begin - part.at) * part.speed,
                 speed: part.speed * speed,
-                from: ends[0].min(ends[1]).max(seconds.start),
-                to: ends[0].max(ends[1]).min(seconds.end),
-                gain: part.gain * gain,
-                curves: part.curves.into_iter().map(turned).chain(curve.clone()).collect(),
-                clip: part.clip,
-            };
-            if part.gain > 0.0 && part.from < part.to {
-                self.parts.push(part);
-            }
+                from,
+                to,
+                gain,
+                curves: part.curves.iter().map(turned).chain(curve.clone()).collect(),
+                clip: part.clip.clone(),
+            });
         }
     }
 
@@ -374,7 +398,7 @@ impl Mix {
     }
 
     /// A strip of the film: the `i`th of a track.
-    fn add_strip(&mut self, p: &Project, t: &Track, i: usize, gain: f32) {
+    fn add_strip(&mut self, p: &Project, t: &Track, i: usize, gain: f32, scenes: &mut Scenes) {
         let (s, fps) = (&t.strips[i], p.fps.max(1.0) as f64);
         if !s.on || s.speed == 0.0 {
             return;
@@ -384,7 +408,11 @@ impl Mix {
         let from = into.map_or(s.start, |d| d.0);
         let to = out.map_or(s.end(), |d| d.0 + d.1);
         let curve = (s.volume.is_keyed() || s.fade != [0; 2] || into.is_some() || out.is_some()).then(|| {
-            let points = (from..=to).map(|f| level(s, f, into, out)).collect();
+            // From the last key on it stays as loud as it is, however long.
+            let last = s.volume.keys().last().map_or(0, |k| k.frame.max(0) as u32 + 1);
+            let still = (s.fade[1] == 0 && out.is_none()).then(|| s.start + last.max(s.fade[0]));
+            let end = still.map_or(to, |f| f.max(into.map_or(0, |d| d.0 + d.1)).clamp(from, to));
+            let points = (from..=end).map(|f| level(s, f, into, out)).collect();
             Curve { from: from as f64 / fps, rate: fps, points }
         });
         let gain = gain * if curve.is_some() { 1.0 } else { s.volume.value };
@@ -408,7 +436,8 @@ impl Mix {
             Source::Linked(l) => {
                 let Some(l) = l.loaded() else { return };
                 let inner = Inner { at: s.start as f64 / fps, begin: s.from / fps, speed: s.speed };
-                self.add_inner(Mix::film(&l.project, &l.cut), &inner, from as f64 / fps..to as f64 / fps, gain, &curve);
+                let mix = scenes.heard(&l.project, &l.cut);
+                self.add_inner(mix, &inner, from as f64 / fps..to as f64 / fps, gain, &curve);
             }
             Source::Part(o) => {
                 let Some(l) = o.scene.loaded() else { return };
@@ -422,7 +451,7 @@ impl Mix {
                     let start = ends[0].min(ends[1]).max(seconds.start);
                     let end = ends[0].max(ends[1]).min(seconds.end);
                     if start < end {
-                        self.add_inner(Mix::film(&l.project, &r.cut), &inner, start..end, gain, &curve);
+                        self.add_inner(scenes.heard(&l.project, &r.cut), &inner, start..end, gain, &curve);
                     }
                 }
             }
@@ -447,12 +476,16 @@ impl Mix {
 
     /// The film. Its frame 0 is at 0 seconds.
     pub fn film(p: &Project, cut: &Cut) -> Mix {
+        Mix::film_with(p, cut, &mut Scenes::default())
+    }
+
+    fn film_with(p: &Project, cut: &Cut, scenes: &mut Scenes) -> Mix {
         let mut m = Mix::default();
         for t in cut.active(true) {
-            (0..t.strips.len()).filter(|i| !t.strips[*i].silent).for_each(|i| m.add_strip(p, t, i, 1.0));
+            (0..t.strips.len()).filter(|i| !t.strips[*i].silent).for_each(|i| m.add_strip(p, t, i, 1.0, scenes));
         }
         for t in cut.active(false) {
-            (0..t.strips.len()).for_each(|i| m.add_strip(p, t, i, t.volume));
+            (0..t.strips.len()).for_each(|i| m.add_strip(p, t, i, t.volume, scenes));
         }
         m
     }
@@ -462,7 +495,7 @@ impl Mix {
         let mut t = Track::new("");
         t.strips.push(Arc::new(Strip::new(source.clone(), 0, MAX_FRAME)));
         let mut m = Mix::default();
-        m.add_strip(p, &t, 0, 1.0);
+        m.add_strip(p, &t, 0, 1.0, &mut Scenes::default());
         m
     }
 
@@ -470,14 +503,19 @@ impl Mix {
     /// that `place` shows. The frame 0 of that shot is at `zero` seconds, and
     /// only what is within `heard` counts.
     fn add_film(&mut self, p: &Project, cut: &Cut, place: &Strip, zero: f64, heard: Range<f64>) {
-        let mut m = Mix::default();
+        let Some(shift) = place.shift() else { return };
+        let (mut m, mut scenes, fps) = (Mix::default(), Scenes::default(), p.fps.max(1.0) as f64);
+        let shift = shift / fps + zero;
+        // Frames of the film that are heard. A dissolve may reach as far as its
+        // neighbours do.
+        let (from, to) = ((heard.start - shift) * fps, (heard.end - shift) * fps);
         for t in cut.active(false) {
+            let first = t.strips.partition_point(|s| (s.end() as f64) < from).saturating_sub(1);
+            let last = (t.strips.partition_point(|s| (s.start as f64) <= to) + 1).min(t.strips.len());
             // The sounds of the shot itself are there already.
             let own = |i: &usize| t.strips[*i].source == place.source;
-            (0..t.strips.len()).filter(|i| !own(i)).for_each(|i| m.add_strip(p, t, i, t.volume));
+            (first..last).filter(|i| !own(i)).for_each(|i| m.add_strip(p, t, i, t.volume, &mut scenes));
         }
-        let Some(shift) = place.shift() else { return };
-        let shift = shift / p.fps.max(1.0) as f64 + zero;
         for mut part in m.parts {
             part.at += shift;
             part.from = (part.from + shift).max(heard.start);
@@ -737,6 +775,16 @@ mod tests {
         let s = cut.strip_mut(id).unwrap();
         (s.from, s.speed) = (0.0, 2.0);
         assert!(near(at(&cut, 1.4), 0.0) && near(at(&cut, 1.6), full) && near(at(&cut, 2.1), 0.0));
+        // What stays as loud as it is does not have to be written down for all of
+        // a long clip.
+        let s = cut.strip_mut(id).unwrap();
+        (s.from, s.speed, s.len) = (24.0, 1.0, 100_000);
+        s.volume.add_key(0, 0.0);
+        s.volume.add_key(12, 0.5);
+        assert!(
+            near(at(&cut, 1.25), full * 0.25) && near(at(&cut, 1.6), full * 0.5) && near(at(&cut, 1.9), full * 0.5)
+        );
+        assert!(Mix::film(&p, &cut).parts.iter().all(|p| p.curves.iter().all(|c| c.points.len() < 40)));
         cut.audio[0].on = false;
         assert!(Mix::film(&p, &cut).is_empty());
     }
@@ -854,7 +902,7 @@ mod tests {
         let file = std::fs::read(&path).unwrap();
         assert!(clip.path() == Some(&path) && clip.inside().is_none(), "it stays where it is");
         let within = Clip::new("a.wav", file.clone());
-        assert!(within.is_copy_of(&path) && within.audio().frames == clip.audio().frames);
+        assert!(within.is_copy_of(&path) && *within.audio().frames == *clip.audio().frames);
         std::fs::write(&path, &file[..file.len() - 1]).unwrap();
         assert!(!within.is_copy_of(&path));
         std::fs::remove_file(&path).unwrap();
@@ -878,5 +926,26 @@ mod tests {
             bad[i] ^= 0xA5;
             let _ = decode(&bad);
         }
+    }
+
+    /// Encoders put silence before the sound of an `.m4a`.
+    #[test]
+    fn sounds_of_every_kind_begin_when_they_should() {
+        let Ok(ffmpeg) = crate::export::ffmpeg() else { return };
+        let dir = std::env::temp_dir().join(format!("anima-kinds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One second of silence, and then a tone.
+        let tone = "aevalsrc=if(gte(t\\,1)\\,0.5*sin(2500*t)\\,0):s=48000:d=2";
+        for name in ["a.wav", "a.m4a", "a.mov", "a.flac"] {
+            let path = dir.join(name);
+            let mut cmd = crate::export::program(ffmpeg);
+            cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i", tone]).arg(&path);
+            assert!(cmd.status().unwrap().success(), "{name}");
+            let a = Clip::read(&path).unwrap();
+            let a = a.audio();
+            let first = a.frames.iter().position(|f| f[0].abs() > 3000).unwrap() as f64 / a.rate as f64;
+            assert!((first - 1.0).abs() < 0.002, "{name} begins at {first}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

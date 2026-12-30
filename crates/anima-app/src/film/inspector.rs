@@ -1,5 +1,6 @@
 //! The settings of the selected clips, or of the film if there are none.
 
+use super::scenes::choose_looks;
 use super::{from_timecode, timecode, Do, Speed, Tool};
 use crate::app::App;
 use crate::commands::Cmd;
@@ -8,6 +9,7 @@ use crate::graph::ease_choices;
 use crate::keyrows::diamond;
 use crate::theme::{self, Icon};
 use anima_core::camera::{untouched, Pose};
+use anima_core::comp::Looks;
 use anima_core::film::{fonts, Align, Source, Strip, Title};
 use anima_core::keyed::Keyed;
 use anima_core::sound::Sound;
@@ -113,13 +115,7 @@ impl App {
     /// Changes all selected clips.
     fn edit_selected(&mut self, label: &str, key: u64, f: impl Fn(&mut Strip)) {
         let ids = self.film.selected.clone();
-        self.try_cut(label, key, |_, c| {
-            for id in &ids {
-                if let Some(s) = c.strip_mut(*id) {
-                    f(s);
-                }
-            }
-        });
+        self.edit_strips(label, key, &ids, f);
     }
 
     /// One key per field and selection, so that dragging a number is one step.
@@ -155,7 +151,7 @@ fn keyed_percent(
         }
         if a.changed() || b.changed() {
             app.edit_selected(label, app.field_key(field), |s| {
-                let n = (head - s.start as i64).clamp(0, s.len as i64 - 1) as i32;
+                let n = at(s);
                 of(s).set(n, v / 100.0);
             });
             app.refresh_film_sound();
@@ -163,7 +159,7 @@ fn keyed_percent(
         let on = k.key_at(n).is_some();
         if key_button(ui, on, k.is_keyed()) {
             app.edit_selected("Key", 0, |s| {
-                let n = (head - s.start as i64).clamp(0, s.len as i64 - 1) as i32;
+                let n = at(s);
                 let k = of(s);
                 let v = k.at(n);
                 match on {
@@ -178,7 +174,10 @@ fn keyed_percent(
             let ease = key.ease;
             ui.menu_button(ease.label(), |ui| {
                 if let Some(e) = ease_choices(ui, ease.into(), false) {
-                    app.edit_selected("Easing", 0, |s| of(s).set_ease(n, e));
+                    app.edit_selected("Easing", 0, |s| {
+                        let n = at(s);
+                        of(s).set_ease(n, e);
+                    });
                     ui.close();
                 }
             });
@@ -354,6 +353,13 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
                 let tip = "Off: where nothing is painted, the tracks below can be seen";
                 if ui.checkbox(&mut paper, "With its paper").on_hover_text(tip).changed() {
                     app.edit_selected("Paper", 0, |s| s.paper = paper);
+                }
+            });
+        }
+        if s.can_be_whole() && app.can(Cmd::Film(Do::Looks)) {
+            row(ui, "Looks", |ui| {
+                if let Some(looks) = choose_looks(ui, "clip-looks", s.looks, cut.looks) {
+                    app.edit_selected("Looks", 0, |s| s.looks = looks);
                 }
             });
         }
@@ -534,22 +540,30 @@ fn film(app: &mut App, ui: &mut Ui) {
             }
         });
     }
+    if app.can(Cmd::Film(Do::Looks)) {
+        row(ui, "Looks", |ui| {
+            if let Some(looks) = choose_looks(ui, "film-looks", cut.looks, Looks::All) {
+                app.set_film_looks(looks);
+            }
+        });
+        ui.add_space(4.0);
+    }
     let talks = app.talks();
     let say = |t: &&super::letters::Talk| t.is_news() || !t.new.is_empty() || t.status().is_some();
     let list: Vec<_> = talks.list.iter().filter(say).collect();
-    if !list.is_empty() {
+    let news = talks.list.iter().any(|t| t.is_news());
+    if news || !list.is_empty() {
         section(ui, "Scenes");
         for t in list {
             ui.label(egui::RichText::new(&t.scene.name).strong());
             super::letters::about(app, ui, &t.scene);
             ui.add_space(6.0);
         }
-        let news = talks.list.iter().any(|t| t.is_news());
         if news && ui.add_sized([ui.available_width(), 26.0], egui::Button::new("Send to the scenes…")).clicked() {
             app.run(Cmd::Film(Do::Tell), ui.ctx());
         }
     }
-    if !talks.flags.is_empty() {
+    if !talks.flags.is_empty() || !talks.away.is_empty() {
         section(ui, "Notes");
         super::notes::list(app, ui);
     }

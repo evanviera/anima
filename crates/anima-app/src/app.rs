@@ -516,7 +516,10 @@ impl App {
     }
 
     /// Replaces the whole document.
-    pub fn show_project(&mut self, project: Project, path: Option<PathBuf>) {
+    pub fn show_project(&mut self, mut project: Project, path: Option<PathBuf>) {
+        if project.film_key == 0 {
+            project.film_key = anima_core::film::letter::film_key(path.as_deref());
+        }
         self.stop();
         self.canvas = Canvas::default();
         self.timeline = Timeline::default();
@@ -538,6 +541,7 @@ impl App {
         self.cursor = Cursor::default();
         self.cursor.layer = self.first_paint_layer();
         self.files.recovered = None;
+        self.files.opened += 1;
         self.prepare_sounds();
         if self.film.on {
             self.prepare_film();
@@ -730,6 +734,12 @@ impl App {
     }
 
     // ---- Messages ---------------------------------------------------------
+
+    /// The messages that are there now.
+    #[cfg(test)]
+    pub fn said(&self) -> Vec<String> {
+        self.toasts.iter().map(|t| t.text.clone()).collect()
+    }
 
     pub fn toast(&mut self, text: impl Into<String>) {
         self.push_toast(text.into(), false);
@@ -1513,7 +1523,7 @@ impl eframe::App for App {
             self.history.seal();
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
-            self.finish_note();
+            self.finish_what_goes_on();
             if self.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask_then(After::Quit);
@@ -1524,7 +1534,7 @@ impl eframe::App for App {
         self.update_title(&ctx);
         self.report_sound_errors();
         #[cfg(target_os = "macos")]
-        crate::quit::unsaved(self.dirty() && !self.closing);
+        crate::quit::unsaved((self.dirty() || self.film.is_in_the_middle()) && !self.closing);
     }
 
     fn on_exit(&mut self) {

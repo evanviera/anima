@@ -1,5 +1,6 @@
 //! Small pictures of what is on the timeline and in the bin.
 
+use anima_core::comp::Looks;
 use anima_core::film::Moment;
 use anima_core::film::{Cut, Source, Strip};
 use anima_core::Project;
@@ -62,9 +63,9 @@ pub(super) fn name(s: &Source) -> u64 {
 }
 
 /// A film that shows nothing but one frame of a source.
-fn frame_of(source: &Source, frame: u32) -> Cut {
+fn frame_of(source: &Source, looks: Looks, frame: u32) -> Cut {
     let mut cut = Cut::new("");
-    let strip = Strip { from: frame as f64, ..Strip::new(source.clone(), 0, 1) };
+    let strip = Strip { from: frame as f64, looks, ..Strip::new(source.clone(), 0, 1) };
     cut.video[0].strips.push(Arc::new(strip));
     cut
 }
@@ -99,7 +100,7 @@ impl Stills {
         &mut self,
         ctx: &egui::Context,
         project: &Arc<Project>,
-        source: &Source,
+        (source, looks): (&Source, Looks),
         frame: u32,
     ) -> Option<TextureId> {
         if matches!(source, Source::Sound(_)) {
@@ -110,12 +111,12 @@ impl Stills {
             *of = Arc::downgrade(project);
             stamps.clear();
         }
-        let key = (name(source), frame);
+        let key = (name(source) ^ (looks as u64) << 60, frame);
         let scale = SIZE / project.height as f32;
         let content = match stamps.get(&key) {
             Some(c) => *c,
             None => {
-                let cut = frame_of(source, frame);
+                let cut = frame_of(source, looks, frame);
                 let m = Moment { scale, ..Moment::new(project, &cut, 0) };
                 if m.waits() {
                     return self.old(key);
@@ -134,7 +135,7 @@ impl Stills {
             self.known.insert(content, Entry { texture: None, used: self.clock });
             let (project, source, tx, ctx) = (project.clone(), source.clone(), self.tx.clone(), ctx.clone());
             crate::files::workers().spawn(move || {
-                let cut = frame_of(&source, frame);
+                let cut = frame_of(&source, looks, frame);
                 let m = Moment { scale, ..Moment::new(&project, &cut, 0) };
                 let (w, h) = m.size();
                 let px = m.picture().map_or(Vec::new(), |p| p.to_px());

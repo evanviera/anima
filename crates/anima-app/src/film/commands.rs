@@ -4,10 +4,11 @@ use super::{short, Tool};
 use crate::app::App;
 use crate::commands::{Cmd, Place as Belongs};
 use crate::dialogs::Dialog;
+use anima_core::comp::Looks;
 use anima_core::film::{still_len, Edge, Marker, Place, Source, Strip, Title, Track, Trim};
 use anima_core::keyed::{Key, Keyed};
 use anima_core::{doc::new_id, Shot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -87,6 +88,8 @@ pub enum Do {
     AddNew,
     Note,
     Tell,
+    /// Scenes are shown with their looks, or without.
+    Looks,
     Snap,
     Linked,
     ZoomIn,
@@ -225,6 +228,7 @@ impl App {
             Do::Together => self.scenes_among(|s| matches!(s, Source::Part(_))),
             Do::AddNew => self.talks().list.iter().any(|t| !t.new.is_empty()),
             Do::Tell => !self.project.scenes().is_empty(),
+            Do::Looks => self.has_looks() || cut.looks != Looks::All,
             Do::PasteInsert => self.film.can_paste(),
             _ => true,
         }
@@ -259,6 +263,7 @@ impl App {
             Do::Snap => self.prefs.film.snap,
             Do::Linked => self.prefs.film.linked,
             Do::Record => self.film.recording(),
+            Do::Looks => self.cut().looks != Looks::None,
             _ => false,
         }
     }
@@ -266,12 +271,20 @@ impl App {
     /// Shots that are nowhere in the film.
     pub fn missing_shots(&self) -> Vec<u64> {
         let cut = self.cut();
-        self.project.shots.iter().map(|s| s.id).filter(|id| cut.first_of(*id).is_none()).collect()
+        let of = |s: &Arc<Strip>| if let Source::Shot(id) = s.source { Some(id) } else { None };
+        let there: HashSet<u64> = cut.video.iter().flat_map(|t| &t.strips).filter_map(of).collect();
+        self.project.shots.iter().map(|s| s.id).filter(|id| !there.contains(id)).collect()
     }
 
     /// Commands that work in both modes but mean something else here. True if
     /// that was all there was to do.
     pub fn run_editing(&mut self, cmd: Cmd, ctx: &egui::Context) -> bool {
+        // A drag would go on from the film as it was before the command. Only
+        // looking closer or giving up does not get in its way.
+        let looks = matches!(cmd, Cmd::Deselect | Cmd::Cancel | Cmd::Film(Do::ZoomIn | Do::ZoomOut | Do::ZoomFit));
+        if !looks {
+            self.end_drag();
+        }
         match cmd {
             Cmd::Film(d) => self.run_film(d, ctx),
             Cmd::Copy | Cmd::Cut => {
@@ -326,10 +339,13 @@ impl App {
             (*at, Strip { id: new_id(), link, start: s.start - first + self.film.frame, ..s.clone() })
         };
         let list: Vec<_> = self.film.clip.iter().map(copy).filter(|(_, s)| self.still_there(&s.source)).collect();
-        let end = list.iter().map(|(_, s)| s.end()).max().unwrap_or(0);
-        self.put_at("Paste", list, insert);
-        self.film.on_source = false;
-        self.go_to(end);
+        let Some(end) = list.iter().map(|(_, s)| s.end()).max() else {
+            return self.toast("What was copied is not in the project any more");
+        };
+        if self.put_at("Paste", list, insert) {
+            self.film.on_source = false;
+            self.go_to(end);
+        }
     }
 
     fn still_there(&self, s: &Source) -> bool {
@@ -424,24 +440,24 @@ impl App {
             Do::Dissolve => self.dissolve(),
             Do::ResetZoom => {
                 let ids = self.subjects();
-                self.try_cut("Take the punch-in away", 0, |_, c| {
-                    ids.iter().for_each(|id| _ = c.strip_mut(*id).map(|s| s.view = Default::default()));
-                });
+                self.edit_strips("Take the punch-in away", 0, &ids, |s| s.view = Default::default());
             }
             Do::Louder | Do::Quieter => {
                 // A decibel up or down.
                 let by = if d == Do::Louder { 1.122 } else { 1.0 / 1.122 };
                 let ids: Vec<u64> = self.subjects();
-                self.try_cut("Volume", 0, |_, c| {
-                    for id in ids {
-                        if let Some(s) = c.strip_mut(id) {
-                            s.volume = scaled(&s.volume, by);
-                        }
-                    }
-                });
+                self.edit_strips("Volume", 0, &ids, |s| s.volume = scaled(&s.volume, by));
             }
             Do::Link => {
-                let ids = self.film.selected.clone();
+                let cut = self.cut();
+                let mut ids = self.film.selected.clone();
+                if self.is_held(&ids) {
+                    return;
+                }
+                ids.retain(|id| cut.is_free(*id));
+                if ids.len() == 1 && cut.strip(ids[0]).is_some_and(|s| s.link.is_none()) {
+                    return self.toast("The other one is on a locked track");
+                }
                 let mut tied = false;
                 self.try_cut("Link", 0, |_, c| tied = c.toggle_link(&ids));
                 self.toast(if tied { "These clips move together now" } else { "These clips are on their own now" });
@@ -459,18 +475,15 @@ impl App {
             }
             Do::Enable => {
                 let ids = self.subjects();
-                let on = !self.cut().strips().any(|(_, s)| ids.contains(&s.id) && s.on);
-                self.try_cut(if on { "Switch on" } else { "Switch off" }, 0, |_, c| {
-                    ids.iter().for_each(|id| _ = c.strip_mut(*id).map(|s| s.on = on));
-                });
+                let cut = self.cut();
+                let on = !ids.iter().any(|id| cut.is_free(*id) && cut.strip(*id).is_some_and(|s| s.on));
+                self.edit_strips(if on { "Switch on" } else { "Switch off" }, 0, &ids, |s| s.on = on);
             }
             Do::Whole => {
                 let ids = self.subjects();
-                self.try_cut("Follow the length", 0, |_, c| {
-                    for id in ids {
-                        if let Some(s) = c.strip_mut(id).filter(|s| s.can_be_whole()) {
-                            (s.whole, s.speed) = (true, 1.0);
-                        }
+                self.edit_strips("Follow the length", 0, &ids, |s| {
+                    if s.can_be_whole() {
+                        (s.whole, s.speed) = (true, 1.0);
                     }
                 });
             }
@@ -502,6 +515,11 @@ impl App {
                 let text =
                     if self.prefs.film.looped { "Playback goes round and round" } else { "Playback stops at the end" };
                 self.toast(text);
+                // What plays has been told where to stop. Now it is different.
+                let speed = self.film.play.as_ref().map(|p| p.speed);
+                if let Some(speed) = speed.filter(|_| !self.film.recording()) {
+                    self.play_film(speed);
+                }
             }
             Do::PrevFrame => self.go_to(head.saturating_sub(1)),
             Do::NextFrame => self.go_to(head + 1),
@@ -622,6 +640,10 @@ impl App {
             Do::AddNew => self.add_new_parts(None),
             Do::Note => self.write_note(),
             Do::Tell => self.tell_scenes(),
+            Do::Looks => self.set_film_looks(match self.cut().looks {
+                Looks::None => Looks::All,
+                _ => Looks::None,
+            }),
             Do::Snap => self.prefs.film.snap = !self.prefs.film.snap,
             Do::Linked => self.prefs.film.linked = !self.prefs.film.linked,
             Do::ZoomIn => self.film.view.zoom_by(1.4, self.film.frame),
@@ -749,13 +771,10 @@ impl App {
         }
         let all = into.iter().all(|id| cut.strip(*id).is_some_and(|s| s.dissolve > 0));
         let label = if all { "Remove dissolve" } else { "Dissolve" };
-        self.try_cut(label, 0, |_, c| {
-            for id in &into {
-                if let Some(s) = c.strip_mut(*id) {
-                    s.dissolve = if all { 0 } else { len };
-                }
-            }
-        });
+        if self.is_held(&into) {
+            return;
+        }
+        self.edit_strips(label, 0, &into, |s| s.dissolve = if all { 0 } else { len });
         self.film.joint = into.first().copied().filter(|_| !all && into.len() == 1);
     }
 
@@ -770,9 +789,10 @@ impl App {
         // Marks of the film say where it goes.
         let at = self.cut().marks.map_or(self.film.frame, |m| m.0);
         let insert = how == Do::Insert;
-        let end = self.put_strips(if insert { "Insert" } else { "Overwrite" }, strips, at, insert);
-        self.film.on_source = false;
-        self.go_to(end);
+        if let Some(end) = self.put_strips(if insert { "Insert" } else { "Overwrite" }, strips, at, insert) {
+            self.film.on_source = false;
+            self.go_to(end);
+        }
     }
 
     /// Puts clips after everything else on their track.
@@ -782,7 +802,7 @@ impl App {
         let list = if place.video { &cut.video } else { &cut.audio };
         let at = list.get(place.track).map_or(0, |t| t.end());
         let n = strips.len();
-        let end = self.put_strips("Add to the film", strips, at, false);
+        let Some(end) = self.put_strips("Add to the film", strips, at, false) else { return };
         self.film.on_source = false;
         self.go_to(end.saturating_sub(1));
         if n > 1 {
@@ -844,8 +864,7 @@ impl App {
         let len = still_len(self.project.fps);
         let strip = Strip::new(Source::Title(Arc::new(title)), start, len);
         let track = cut.free_video(&(start..start + len));
-        self.put_at("New title", vec![(Place::video(track), strip)], false);
-        self.film.inspector.type_title = true;
+        self.film.inspector.type_title = self.put_at("New title", vec![(Place::video(track), strip)], false);
         self.film.on_source = false;
     }
 }

@@ -32,9 +32,27 @@ impl super::Film {
     pub fn recording(&self) -> bool {
         self.record.is_some()
     }
+
+    /// Clips are held on the timeline.
+    pub fn is_dragging(&self) -> bool {
+        self.on && self.view.live.is_some()
+    }
+
+    /// Something goes on that is not part of the project yet.
+    pub fn is_in_the_middle(&self) -> bool {
+        self.recording() || self.writing.is_some()
+    }
 }
 
 impl App {
+    /// Takes a recording or a note into the project that is not finished yet.
+    pub fn finish_what_goes_on(&mut self) {
+        if self.film.recording() {
+            self.stop_film();
+        }
+        self.finish_note();
+    }
+
     pub fn toggle_recording(&mut self) {
         if self.film.recording() {
             return self.stop_film();
@@ -56,9 +74,14 @@ impl App {
         let Some(r) = &mut self.film.record else { return };
         self.files.ctx.request_repaint();
         if let Some(e) = r.mic.error() {
-            self.film.record = None;
+            if r.began.is_none() {
+                self.film.record = None;
+                self.stop_film();
+                return self.error(format!("Could not record: {e}"));
+            }
+            // What was said until then is kept.
             self.stop_film();
-            return self.error(format!("Could not record: {e}"));
+            return self.error(format!("The recording has stopped: {e}"));
         }
         if r.began.is_some() {
             return;

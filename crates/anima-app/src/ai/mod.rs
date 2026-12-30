@@ -97,6 +97,9 @@ impl App {
         if self.ai.waiting.is_empty() && self.ai.painted.is_empty() {
             return;
         }
+        if self.film.is_dragging() {
+            return; // what it changes would be gone with the next step
+        }
         // Nothing changes under the pen.
         let held = ctx.input(|i| i.pointer.any_down()) || self.canvas.busy();
         if !held {

@@ -5,7 +5,7 @@ use super::linked::Loaded;
 use super::{Cut, Source, Strip};
 use crate::blend::{self, BlendMode};
 use crate::camera::Pose;
-use crate::comp::{self, Decoded, Memo, Scene};
+use crate::comp::{self, Decoded, Looks, Memo, Scene};
 use crate::doc::Project;
 use crate::geom::{Affine, IRect};
 use crate::image::Px;
@@ -25,6 +25,10 @@ pub struct Moment<'a> {
     pub scale: f32,
     /// With the paper of the shots.
     pub paper: bool,
+    /// The looks that everything here is shown with at most. Those that the
+    /// film says, but in a scene those of the film around it: whether whoever
+    /// works on the scene has them turned off just now does not matter.
+    pub looks: Looks,
     /// On black, not on nothing.
     pub black: bool,
     /// Reads movies themselves instead of their small copies.
@@ -101,7 +105,18 @@ fn step(zoom: f32) -> f32 {
 
 impl<'a> Moment<'a> {
     pub fn new(project: &'a Project, cut: &'a Cut, frame: u32) -> Self {
-        Moment { project, cut, frame, scale: 1.0, paper: true, black: true, full: false, cancel: None, memo: None }
+        Moment {
+            project,
+            cut,
+            frame,
+            scale: 1.0,
+            paper: true,
+            looks: cut.looks,
+            black: true,
+            full: false,
+            cancel: None,
+            memo: None,
+        }
     }
 
     /// Size of the picture.
@@ -132,6 +147,10 @@ impl<'a> Moment<'a> {
 
     fn with_paper(&self, s: &Strip) -> bool {
         self.paper && s.paper
+    }
+
+    fn looks(&self, s: &Strip) -> Looks {
+        self.looks.max(s.looks)
     }
 
     /// Nothing below can be seen.
@@ -186,8 +205,9 @@ impl<'a> Moment<'a> {
         // project when it is looked at closely.
         let most = (1.0 / shot.camera.at(frame as i32).zoom).clamp(1.0, 2.0).max(self.scale);
         let scale = (self.scale * step(zoom)).min(most);
-        let paper = self.with_paper(s.strip);
-        Some(Scene { scale, paper, cancel: self.cancel, memo: self.memo, ..Scene::new(self.project, shot, frame) })
+        let (paper, looks) = (self.with_paper(s.strip), self.looks(s.strip));
+        let scene = Scene::new(self.project, shot, frame);
+        Some(Scene { scale, paper, looks, cancel: self.cancel, memo: self.memo, ..scene })
     }
 
     /// A scene has the shape of the film, with no bars beside it.
@@ -219,6 +239,7 @@ impl<'a> Moment<'a> {
         Moment {
             scale: (self.scale * fit * step(zoom)).min(if zoom > 1.0 { 2.0 } else { 1.0 }),
             paper,
+            looks: self.looks(s.strip),
             black: paper && p.background.is_some(),
             full: self.full,
             cancel: self.cancel,
@@ -468,6 +489,28 @@ impl<'a> Moment<'a> {
         }
         Some(out.unwrap_or_else(|| Pic::filled(self.rect(), back)))
     }
+
+    /// The same in the size of the project, the way it is exported.
+    fn exact(&self) -> Vec<Px> {
+        let rows = self.rows();
+        let as_it_is = |row: &Row, s: &Shown| self.hides(row) && s.strip.view.at(s.n as i32) == Pose::default();
+        if let [row @ Row::One(s)] = &rows[..] {
+            if as_it_is(row, s) {
+                // A shot gives exactly the picture that exporting the shot gives.
+                if let Some((shot, frame)) = self.shot(s) {
+                    return comp::final_px_with(self.project, shot, frame, self.paper, self.looks(s.strip));
+                }
+                // And so does a scene of the same size.
+                if let Some(i) = self.inside(s) {
+                    let p = &i.scene.project;
+                    if (p.width, p.height) == (self.project.width, self.project.height) {
+                        return self.moment(s, &i, 1.0).exact();
+                    }
+                }
+            }
+        }
+        self.picture().expect("nobody can cancel it").to_px()
+    }
 }
 
 fn title_key(t: &super::Title) -> u64 {
@@ -479,22 +522,5 @@ fn title_key(t: &super::Title) -> u64 {
 
 /// A frame of the film in the size of the project, the way it is exported.
 pub fn final_px(project: &Project, cut: &Cut, frame: u32, paper: bool) -> Vec<Px> {
-    let m = Moment { paper, black: paper, full: true, ..Moment::new(project, cut, frame) };
-    let rows = m.rows();
-    // A shot as it is gives exactly the picture that exporting the shot gives.
-    if let [row @ Row::One(s)] = &rows[..] {
-        if let Some((shot, frame)) =
-            m.shot(s).filter(|_| m.hides(row) && s.strip.view.at(s.n as i32) == Pose::default())
-        {
-            return comp::final_px(project, shot, frame, paper);
-        }
-        // And so does a scene of the same size.
-        if let Some(i) = m.inside(s).filter(|_| m.hides(row) && s.strip.view.at(s.n as i32) == Pose::default()) {
-            let p = &i.scene.project;
-            if (p.width, p.height) == (project.width, project.height) {
-                return final_px(p, &i.cut, i.frame, true);
-            }
-        }
-    }
-    m.picture().expect("nobody can cancel it").to_px()
+    Moment { paper, black: paper, full: true, ..Moment::new(project, cut, frame) }.exact()
 }

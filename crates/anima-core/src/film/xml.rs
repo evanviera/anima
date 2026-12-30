@@ -10,11 +10,12 @@ use super::{Cut, Moment, Source, Strip, Track};
 use crate::blend::BlendMode;
 use crate::camera::View;
 use crate::color::unpremultiply;
+use crate::comp::Looks;
 use crate::doc::Project;
 use crate::export::{self, Codec, Movies, Progress, Range, Recording};
 use crate::keyed::Keyed;
 use crate::sound::Mix;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -72,12 +73,14 @@ struct Item {
 
 struct Sender<'a> {
     p: &'a Project,
+    /// The looks of the film, which every picture is made with.
+    looks: Looks,
     dir: PathBuf,
     media: Vec<Media>,
     jobs: Vec<(usize, Job)>,
     /// Shots with or without paper, and other sources, that are there already.
     known: HashMap<String, (usize, u32)>,
-    names: HashMap<String, u32>,
+    names: HashSet<String>,
     notes: Vec<String>,
 }
 
@@ -99,11 +102,15 @@ fn bare(s: &Strip) -> Strip {
 impl Sender<'_> {
     fn add(&mut self, name: &str, ending: &str, len: Option<u32>, kind: Kind, size: (u32, u32)) -> usize {
         let name = file_name(name.strip_suffix(&format!(".{ending}")).unwrap_or(name));
+        let mut n = 1;
         // Some systems do not tell capital letters apart.
-        let n = self.names.entry(format!("{}.{ending}", name.to_lowercase())).or_insert(0);
-        *n += 1;
-        let name = if *n == 1 { name } else { format!("{name} ({n})") };
-        let name = format!("{name}.{ending}");
+        let name = loop {
+            let name = if n == 1 { format!("{name}.{ending}") } else { format!("{name} ({n}).{ending}") };
+            if self.names.insert(name.to_lowercase()) {
+                break name;
+            }
+            n += 1;
+        };
         self.media.push(Media { path: self.dir.join(&name), name, len, kind, size });
         self.media.len() - 1
     }
@@ -114,8 +121,12 @@ impl Sender<'_> {
         let used = s.used();
         let (low, high) = (used.start - all.start, all.end - used.end);
         let (before, after) = if s.speed < 0.0 { (high, low) } else { (low, high) };
-        let frames = |v: f64| (v / s.speed.abs() + 1e-6).floor().clamp(0.0, HANDLE as f64) as u32;
-        (frames(before).max(need.0), frames(after).max(need.1))
+        // Nothing can be spared where it fades: that is worked into the movie.
+        let frames = |v: f64, fade: u32| match fade {
+            0 => (v / s.speed.abs() + 1e-6).floor().clamp(0.0, HANDLE as f64) as u32,
+            _ => 0,
+        };
+        (frames(before, s.fade[0]).max(need.0), frames(after, s.fade[1]).max(need.1))
     }
 
     /// The same strip with more at both ends.
@@ -147,7 +158,7 @@ impl Sender<'_> {
                 let first = s.from as i64 - need.0 as i64;
                 let last = s.from as i64 + (s.len + need.1) as i64;
                 if first >= 0 && last <= len {
-                    let key = format!("shot {id} {}", s.paper);
+                    let key = format!("shot {id} {} {:?}", s.paper, s.looks);
                     if let Some(&(m, _)) = self.known.get(&key) {
                         return Some(item(m, s.from as u32));
                     }
@@ -156,7 +167,7 @@ impl Sender<'_> {
                     let shot = self.p.shot_by_id(*id)?;
                     let name = if s.paper { shot.name.clone() } else { format!("{} no paper", shot.name) };
                     let m = self.add(&name, "mov", Some(len as u32), Kind::Picture, size);
-                    let strip = Strip { paper: s.paper, ..Strip::new(s.source.clone(), 0, len as u32) };
+                    let strip = Strip { paper: s.paper, looks: s.looks, ..Strip::new(s.source.clone(), 0, len as u32) };
                     self.jobs.push((m, Job::Movie { strip: Box::new(strip), len: len as u32, codec }));
                     self.known.insert(key, (m, 0));
                     return Some(item(m, s.from as u32));
@@ -173,6 +184,7 @@ impl Sender<'_> {
                     && s.speed == 1.0
                     && (f.fps - self.p.fps as f64).abs() < 0.005
                     && s.from >= need.0 as f64
+                    && s.from + (s.len + need.1) as f64 <= f.frames(self.p.fps) as f64
                     && f.path.is_file() =>
             {
                 let (w, h) = (f.width as f32, f.height as f32);
@@ -253,7 +265,7 @@ impl Sender<'_> {
     fn work(&self, media: usize, job: &Job, progress: &Progress) -> Result<(), String> {
         let (p, path) = (self.p, &self.media[media].path);
         let one = |s: &Strip| {
-            let mut cut = Cut::new("");
+            let mut cut = Cut { looks: self.looks, ..Cut::new("") };
             cut.video[0].strips = vec![Arc::new(s.clone())];
             cut
         };
@@ -305,11 +317,12 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
     let media = folder.join("Media");
     let mut s = Sender {
         p,
+        looks: cut.looks,
         dir: media.clone(),
         media: Vec::new(),
         jobs: Vec::new(),
         known: HashMap::new(),
-        names: HashMap::new(),
+        names: HashSet::new(),
         notes: Vec::new(),
     };
     let text = s.sequence(cut, &name);
@@ -491,10 +504,19 @@ impl Sender<'_> {
                 }
             }
         }
+        // A dissolve is written with the strip after it. If that is not there,
+        // because it has no sound, it still belongs to the one before.
+        let last = |o: &mut String, lines: &[Line], k: usize, side: Option<usize>| {
+            let next = lines.get(k + 1).is_some_and(|n| n.into == lines[k].out);
+            if let (Some(d), false) = (lines[k].out, next) {
+                transition(o, d, side, &rate);
+            }
+        };
         for (t, lines) in &video {
             o.push_str("<track>\n");
-            for l in lines {
+            for (k, l) in lines.iter().enumerate() {
                 self.clip(&mut o, l, None, &rate, &friends[&group(l.strip)], &mut written);
+                last(&mut o, lines, k, None);
             }
             let _ = writeln!(o, "<enabled>{}</enabled><locked>{}</locked>\n</track>", yes(t.on), yes(t.locked));
         }
@@ -510,8 +532,9 @@ impl Sender<'_> {
                     o,
                     "<track currentExplodedTrackIndex=\"{side}\" totalExplodedTrackCount=\"2\" premiereTrackType=\"Stereo\">"
                 );
-                for l in lines {
+                for (k, l) in lines.iter().enumerate() {
                     self.clip(&mut o, l, Some(side), &rate, &friends[&group(l.strip)], &mut written);
+                    last(&mut o, lines, k, Some(side));
                 }
                 let _ = writeln!(
                     o,
@@ -543,18 +566,8 @@ impl Sender<'_> {
         written: &mut [bool],
     ) {
         let (s, media) = (l.strip, &self.media[l.item.media]);
-        if let Some((from, len)) = l.into {
-            let (name, id, kind) = match side {
-                None => ("Cross Dissolve", "Cross Dissolve", "video"),
-                Some(_) => ("Cross Fade (+3dB)", "KGAudioTransCrossFade3dB", "audio"),
-            };
-            let _ = writeln!(
-                o,
-                "<transitionitem>{rate}<start>{from}</start><end>{}</end><alignment>center</alignment><effect><name>{name}</name>\
-                 <effectid>{id}</effectid><effectcategory>Dissolve</effectcategory><effecttype>transition</effecttype>\
-                 <mediatype>{kind}</mediatype></effect></transitionitem>",
-                from + len
-            );
+        if let Some(d) = l.into {
+            transition(o, d, side, rate);
         }
         // Next to a dissolve the strip has no end of its own; the frames under
         // the dissolve count as part of it.
@@ -638,6 +651,20 @@ impl Sender<'_> {
         }
         o.push_str("</clipitem>\n");
     }
+}
+
+fn transition(o: &mut String, (from, len): (u32, u32), side: Option<usize>, rate: &str) {
+    let (name, id, kind) = match side {
+        None => ("Cross Dissolve", "Cross Dissolve", "video"),
+        Some(_) => ("Cross Fade (+3dB)", "KGAudioTransCrossFade3dB", "audio"),
+    };
+    let _ = writeln!(
+        o,
+        "<transitionitem>{rate}<start>{from}</start><end>{}</end><alignment>center</alignment><effect><name>{name}</name>\
+         <effectid>{id}</effectid><effectcategory>Dissolve</effectcategory><effecttype>transition</effecttype>\
+         <mediatype>{kind}</mediatype></effect></transitionitem>",
+        from + len
+    );
 }
 
 fn yes(v: bool) -> &'static str {
@@ -783,6 +810,42 @@ mod tests {
         // The next one gets a folder of its own.
         let next = send(&p, &c, &dir, "My film", &Progress::default()).unwrap();
         assert_eq!(next.file, dir.join("My film 2").join("My film.xml"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_programs_get_no_looks_if_they_are_off() {
+        if !export::has_ffmpeg() {
+            return;
+        }
+        use crate::comp::{Kind, Look, Node};
+        let mut p = Project::new("p", 64, 32, 24.0);
+        p.shots = vec![painted("A", 4, 200), painted("B", 4, 100)];
+        let mut look = Look::new("dark");
+        let id = look.add(Node::new(Kind::Levels, [0.0; 2]));
+        look.node_mut(id).unwrap().set_number("high", 60.0);
+        assert!(look.insert_in(look.links[0], id));
+        p.film_look = Some(look.id);
+        p.looks = vec![Arc::new(look)];
+        let mut c = Cut::from_shots(&p);
+        // One that is taken as it is, and one that is made anew.
+        let second = c.video[0].strips[1].id;
+        c.strip_mut(second).unwrap().view.value.zoom = 1.5;
+        let dir = std::env::temp_dir().join(format!("anima send looks {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = Vec::new();
+        for looks in [Looks::All, Looks::None] {
+            c.looks = looks;
+            let sent = send(&p, &c, &dir, "film", &Progress::default()).unwrap();
+            for (name, at) in [("A.mov", 1), ("B.mov", 5)] {
+                let m = Movie::open(&sent.file.parent().unwrap().join("Media").join(name)).unwrap();
+                let (got, want) = (m.full(1, 24.0).unwrap().2[16 * 64 + 32], super::super::final_px(&p, &c, at, true));
+                let want = want[16 * 64 + 32];
+                assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 5), "{name} {looks:?}: {got:?} {want:?}");
+                seen.push(got[2]);
+            }
+        }
+        assert!(seen[0] + 50 < seen[2] && seen[1] + 30 < seen[3], "{seen:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

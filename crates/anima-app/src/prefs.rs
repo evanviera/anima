@@ -11,6 +11,9 @@ pub fn dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("ANIMA_HOME") {
         return dir.into();
     }
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("anima-test-home-{}", std::process::id()));
+    }
     let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let home = || var("HOME").unwrap_or_else(std::env::temp_dir);
     if cfg!(target_os = "windows") {

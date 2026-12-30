@@ -12,6 +12,7 @@ use anima_core::sound::Audio;
 use anima_core::Project;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
 use egui::{Ui, Vec2};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const HEAD: f32 = 168.0;
@@ -19,6 +20,8 @@ const RULER: f32 = 26.0;
 /// Between the pictures and the sounds.
 const SPLIT: f32 = 5.0;
 const NAME: f32 = 15.0;
+/// Clips that are not even this wide are only a bit of colour.
+const TINY: f32 = 7.0;
 const CELL: std::ops::RangeInclusive<f32> = 0.02..=60.0;
 const HEIGHT: std::ops::RangeInclusive<f32> = 26.0..=160.0;
 
@@ -300,25 +303,14 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     let (v, a) = (app.prefs.film.video, app.prefs.film.audio);
     let high = v * cut.video.len() as f32 + SPLIT + a * cut.audio.len() as f32;
     navigate(app, ui, below, body, &cut, high);
-    let view = &app.film.view;
-    // If there is room, a bit of it above the uppermost track.
-    let mut y = body.top() - view.scroll.y + (body.height() - high - 14.0).clamp(0.0, 22.0);
-    let mut rows = Vec::new();
-    for track in (0..cut.video.len()).rev() {
-        rows.push(Row { at: Place::video(track), top: y, height: v });
-        y += v;
-    }
-    y += SPLIT;
-    for track in 0..cut.audio.len() {
-        rows.push(Row { at: Place::audio(track), top: y, height: a });
-        y += a;
-    }
-    let g = Grid { rect: body, cell: view.cell, scroll: view.scroll.x, rows };
+    let (view, rows) = (&app.film.view, rows(app, body));
+    let mut g = Grid { rect: body, cell: view.cell, scroll: view.scroll.x, rows };
 
     paint_rows(app, ui, &g, &cut);
     drag::input(app, ui, &g);
-    // It may have been changed just now.
+    // It may have been changed just now, and have fewer tracks.
     let cut = app.cut();
+    g.rows.retain(|r| cut.has_track(r.at));
     paint_strips(app, ui, &g, &cut);
     super::record::paint(app, ui, &g);
     drag::paint(app, ui, &g, &cut);
@@ -331,6 +323,25 @@ fn tracks(app: &mut App, ui: &mut Ui) {
     scrollbar(app, ui, &g, &cut);
     ui.painter().vline(body.left(), area.y_range(), Stroke::new(1.0, theme::LINE));
     ui.painter().hline(area.x_range(), body.top(), Stroke::new(1.0, theme::LINE));
+}
+
+/// Where the tracks are, from above to below.
+pub(super) fn rows(app: &App, body: Rect) -> Vec<Row> {
+    let (cut, v, a) = (app.cut(), app.prefs.film.video, app.prefs.film.audio);
+    let high = v * cut.video.len() as f32 + SPLIT + a * cut.audio.len() as f32;
+    // If there is room, a bit of it above the uppermost track.
+    let mut y = body.top() - app.film.view.scroll.y + (body.height() - high - 14.0).clamp(0.0, 22.0);
+    let mut rows = Vec::new();
+    for track in (0..cut.video.len()).rev() {
+        rows.push(Row { at: Place::video(track), top: y, height: v });
+        y += v;
+    }
+    y += SPLIT;
+    for track in 0..cut.audio.len() {
+        rows.push(Row { at: Place::audio(track), top: y, height: a });
+        y += a;
+    }
+    rows
 }
 
 fn navigate(app: &mut App, ui: &Ui, area: Rect, body: Rect, cut: &Cut, high: f32) {
@@ -510,7 +521,8 @@ pub fn wave_rect(r: Rect) -> Rect {
 }
 
 fn paint_strips(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut) {
-    let project = app.project.clone();
+    let mut flags: HashMap<u64, Vec<u32>> = HashMap::new();
+    app.talks().flags.iter().for_each(|f| flags.entry(f.strip).or_default().push(f.frame));
     for row in &g.rows {
         if row.top > g.rect.bottom() || row.top + row.height < g.rect.top() {
             continue;
@@ -521,7 +533,11 @@ fn paint_strips(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut) {
             if (s.end() as f64) < a || s.start as f64 > b {
                 continue;
             }
-            paint_strip(app, ui, g, row.at, track, s, &project);
+            paint_strip(app, ui, g, cut, row.at, s);
+            for f in flags.get(&s.id).into_iter().flatten() {
+                let at = pos2(g.x(*f as f64) + (g.cell / 2.0).min(5.0), row.top + 1.0 + NAME);
+                super::notes::flag(&ui.painter_at(g.rect), at, (row.height - 2.0 - NAME).min(18.0));
+            }
             if let Some((from, len)) = track.dissolve(i) {
                 paint_dissolve(app, ui, g, row, s.id, from, len);
             }
@@ -560,7 +576,8 @@ pub fn dissolve_rect(row: &Row, x: std::ops::RangeInclusive<f32>) -> Rect {
     Rect::from_x_y_ranges(x, row.top + row.height - 2.0 - h..=row.top + row.height - 2.0)
 }
 
-fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &Arc<Strip>, project: &Arc<Project>) {
+fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<Strip>) {
+    let (track, project) = (cut.track(at), &app.project.clone());
     let Some(r) = g.strip(at, s) else { return };
     let selected = app.film.selected.contains(&s.id);
     let seen = r.intersect(g.rect);
@@ -569,6 +586,15 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
     let base = color_of(s, at.video);
     let base = if selected { base.lerp_to_gamma(Color32::WHITE, 0.18) } else { base };
     p.rect_filled(r, 3.0, base.gamma_multiply(dim));
+    let (w, line) = if selected { (2.0, theme::ACCENT) } else { (1.0, theme::LINE) };
+    let border = |p: &Painter| p.rect_stroke(r, 3.0, Stroke::new(w, line), StrokeKind::Inside);
+    if r.width() < TINY {
+        // Nobody could tell what is in it, and there may be thousands of them.
+        if selected || r.width() > 3.0 {
+            border(&p);
+        }
+        return;
+    }
     let bar = r.height() >= 34.0;
     let picture = if bar { r.with_min_y(r.top() + NAME) } else { r };
     let fps = project.fps as f64;
@@ -605,6 +631,7 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
         let first = ((seen.left() - area.left()) / w).floor().max(0.0) as i32;
         let last = ((seen.right() - area.left()) / w).ceil() as i32;
         let end = have.as_ref().map_or(1, |h| h.end.max(1.0) as i64);
+        let looks = s.looks.max(cut.looks);
         for i in first..last.min(first + 60) {
             let x = area.left() + i as f32 * w;
             let n = ((x - r.left()) / g.cell).max(0.0) as i64;
@@ -612,7 +639,7 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
             // The first one is exact, as that is where a shot is recognised.
             let f = if i == 0 { f } else { f / grain * grain };
             let f = if matches!(s.source, Source::Picture(_) | Source::Title(_)) { 0 } else { f };
-            let picture = app.film.stills.get(ui.ctx(), project, &s.source, f);
+            let picture = app.film.stills.get(ui.ctx(), project, (&s.source, looks), f);
             if let Some(t) = picture {
                 let to = Rect::from_min_size(pos2(x, area.top()), vec2(w, area.height()));
                 let cut = to.with_max_x(to.right().min(area.right()));
@@ -726,15 +753,7 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, at: Place, track: &Track, s: &A
             }
         }
     }
-    let (w, line) = if selected { (2.0, theme::ACCENT) } else { (1.0, theme::LINE) };
-    p.rect_stroke(r, 3.0, Stroke::new(w, line), StrokeKind::Inside);
-    for f in app.talks().flags.iter().filter(|f| f.strip == s.id) {
-        super::notes::flag(
-            &p,
-            pos2(g.x(f.frame as f64) + (g.cell / 2.0).min(5.0), r.top() + NAME),
-            (r.height() - NAME).min(18.0),
-        );
-    }
+    border(&p);
 }
 
 /// How an edge is shown that is selected or under the pointer.

@@ -5,6 +5,8 @@ use crate::app::App;
 use crate::commands::{self, Cmd};
 use crate::files::{Pick, PickKind, PICTURES};
 use crate::theme::{self, Icon};
+use anima_core::comp::Looks;
+use anima_core::film::linked::same_file;
 use anima_core::film::movie::{self, Progress};
 use anima_core::film::{Place, Source, Strip};
 use anima_core::sound::{self, Clip};
@@ -179,7 +181,7 @@ fn handle(app: &mut App, ui: &Ui, r: &egui::Response, s: &Source, all: &[Source]
         app.stop_film();
         // In the order of the bin, not of the clicks.
         let list = all.iter().filter(|s| app.film.bin.picked.contains(s));
-        let strips = list.map(|s| Strip::all_of(&app.project, s)).collect();
+        let strips = list.map(|s| app.clip_of(s)).collect();
         app.film.bin.carried = Some(Carried { strips, moved: false });
     }
     if r.secondary_clicked() && !has {
@@ -200,8 +202,16 @@ fn tile(app: &mut App, ui: &mut Ui, r: Rect, s: &Source, all: &[Source], new: bo
     let picture = r.with_max_y(r.bottom() - 17.0);
     let (project, ctx) = (app.project.clone(), ui.ctx().clone());
     let texture = match s {
-        Source::Shot(id) => project.shot_by_id(*id).and_then(|shot| app.thumbs.shot(&project, shot, false)),
-        s => app.film.stills.get(&ctx, &project, s, 0),
+        Source::Shot(id) if app.looks_of(s) == Looks::All => {
+            project.shot_by_id(*id).and_then(|shot| app.thumbs.shot(&project, shot, false))
+        }
+        s => {
+            let looks = app.looks_of(s);
+            // The same frame as with its looks.
+            let shot = if let Source::Shot(id) = s { project.shot_by_id(*id) } else { None };
+            let frame = shot.map_or(0, |s| crate::thumbs::middle(s));
+            app.film.stills.get(&ctx, &project, (s, looks), frame)
+        }
     };
     let p = ui.painter();
     p.rect_filled(picture, 3.0, theme::SUNKEN);
@@ -339,9 +349,11 @@ fn menu(app: &mut App, ui: &mut Ui, s: &Source) {
         app.open_source(s.clone(), 0);
         return ui.close();
     }
-    let used = app.cut().strips().find(|(_, o)| o.source == *s).map(|(_, o)| (o.id, o.start));
+    // Also the parts of a scene that was broken up.
+    let shows = |o: &Source| o == s || matches!(s, Source::Linked(l) if o.scene().is_some_and(|o| o.id == l.id));
+    let used = app.cut().strips().filter(|(_, o)| shows(&o.source)).map(|(_, o)| (o.start, o.id)).min();
     if ui.add_enabled(used.is_some(), egui::Button::new("Show it in the film")).clicked() {
-        if let Some((id, start)) = used {
+        if let Some((start, id)) = used {
             app.close_source();
             app.go_to(start);
             app.select_strip(id, false);
@@ -364,7 +376,7 @@ fn menu(app: &mut App, ui: &mut Ui, s: &Source) {
     app.file_items(ui, s);
     super::scenes::open_item(app, ui, s);
     let free =
-        !app.project.cuts.iter().any(|c| c.strips().any(|(_, o)| o.source == *s)) && app.project.media.contains(s);
+        !app.project.cuts.iter().any(|c| c.strips().any(|(_, o)| shows(&o.source))) && app.project.media.contains(s);
     let button = ui.add_enabled(free, egui::Button::new("Remove from the project"));
     if button.on_disabled_hover_text("It is used in the film or in a shot").clicked() {
         app.edit("Remove file", |p, _| p.media.retain(|m| m != s));
@@ -426,10 +438,6 @@ impl App {
     /// Reads files for the film. With a place they are put there, or else they
     /// are only in the bin.
     pub fn import_media(&mut self, mut paths: Vec<PathBuf>, at: Option<(Option<Place>, u32)>) {
-        if paths.iter().any(|p| self.is_own_file(p)) {
-            self.toast("A film cannot be a scene of itself");
-            paths.retain(|p| !self.is_own_file(p));
-        }
         let n = paths.len();
         if n == 0 {
             return;
@@ -442,9 +450,14 @@ impl App {
         } else {
             format!("Importing {n} files")
         };
-        self.files.task(label, None, move || {
-            let read =
-                |path: &PathBuf| Source::read(path).map_err(|e| format!("Could not import {}: {e}", path.display()));
+        let own = self.path.clone();
+        self.files.task_here(label, move || {
+            let read = |path: &PathBuf| {
+                if own.as_ref().is_some_and(|own| same_file(own, path)) {
+                    return Err("A film cannot be a scene of itself".to_owned());
+                }
+                Source::read(path).map_err(|e| format!("Could not import {}: {e}", path.display()))
+            };
             let (good, bad): (Vec<_>, Vec<_>) = paths.iter().map(read).partition(|r| r.is_ok());
             let good: Vec<Source> = good.into_iter().flatten().collect();
             let bad: Vec<String> = bad.into_iter().filter_map(|r| r.err()).collect();
@@ -483,7 +496,7 @@ impl App {
         if let Some((place, frame)) = at {
             let mut ends = [frame; 2];
             let clips = list.iter().map(|s| {
-                let mut strip = Strip::all_of(&self.project, s);
+                let mut strip = self.clip_of(s);
                 let to = self.track_for(s);
                 let to = place.filter(|p| p.video == to.video).unwrap_or(to);
                 let end = &mut ends[to.video as usize];

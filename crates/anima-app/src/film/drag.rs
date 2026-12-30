@@ -158,7 +158,7 @@ fn has_handles(r: Rect) -> bool {
 }
 
 pub fn hit(tool: Tool, g: &Grid, cut: &Cut, pos: Pos2) -> Hit {
-    let Some(row) = g.row_at(pos.y) else { return Hit::Nothing };
+    let Some(row) = g.row_at(pos.y).filter(|r| cut.has_track(r.at)) else { return Hit::Nothing };
     let (track, f) = (cut.track(row.at), g.frame(pos.x));
     if f < 0.0 {
         return Hit::Nothing;
@@ -282,7 +282,7 @@ impl App {
         true
     }
 
-    fn end_drag(&mut self) -> Option<Live> {
+    pub(super) fn end_drag(&mut self) -> Option<Live> {
         let live = self.film.view.live.take()?;
         if live.applied && *live.before == *self.cut() {
             self.history.discard_last();
@@ -419,12 +419,10 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
         What::Marquee { base } => {
             let r = marquee(g, start, from, pos);
             let hits = |at: Place, s: &Strip| g.strip(at, s).is_some_and(|o| o.intersects(r));
+            let hits = before.strips().filter(|(at, s)| hits(*at, s) && !before.track(*at).locked);
+            let hits: Vec<u64> = hits.map(|(_, s)| s.id).collect();
             let mut list = base.clone();
-            for (at, s) in before.strips() {
-                if hits(at, s) && !before.track(at).locked {
-                    list.extend(if keys.alt { vec![s.id] } else { app.all_of(&before, s.id) });
-                }
-            }
+            list.extend(if keys.alt || !app.prefs.film.linked { hits } else { before.linked(&hits) });
             list.sort_unstable();
             list.dedup();
             app.film.selected = list;
@@ -594,16 +592,6 @@ fn steps(g: &Grid, cut: &Cut, at: Place, y: f32) -> i32 {
 
 fn marquee(g: &Grid, start: f64, from: Pos2, to: Pos2) -> Rect {
     Rect::from_two_pos(pos2(g.x(start), from.y), to)
-}
-
-impl App {
-    fn all_of(&self, cut: &Cut, id: u64) -> Vec<u64> {
-        if self.prefs.film.linked {
-            cut.linked(&[id])
-        } else {
-            vec![id]
-        }
-    }
 }
 
 fn released(app: &mut App, g: &Grid, pos: Pos2, keys: Modifiers) {
@@ -1065,7 +1053,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
             if b.on_hover_text(theme::TAG_NAMES[i]).clicked() {
                 let ids = app.film.selected.clone();
                 app.try_cut("Colour label", 0, |_, c| {
-                    ids.iter().for_each(|id| _ = c.strip_mut(*id).map(|s| s.tag = i as u8));
+                    ids.iter().for_each(|id| _ = c.free_mut(*id).map(|s| s.tag = i as u8));
                 });
                 ui.close();
             }

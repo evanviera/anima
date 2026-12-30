@@ -7,6 +7,7 @@ use super::letters::Sent;
 use crate::app::App;
 use crate::dialogs::{self, After, Outcome};
 use crate::prefs;
+use anima_core::comp::Looks;
 use anima_core::film::linked::{self, same_file};
 use anima_core::film::{Linked, Source, Strip};
 use anima_core::sound::Mix;
@@ -90,6 +91,7 @@ impl App {
         }
         self.film.watch.busy = true;
         let (project, own, sent) = (self.project.clone(), self.path.clone(), self.film.watch.sent.clone());
+        let opened = self.files.opened;
         self.files.aside(move || {
             let (start, scenes) = (Instant::now(), project.scenes());
             let before: Vec<_> = scenes.iter().map(|l| l.loaded()).collect();
@@ -99,10 +101,13 @@ impl App {
                 (!Arc::ptr_eq(&old.project, &new.project)).then(|| l.name.clone())
             };
             let names: Vec<String> = scenes.iter().zip(before).filter_map(other).collect();
-            let sent = own.as_ref().map(|own| sent.look(own, &scenes));
+            let sent = own.as_ref().map(|own| sent.look(&crate::files::stem(own), project.film_key, &scenes));
             // A slow disk is not asked all the time.
             let pause = PAUSE.max(start.elapsed() * 5).min(PAUSE * 30);
             Box::new(move |app| {
+                if app.files.opened != opened {
+                    return;
+                }
                 (app.film.watch.busy, app.film.watch.next) = (false, Instant::now() + pause);
                 if let Some(text) = news(&names) {
                     app.toast(text);
@@ -157,7 +162,7 @@ impl App {
         }
         let now = l.loaded()?;
         let mix = Arc::new(match s {
-            Source::Part(_) => Mix::film(&self.project, &super::alone(&self.project, s)),
+            Source::Part(_) => Mix::film(&self.project, &super::alone(&self.project, s, Looks::All)),
             _ => Mix::film(&now.project, &now.cut),
         });
         self.film.watch.mixes.borrow_mut().insert(name, mix.clone());
@@ -184,8 +189,43 @@ impl App {
         all.into_iter().cloned().map(Source::Linked).collect()
     }
 
+    /// The looks that a source is seen with in the film.
+    pub fn looks_of(&self, s: &Source) -> Looks {
+        let cut = self.cut();
+        cut.looks_for(s).max(cut.looks)
+    }
+
+    /// Whether anything can have a look here. What scenes have is up to them.
+    pub fn has_looks(&self) -> bool {
+        let p = &self.project;
+        p.look_of_film().is_some() || p.shots.iter().any(|s| p.look_of(s).is_some()) || !p.scenes().is_empty()
+    }
+
+    /// Something in the film is not shown with all looks it has.
+    pub fn leaves_out_looks(&self) -> bool {
+        let cut = self.cut();
+        let less = |s: &Strip| s.can_be_whole() && s.looks.max(cut.looks) != Looks::All;
+        let some = cut.active(true).flat_map(|t| &t.strips).any(|s| s.on && less(s));
+        some && self.has_looks()
+    }
+
+    /// What everything in the film is shown with, shots and scenes.
+    pub fn set_film_looks(&mut self, looks: Looks) {
+        self.edit_cut("Final look", 0, |_, c| c.looks = looks);
+        self.toast(match looks {
+            Looks::All => "The film is shown with its final look",
+            Looks::Shot => "The film is shown with the looks of the shots only, also when you export",
+            Looks::None => "The film is shown without its final look, also when you export",
+        });
+    }
+
+    /// A new clip of all there is of a source.
+    pub fn clip_of(&self, s: &Source) -> Strip {
+        Strip { looks: self.cut().looks_for(s), ..Strip::all_of(&self.project, s) }
+    }
+
     pub fn add_missing_scenes(&mut self) {
-        let strips = self.missing_scenes().iter().map(|s| Strip::all_of(&self.project, s)).collect();
+        let strips = self.missing_scenes().iter().map(|s| self.clip_of(s)).collect();
         self.append(strips);
     }
 
@@ -203,6 +243,33 @@ impl App {
             self.toast(format!("{theirs}, the film {} × {} with {}", p.width, p.height, p.fps));
         }
     }
+}
+
+/// The looks that something comes with. Those that are left out by `most`
+/// already cannot be chosen.
+pub fn choose_looks(ui: &mut Ui, id: &str, now: Looks, most: Looks) -> Option<Looks> {
+    let name = |l: Looks| match l {
+        Looks::All => "All",
+        Looks::Shot => "Only of the shots",
+        Looks::None => "None",
+    };
+    let tip = |l: Looks| match l {
+        Looks::All => "Shots with their own looks, and the look for the whole film on top",
+        Looks::Shot => "Shots keep their own looks. The look for the whole film, like a grade or grain, is left out",
+        Looks::None => "Only what is drawn, the way the camera sees it. The fastest to play",
+    };
+    let mut new = None;
+    let combo = egui::ComboBox::from_id_salt(id).selected_text(name(now.max(most))).width(150.0);
+    combo.show_ui(ui, |ui| {
+        for l in [Looks::All, Looks::Shot, Looks::None] {
+            let button = egui::Button::selectable(l == now.max(most), name(l));
+            let r = ui.add_enabled(l >= most, button).on_hover_text(tip(l));
+            if r.on_disabled_hover_text("Left out for the whole film").clicked() && l != now {
+                new = Some(l);
+            }
+        }
+    });
+    new
 }
 
 /// For the menus: to work on the scene itself.

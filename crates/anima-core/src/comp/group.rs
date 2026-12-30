@@ -9,7 +9,7 @@
 //! To work out a picture, groups are taken apart into ordinary nodes first.
 //! Nothing after that has to know about them.
 
-use super::{Kind, Link, Look, Node, Param, Source, Value};
+use super::{Kind, Link, Look, Looks, Node, Param, Source, Value};
 use crate::doc::{new_id, Project, Shot};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -176,6 +176,15 @@ pub fn expanded<'a>(look: &'a Look, groups: &Groups) -> Cow<'a, Look> {
 /// By this the finished picture knows the look of the whole film: its nodes
 /// have ids as if it was a node group.
 pub const FILM: u64 = 0xF11A;
+
+/// What is done to a shot if it is not shown with all of its looks.
+pub fn shown_with<'a>(project: &'a Project, shot: &'a Shot, looks: Looks) -> Option<Cow<'a, Look>> {
+    match looks {
+        Looks::All => whole(project, shot),
+        Looks::Shot => Some(expanded(project.look_of(shot)?, &project.node_groups)),
+        Looks::None => None,
+    }
+}
 
 /// Everything that is done to a shot: its look and then the one of the film,
 /// with the insides of all groups in place.

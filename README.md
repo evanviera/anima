@@ -437,7 +437,7 @@ The keys are those of Blender: `X` deletes, `M` mutes, `G` moves, `Shift+D` dupl
 
 **Node groups** make one node out of several. Select them and press `Ctrl+G`; `Tab` goes in and out. Each shot that uses the group can set its values in its own way, while a change inside goes to all of them. A group can be kept for all your projects. `Ctrl+Alt+G` takes it apart.
 
-**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are. *Look › Save for all projects* puts any look among the presets.
+**A look for the whole film:** switch from *Shot* to *Film* at the top. This look goes on top of every shot, with or without one of its own, which makes it the place for the grade, the grain and the bars. Movies and linked scenes in the edit are left as they are: scenes bring their own looks. In the editor you can [turn all looks off](#the-final-look-while-you-edit). *Look › Save for all projects* puts any look among the presets.
 
 **The final picture** shows camera and look in place, on top of the drawing. It is worked out in the background and kept for each frame, so drawing does not wait for it. If you paint while it is on, the stroke lies on top as plain paint until the picture has caught up. Export uses the same calculation in full size.
 
@@ -476,6 +476,14 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
 
+### The final look while you edit
+
+`Shift+Y`, the button at the end of the row under the picture, or *View › Final look* turns the look of the whole film off and on again: of your own shots, of [linked scenes](#a-film-of-many-projects), and the look for the whole film on top. What is left is what is drawn, the way the camera sees it. That is quicker to play and to cut, and good for grading the film somewhere else.
+
+- **Only a part of it:** with nothing selected, *Looks* on the right can also leave out just the look for the whole film, like a grade or grain, and keep those of the shots. A selected clip has the same choice for itself.
+- **An export looks like what you see,** also what you send to Premiere or Resolve. The export window tells you if something is turned off.
+- It is part of the edit, so it is saved, and undo brings it back. The final picture in *Animate* (`Y`) has nothing to do with it.
+
 ### A film of many projects
 
 If each scene of your film is a project of its own, make one more project for the film and link the scenes to it. In *Edit*, choose *Import…* and take as many `.anima` files as you like, or drop them on the window. They are under *Scenes* on the left; *Add new* puts all of them into the film, by name.
@@ -486,6 +494,7 @@ If each scene of your film is a project of its own, make one more project for th
 - **A scene is one clip** at first, with the pictures and sounds of its own edit. If its film has an in and an out, the clip begins and ends there. Lines show where its shots change.
 - **Scenes with another size or frame rate** are fitted in. Anima tells you when you import one.
 - **Scenes can have scenes in them,** for a reel of its own for example.
+- **Scenes come with their final look,** which you can [turn off](#the-final-look-while-you-edit) together with that of your own shots. The files of the scenes are not changed. If somebody has it turned off while working on a scene, the film still shows that scene as it was made.
 
 #### Working on the shots of a scene
 
@@ -499,13 +508,13 @@ If each scene of your film is a project of its own, make one more project for th
 
 *Clip › Note about this shot…* (`Shift+N`) lets you write what should be different, and draw on the picture to show it. The picture itself is locked, so nobody draws on a scene by accident. A note stays with its drawing, wherever the shot goes, and is in no export.
 
-It works in any project: notes about its own shots are seen over the canvas while you draw, until you tick them off. *View › Notes…* lists them.
+It works in any project: notes about its own shots are seen over the canvas while you draw, until you tick them off. *View › Notes…* lists them. Notes about something that is not in the film any more are at the end of the list on the right.
 
 #### Sending it back to the scenes
 
 *File › Send to the scenes…* tells the people who draw the scenes what you did: which shots are longer, shorter, moved or left out, and your notes. For every scene you see what will be sent, and you can add a few words.
 
-- **The scene itself is not touched.** What you send is a small file next to it, `SC010 from Feature.animacut`. Sending again replaces it.
+- **The scene itself is not touched.** What you send is a small file next to it, `SC010 from Feature.animacut`. Sending again replaces it. If you change your cut back to that of the scene, *Send to the scenes…* takes away what nobody has taken yet.
 - **Who draws the scene decides.** When the scene is open, Anima says at the top that there is something. *Take it* adds a new version of the scene's film, cut as in yours. The version from before stays, all drawings stay, and it is one step to undo. *Ask something…* sends a question back.
 - **You see the answer** in the film, as soon as they have saved the scene: *Taken*, or what they want to know.
 - Both can go on working meanwhile. If the scene has changed since you sent the cut, what is new there stays in.

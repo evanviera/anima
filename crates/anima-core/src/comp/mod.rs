@@ -21,7 +21,7 @@ pub mod stage;
 pub mod starters;
 pub mod table;
 
-pub use eval::{final_px, picture, stamp, Memo, Scene};
+pub use eval::{final_px, final_px_with, picture, stamp, Memo, Scene};
 pub use group::{Dial, Use};
 pub use kinds::{Family, Input, Kind, Param, Spec, Unit, What, SPECS};
 pub use nodes::hints::hints;
@@ -32,6 +32,7 @@ use crate::doc::{new_id, Project, Shot};
 use crate::image::Px;
 use crate::keyed::{Ease, Key, Keyed};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// What a "Layers" node shows.
@@ -736,9 +737,29 @@ impl Look {
     }
 }
 
+/// Which looks a picture is shown with. The later ones leave out more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Looks {
+    /// That of the shot, and the one for the whole film on top.
+    #[default]
+    All,
+    /// Only that of the shot.
+    Shot,
+    /// None: the drawings as the camera sees them.
+    None,
+}
+
 /// Whether a shot is simply its layers on the canvas.
 pub fn is_plain(project: &Project, shot: &Shot) -> bool {
-    shot.camera.is_untouched() && project.look_of(shot).is_none() && project.look_of_film().is_none()
+    is_plain_with(project, shot, Looks::All)
+}
+
+/// The same if it is not shown with all of its looks.
+pub fn is_plain_with(project: &Project, shot: &Shot, looks: Looks) -> bool {
+    let own = looks != Looks::None && project.look_of(shot).is_some();
+    let film = looks == Looks::All && project.look_of_film().is_some();
+    shot.camera.is_untouched() && !own && !film
 }
 
 #[cfg(test)]

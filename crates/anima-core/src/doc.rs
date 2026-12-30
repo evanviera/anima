@@ -1019,6 +1019,9 @@ pub struct Project {
     pub notes: Vec<Arc<crate::film::Note>>,
     /// What was said to letters from films that show this project.
     pub answers: Vec<crate::film::Answer>,
+    /// Scenes know a film by this, whatever its file is called. See
+    /// [`crate::film::letter::film_key`].
+    pub film_key: u64,
 }
 
 /// Longest side of the largest sheet that can be shown.
@@ -1064,6 +1067,7 @@ impl Project {
             media: Vec::new(),
             notes: Vec::new(),
             answers: Vec::new(),
+            film_key: 0,
         }
     }
 
@@ -1169,6 +1173,14 @@ impl Project {
             tail.name = name;
         } else {
             tail.name += " (2)";
+        }
+        let key = self.shots[idx].key;
+        for n in &mut self.notes {
+            if n.scene.is_none() && n.shot.key == key && n.frame >= frame {
+                let n = Arc::make_mut(n);
+                n.frame -= frame;
+                n.shot = crate::film::Which { key: tail.key, nth: 0, name: tail.name.clone() };
+            }
         }
         self.shots.insert(idx + 1, Arc::new(tail));
         true

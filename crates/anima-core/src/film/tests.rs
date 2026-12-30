@@ -86,6 +86,20 @@ fn whole_shots_follow_until_they_are_trimmed() {
 }
 
 #[test]
+fn whole_shots_follow_on_locked_tracks_too() {
+    let mut p = project(&[10, 10]);
+    let c = p.film_mut();
+    music(c, 0, 5);
+    music(c, 12, 5);
+    c.tracks_mut().for_each(|t| t.locked = true);
+    for (len, want) in [(15, "a0-15 b15-25 | s0-5 s17-22"), (4, "a0-4 b4-14 | s0-5 s6-11")] {
+        p.shot_mut(0).layer_mut(0).instances[0].len = len;
+        assert!(p.follow_shots());
+        assert_eq!(show(&p, &p.film()), want);
+    }
+}
+
+#[test]
 fn sounds_of_whole_shots_follow_too() {
     let mut p = project(&[10, 10]);
     let c = p.film_mut();
@@ -305,7 +319,7 @@ fn nothing_ever_overlaps() {
             let id = ids[rnd(ids.len() as u64) as usize];
             let (by, at, flag) = (rnd(31) as i64 - 15, rnd(70) as u32, rnd(2) == 0);
             let edge = if rnd(2) == 0 { Edge::Start } else { Edge::End };
-            let kind = rnd(14);
+            let kind = rnd(15);
             match kind {
                 0 => _ = c.trim(&q, id, edge, by, Trim::Plain),
                 1 => _ = c.trim(&q, id, edge, by, Trim::Ripple),
@@ -320,6 +334,10 @@ fn nothing_ever_overlaps() {
                 10 => _ = c.detach_sound(id),
                 11 => c.remove_range(at..at + 1 + rnd(9) as u32, flag),
                 12 => _ = c.freeze(id, at),
+                13 => {
+                    let t = c.tracks_mut().nth(rnd(3) as usize);
+                    t.into_iter().for_each(|t| t.locked = flag && !t.locked);
+                }
                 _ => {
                     let i = rnd(5) as usize;
                     p.shot_mut(i).layer_mut(0).instances[0].len = 1 + rnd(25) as u32;
@@ -334,6 +352,79 @@ fn nothing_ever_overlaps() {
             }
         }
     }
+}
+
+/// How far the sound of each clip is from its picture.
+fn sync(c: &Cut) -> Vec<(u64, f64)> {
+    let at = |s: &Strip| s.start as f64 - s.from;
+    let pictures = c.video.iter().flat_map(|t| &t.strips).filter(|s| s.speed == 1.0);
+    let sound = |l: u64| c.audio.iter().flat_map(|t| &t.strips).find(|s| s.link == Some(l) && s.speed == 1.0);
+    pictures.filter_map(|s| Some((s.link?, at(s) - at(sound(s.link?)?)))).collect()
+}
+
+#[test]
+fn sounds_stay_with_their_pictures() {
+    let mut seed = 7u64;
+    let mut rnd = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for round in 0..1500 {
+        let mut p = project(&[12, 14, 9, 20, 11]);
+        let q = p.clone();
+        let c = p.film_mut();
+        let ids: Vec<u64> = c.strips().map(|s| s.1.id).collect();
+        ids.iter().for_each(|i| _ = c.detach_sound(*i));
+        let pick = |c: &Cut, n: u64| c.strips().nth(n as usize % c.strips().count()).unwrap().1.id;
+        // Sounds that begin before their picture or go on after it.
+        for _ in 0..3 {
+            let id = pick(c, rnd(99));
+            let link = c.strip_mut(id).unwrap().link.take();
+            c.trim(&q, id, if rnd(2) == 0 { Edge::Start } else { Edge::End }, rnd(9) as i64 - 4, Trim::Roll);
+            c.strip_mut(id).unwrap().link = link;
+        }
+        let (start, before) = (show(&q, c), sync(c));
+        let id = pick(c, rnd(99));
+        let (link, with, kind, by) = (c.strip(id).unwrap().link, c.linked(&[id]), rnd(5), rnd(13) as i64 - 6);
+        match kind {
+            0 | 1 => _ = c.trim(&q, id, if kind == 0 { Edge::Start } else { Edge::End }, by, Trim::Ripple),
+            2 => _ = c.remove(&with, true),
+            3 => c.set_speed(&with, [0.5, 2.0][rnd(2) as usize], true),
+            _ => {
+                let i = rnd(5) as usize;
+                p.shot_mut(i).layer_mut(0).instances[0].len = (q.shots[i].len() as i64 + by) as u32;
+                p.follow_shots();
+            }
+        }
+        let c = p.film();
+        for (l, d) in sync(&c).iter().filter(|s| Some(s.0) != link) {
+            let was = before.iter().find(|b| b.0 == *l).unwrap().1;
+            assert_eq!(*d, was, "round {round} kind {kind}: {start} => {}", show(&p, &c));
+        }
+    }
+}
+
+#[test]
+fn room_is_made_once_for_clips_that_end_together() {
+    let mut p = project(&[10, 10]);
+    let c = p.film_mut();
+    let top = Strip { id: 77, ..(*c.video[0].strips[0]).clone() };
+    c.place(vec![(Place::video(1), top)], false);
+    for (len, want) in [(15, "a0-15 b15-25 | a0-15"), (6, "a0-6 b6-16 | a0-6")] {
+        p.shot_mut(0).layer_mut(0).instances[0].len = len;
+        assert!(p.follow_shots());
+        assert_eq!(show(&p, &p.film()), want);
+        assert!(!p.follow_shots());
+    }
+}
+
+#[test]
+fn clips_do_not_get_onto_locked_tracks() {
+    let (p, mut c, ids) = film(&[10, 10]);
+    c.add_track(true);
+    c.video[1].locked = true;
+    c.shift(&[ids[1]], 0, (1, 0), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20");
 }
 
 /// A shot whose every frame is filled with a colour of its own: the red goes up

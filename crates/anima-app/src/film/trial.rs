@@ -1,0 +1,627 @@
+//! Tests that do what somebody in front of the screen does. All of the program
+//! runs, only without a window.
+
+use super::*;
+use crate::commands::{Cmd, TABLE};
+use crate::dialogs::{After, Dialog};
+use anima_core::film::{letter::Letter, Linked, Note, Title};
+use anima_core::sound::Clip;
+use anima_core::{file, Instance, Layer, Shot};
+use egui::{pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
+use std::path::PathBuf;
+use std::time::Duration;
+
+const LEFT: PointerButton = PointerButton::Primary;
+
+struct Trial {
+    app: App,
+    ctx: egui::Context,
+    frame: eframe::Frame,
+    time: f64,
+    keys: Modifiers,
+}
+
+impl Trial {
+    fn new(project: Project) -> Trial {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Vec::new());
+        app.prefs = Default::default();
+        app.prefs.updates.on = false;
+        app.project = Arc::new(project);
+        app.saved = app.project.clone();
+        app.dialog = None;
+        app.go(crate::app::Mode::Edit);
+        let mut t = Trial { app, ctx, frame: eframe::Frame::_new_kittest(), time: 1.0, keys: Modifiers::NONE };
+        (0..4).for_each(|_| t.wait());
+        t
+    }
+
+    fn step(&mut self, events: Vec<Event>) {
+        self.time += 1.0 / 60.0;
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+            time: Some(self.time),
+            focused: true,
+            events: [vec![Event::ModifiersChanged(self.keys)], events].concat(),
+            ..Default::default()
+        };
+        // Dialogs of the system would wait for somebody.
+        self.app.files.no_picking();
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        eframe::App::raw_input_hook(app, &self.ctx, &mut raw);
+        let out = self.ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx().clone();
+            eframe::App::logic(app, &ctx, frame);
+            eframe::App::ui(app, ui, frame);
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    fn wait(&mut self) {
+        self.step(Vec::new());
+    }
+
+    /// Until something that goes on in the background is done.
+    fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        for _ in 0..500 {
+            self.wait();
+            if done(&self.app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} takes too long");
+    }
+
+    fn to(&mut self, p: Pos2) {
+        self.step(vec![Event::PointerMoved(p)]);
+    }
+
+    fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+        self.step(vec![Event::PointerButton { pos, button, pressed, modifiers: self.keys }]);
+    }
+
+    fn key(&mut self, key: Key) {
+        let modifiers = self.keys;
+        self.step(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        self.step(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+    }
+
+    fn run(&mut self, d: Do) {
+        let ctx = self.ctx.clone();
+        self.app.run(Cmd::Film(d), &ctx);
+        self.wait();
+    }
+
+    /// Where a frame of a track is on the screen.
+    fn at(&self, at: Place, frame: f32) -> Pos2 {
+        let v = &self.app.film.view;
+        let row = timeline::rows(&self.app, v.body).into_iter().find(|r| r.at == at).expect("its track is there");
+        pos2(v.body.left() - v.scroll.x + frame * v.cell, row.top + row.height * 0.25)
+    }
+
+    fn says(&self) -> Vec<String> {
+        self.app.said()
+    }
+
+    fn starts(&self) -> Vec<u32> {
+        self.app.cut().video[0].strips.iter().map(|s| s.start).collect()
+    }
+
+    /// Everything on the tracks is in order, and nothing is selected that is
+    /// gone.
+    fn check(&self, after: &str) {
+        let cut = self.app.cut();
+        for (_, t) in cut.tracks() {
+            assert!(t.strips.iter().all(|s| s.len > 0), "{after}");
+            assert!(t.strips.windows(2).all(|w| w[0].end() <= w[1].start), "{after}: clips lie over each other");
+        }
+        assert!(self.app.film.selected.iter().all(|id| cut.strip(*id).is_some()), "{after}");
+    }
+}
+
+fn shots(n: usize, len: u32) -> Project {
+    let mut p = Project::new("film", 320, 180, 24.0);
+    let shot = |i: usize| {
+        let mut s = Shot::new(format!("Shot {}", i + 1));
+        s.layers = vec![Arc::new(Layer::with_instances("a", 0, vec![Instance::blank(len)]))];
+        Arc::new(s)
+    };
+    p.shots = (0..n).map(shot).collect();
+    p.film_mut();
+    p
+}
+
+fn wav(seconds: f64) -> Vec<u8> {
+    let n = (seconds * 48_000.0) as u32;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + n * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend((48_000u32 * 2).to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend((n * 2).to_le_bytes());
+    wav.extend((0..n).flat_map(|i| (((i % 200) as i16 - 100) * 100).to_le_bytes()));
+    wav
+}
+
+/// A folder that is gone after the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("anima-trial-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A film of some scenes, each a clip of three shots of a second with a voice.
+fn scenes(dir: &Folder, n: usize) -> Project {
+    let mut film = Project::new("Feature", 320, 180, 24.0);
+    film.shots.truncate(1);
+    film.film_mut().video[0].strips.clear();
+    for i in 0..n {
+        let mut p = shots(3, 24);
+        let voice = p.add_media(Source::Sound(Arc::new(Clip::new("voice.wav", wav(2.0)))));
+        p.film_mut().audio[0].strips.push(Arc::new(Strip::new(voice, 0, 48)));
+        let path = dir.0.join(format!("SC{i:02}.anima"));
+        file::save(&p, &path).unwrap();
+        let source = film.add_media(Source::Linked(Arc::new(Linked::open(&path).unwrap())));
+        let strip = Strip { start: i as u32 * 72, ..Strip::all_of(&film, &source) };
+        film.film_mut().video[0].strips.push(Arc::new(strip));
+    }
+    film
+}
+
+#[test]
+fn a_clip_can_go_to_a_new_track_and_back() {
+    let mut p = shots(3, 48);
+    let sound = p.add_media(Source::Sound(Arc::new(Clip::new("a.wav", wav(1.0)))));
+    p.film_mut().audio[0].strips.push(Arc::new(Strip::new(sound, 0, 24)));
+    let mut t = Trial::new(p);
+    for (at, up) in [(Place::video(0), -1.0), (Place::audio(0), 1.0)] {
+        let tracks = |t: &Trial| t.app.cut().tracks().count();
+        let (from, few) = (t.at(at, 10.0), tracks(&t));
+        t.to(from);
+        t.button(from, LEFT, true);
+        let away = from + vec2(0.0, 200.0 * up);
+        (0..=40).for_each(|i| t.to(from + (away - from) * (i as f32 / 40.0)));
+        assert_eq!(tracks(&t), few + 1);
+        // The new track may have moved the others.
+        let back = t.at(at, 10.0);
+        (0..=40).for_each(|i| t.to(away + (back - away) * (i as f32 / 40.0)));
+        assert_eq!(tracks(&t), few);
+        t.button(back, LEFT, false);
+    }
+    assert_eq!(t.starts(), [0, 48, 96]);
+}
+
+#[test]
+fn a_command_ends_a_drag() {
+    let mut t = Trial::new(shots(3, 48));
+    let from = t.at(Place::video(0), 110.0);
+    let ctx = t.ctx.clone();
+    let name = t.app.cut().name.clone();
+    for cmd in [Cmd::Undo, Cmd::Film(Do::Version)] {
+        t.to(from);
+        t.button(from, LEFT, true);
+        t.to(from + vec2(100.0, 0.0));
+        let dragged = t.starts();
+        assert_ne!(dragged, [0, 48, 96]);
+        t.app.run(cmd, &ctx);
+        let after = t.starts();
+        assert_eq!(after, if cmd == Cmd::Undo { vec![0, 48, 96] } else { dragged });
+        t.to(from + vec2(300.0, 0.0));
+        t.button(from + vec2(300.0, 0.0), LEFT, false);
+        assert_eq!(t.starts(), after, "it does not go on");
+    }
+    let ids: Vec<u64> = t.app.project.cuts.iter().map(|c| c.id).collect();
+    assert!(ids.len() == 2 && ids[0] != ids[1] && t.app.cut().name != name);
+}
+
+#[test]
+fn a_drag_ends_when_the_panels_are_hidden() {
+    let mut t = Trial::new(shots(3, 48));
+    let from = t.at(Place::video(0), 110.0);
+    t.to(from);
+    t.button(from, LEFT, true);
+    t.to(from + vec2(200.0, 0.0));
+    let dragged = t.starts();
+    assert_ne!(dragged, [0, 48, 96]);
+    t.key(Key::Tab);
+    assert!(t.app.hide_panels && t.app.film.view.live.is_none());
+    t.button(from, LEFT, false);
+    t.to(from + vec2(350.0, 0.0));
+    t.key(Key::Tab);
+    t.to(from + vec2(360.0, 0.0));
+    assert_eq!(t.starts(), dragged);
+}
+
+#[test]
+fn nothing_changes_what_is_locked() {
+    let mut t = Trial::new(shots(3, 48));
+    let id = t.app.cut().video[0].strips[1].id;
+    t.app.edit_strip("Trimmed", 0, id, |s| (s.dissolve, s.whole) = (12, false));
+    t.app.edit_cut("Lock", 0, |_, c| c.video[0].locked = true);
+    let before = t.app.cut();
+    let ways = [Do::Enable, Do::Louder, Do::Quieter, Do::Dissolve, Do::Whole, Do::Link, Do::ResetZoom];
+    for d in ways.into_iter().chain([Do::Reverse, Do::Freeze, Do::Split, Do::Delete, Do::RippleDelete, Do::Right]) {
+        (t.app.film.selected, t.app.film.frame) = (vec![id], 60);
+        t.run(d);
+        assert_eq!(*t.app.cut(), *before, "{d:?}");
+    }
+    // Nor does it say that it did.
+    t.app.go_to(10);
+    let of = |i: usize| Strip::all_of(&t.app.project, &Source::Shot(t.app.project.shots[i].id));
+    let list = vec![of(0), of(1)];
+    t.app.append(list);
+    assert_eq!((t.app.film.frame, t.says().last().unwrap().as_str()), (10, "Track V1 is locked"));
+}
+
+#[test]
+fn a_sound_on_a_locked_track_stays_as_it_is() {
+    let mut p = shots(1, 48);
+    let sound = p.add_media(Source::Sound(Arc::new(Clip::new("a.wav", wav(1.0)))));
+    let cut = p.film_mut();
+    cut.audio[0].strips.push(Arc::new(Strip { link: Some(5), ..Strip::new(sound, 0, 24) }));
+    cut.audio[0].locked = true;
+    Arc::make_mut(&mut cut.video[0].strips[0]).link = Some(5);
+    let mut t = Trial::new(p);
+    let (picture, sound) = (t.app.cut().video[0].strips[0].id, t.app.cut().audio[0].strips[0].clone());
+    t.app.select_strip(picture, false);
+    assert_eq!(t.app.film.selected.len(), 2);
+    t.run(Do::Louder);
+    let cut = t.app.cut();
+    assert!(cut.strip(picture).unwrap().volume.at(0) > 1.0 && cut.audio[0].strips[0] == sound);
+}
+
+#[test]
+fn what_was_deleted_cannot_come_back_from_the_clipboard() {
+    let mut t = Trial::new(shots(3, 48));
+    let ctx = t.ctx.clone();
+    let gone = t.app.project.shots[1].id;
+    t.app.film.selected = vec![t.app.cut().video[0].strips[1].id];
+    t.app.film.bin.picked = vec![Source::Shot(gone)];
+    t.app.run(Cmd::Copy, &ctx);
+    t.app.edit("Delete shot", |p, _| {
+        p.shots.remove(1);
+        p.cuts.iter_mut().for_each(|c| Arc::make_mut(c).forget_shot(gone));
+    });
+    t.app.go_to(130);
+    let before = t.app.cut();
+    t.app.run(Cmd::Paste, &ctx);
+    assert_eq!((t.app.film.frame, t.app.cut()), (130, before));
+    assert!(t.app.film.bin.picked.is_empty());
+}
+
+#[test]
+fn playback_can_be_told_to_go_round_on_the_way() {
+    let mut t = Trial::new(shots(2, 24));
+    t.app.prefs.film.looped = true;
+    t.run(Do::Play);
+    // It is a bit into the second round.
+    (0..130).for_each(|_| t.wait());
+    assert!(t.app.film.play.is_some() && t.app.film.frame < 10);
+    t.run(Do::Loop);
+    assert!(t.app.film.play.is_some() && t.app.film.frame < 10, "it goes on from where it is");
+    (0..130).for_each(|_| t.wait());
+    assert_eq!((t.app.film.play.is_some(), t.app.film.frame), (false, 47));
+}
+
+#[test]
+fn only_the_left_button_moves_titles() {
+    let mut t = Trial::new(shots(2, 48));
+    t.app.add_title(Title { text: "Title".into(), ..Default::default() });
+    (0..3).for_each(|_| t.wait());
+    let id = t.app.film.selected[0];
+    let place = |t: &Trial| match &t.app.cut().strip(id).unwrap().source {
+        Source::Title(t) => (t.x, t.y),
+        _ => unreachable!(),
+    };
+    let drag = |t: &mut Trial, from: Pos2, b: PointerButton| {
+        t.to(from);
+        t.button(from, b, true);
+        (1..8).for_each(|i| t.to(from + i as f32 * vec2(9.0, 5.0)));
+        t.button(from + vec2(63.0, 35.0), b, false);
+    };
+    let middle = pos2(800.0, (60.0 + t.app.film.view.body.top() - 80.0) / 2.0);
+    let first = place(&t);
+    drag(&mut t, middle, LEFT);
+    let second = place(&t);
+    assert_ne!(first, second);
+    drag(&mut t, middle - vec2(0.0, 120.0), PointerButton::Middle);
+    assert_eq!(second, place(&t));
+}
+
+#[test]
+fn what_is_imported_during_a_drag_stays() {
+    let dir = Folder::new("import");
+    let path = dir.0.join("late.wav");
+    std::fs::write(&path, wav(1.0)).unwrap();
+    let mut t = Trial::new(shots(3, 48));
+    let from = t.at(Place::video(0), 110.0);
+    t.to(from);
+    t.button(from, LEFT, true);
+    t.to(from + vec2(40.0, 0.0));
+    t.app.import_media(vec![path], Some((None, 0)));
+    for i in 0..20 {
+        t.to(from + vec2(41.0 + i as f32, 0.0));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.button(from + vec2(60.0, 0.0), LEFT, false);
+    t.until("The import", |a| !a.cut().audio[0].strips.is_empty());
+    assert_ne!(t.starts(), [0, 48, 96], "the drag counts as well");
+}
+
+#[test]
+fn imports_do_not_get_into_another_project() {
+    let dir = Folder::new("other");
+    let path = dir.0.join("late.wav");
+    std::fs::write(&path, wav(1.0)).unwrap();
+    let mut t = Trial::new(shots(1, 48));
+    t.app.import_media(vec![path], Some((None, 0)));
+    t.app.show_project(shots(2, 24), None);
+    t.until("The import", |a| a.said().iter().any(|s| s.contains("another project")));
+    assert!(t.app.project.clips().is_empty() && !t.app.dirty());
+}
+
+#[test]
+fn work_during_opening_is_not_thrown_away() {
+    let dir = Folder::new("open");
+    let path = dir.0.join("next.anima");
+    file::save(&Project { name: "next".into(), ..shots(5, 24) }, &path).unwrap();
+    let mut t = Trial::new(shots(2, 48));
+    t.app.ask_then(After::Open(vec![path.clone()]));
+    let id = t.app.cut().video[0].strips[0].id;
+    t.app.edit_strip("Work", 0, id, |s| s.tag = 3);
+    t.until("Opening", |a| a.dialog.is_some());
+    assert!(matches!(&t.app.dialog, Some(Dialog::Unsaved(After::Open(p))) if *p == [path.clone()]));
+    assert_eq!(t.app.cut().video[0].strips[0].tag, 3);
+    // Without anything to lose it is simply opened.
+    t.app.dialog = None;
+    t.app.saved = t.app.project.clone();
+    t.app.ask_then(After::Open(vec![path]));
+    t.until("Opening", |a| a.project.shots.len() == 5);
+}
+
+#[test]
+fn a_note_is_kept_when_another_project_is_opened() {
+    let mut t = Trial::new(shots(2, 48));
+    t.run(Do::Note);
+    t.step(vec![Event::Text("Slower!".into())]);
+    assert!(t.app.film.is_in_the_middle() && t.app.project.notes.is_empty());
+    t.app.ask_then(After::Open(Vec::new()));
+    assert!(matches!(t.app.dialog, Some(Dialog::Unsaved(_))));
+    assert_eq!(t.app.project.notes[0].text, "Slower!");
+}
+
+#[test]
+fn notes_about_what_was_cut_out_can_still_be_found() {
+    let mut t = Trial::new(shots(2, 48));
+    let pin = t.app.cut().pin(&t.app.project, 60).unwrap();
+    t.app.edit("Note", |p, _| p.notes.push(Arc::new(Note { text: "Slower!".into(), ..Note::new(pin) })));
+    assert_eq!((t.app.talks().flags.len(), t.app.talks().away.len()), (1, 0));
+    t.app.film.selected = vec![t.app.cut().video[0].strips[1].id];
+    t.run(Do::Delete);
+    assert_eq!((t.app.talks().flags.len(), t.app.talks().away.len()), (0, 1));
+}
+
+#[test]
+fn the_final_look_can_be_turned_off_for_everything() {
+    let dir = Folder::new("looks");
+    let mut t = Trial::new(scenes(&dir, 2));
+    let looks = |t: &Trial| (t.app.cut().looks, t.app.leaves_out_looks());
+    assert!(t.app.can(Cmd::Film(Do::Looks)) && looks(&t) == (Looks::All, false));
+    t.run(Do::Looks);
+    assert_eq!(looks(&t), (Looks::None, true));
+    t.run(Do::Looks);
+    assert_eq!(looks(&t), (Looks::All, false));
+    // The same for a film without scenes, as soon as there is a look.
+    let mut t = Trial::new(shots(2, 24));
+    assert!(!t.app.can(Cmd::Film(Do::Looks)) && !t.app.leaves_out_looks(), "there is no look");
+    t.app.edit("Look", |p, _| {
+        let look = Arc::new(anima_core::comp::Look::new("Grade"));
+        p.film_look = Some(look.id);
+        p.looks.push(look);
+    });
+    assert!(t.app.can(Cmd::Film(Do::Looks)) && looks(&t) == (Looks::All, false));
+    t.run(Do::Looks);
+    let source = t.app.cut().video[0].strips[0].source.clone();
+    assert_eq!((looks(&t), t.app.looks_of(&source)), ((Looks::None, true), Looks::None));
+    t.run(Do::Looks);
+    assert_eq!((looks(&t), t.app.looks_of(&source)), ((Looks::All, false), Looks::All));
+}
+
+#[test]
+fn what_was_sent_can_be_taken_back() {
+    let dir = Folder::new("back");
+    let mut film = scenes(&dir, 2);
+    film.film_key = 7;
+    let mut t = Trial::new(film);
+    t.app.path = Some(dir.0.join("Feature.anima"));
+    let scene = dir.0.join("SC00.anima");
+    let status = |t: &Trial| t.app.talks().list.iter().map(|t| t.is_unsent()).collect::<Vec<_>>();
+    let send = |t: &mut Trial, there: usize| {
+        t.run(Do::Tell);
+        let Some(Dialog::Tell(s)) = t.app.dialog.take() else { panic!("it asks before it sends: {:?}", t.says()) };
+        t.app.send_letters(s);
+        t.until("sending", |_| Letter::files(&scene).len() == there);
+        t.until("hearing of it", |app| !app.talks().list[0].is_unsent());
+    };
+    // One of its shots is taken out.
+    let first = t.app.cut().video[0].strips[0].id;
+    t.app.film.selected = vec![first];
+    t.run(Do::BreakUp);
+    let one = t.app.cut().video[0].strips[1].id;
+    t.app.film.selected = vec![one];
+    t.run(Do::Delete);
+    assert_eq!(status(&t), [true, false], "{:?}", t.says());
+    send(&mut t, 1);
+    assert_eq!((status(&t), Letter::files(&scene).len()), (vec![false, false], 1));
+    // And put back: then the scene should not follow what was sent.
+    t.app.run(Cmd::Undo, &t.ctx.clone());
+    t.wait();
+    assert_eq!(status(&t), [true, false]);
+    send(&mut t, 0);
+    assert_eq!(status(&t), [false, false]);
+}
+
+#[test]
+fn a_film_is_not_saved_over_its_scenes() {
+    let dir = Folder::new("over");
+    let mut t = Trial::new(scenes(&dir, 1));
+    let scene = dir.0.join("SC00.anima");
+    let before = std::fs::read(&scene).unwrap();
+    t.app.save_to(scene.clone(), None);
+    (0..20).for_each(|_| t.wait());
+    assert!(t.app.path.is_none() && std::fs::read(&scene).unwrap() == before);
+    assert!(t.says().iter().any(|s| s.contains("is a scene of this film")), "{:?}", t.says());
+    t.app.dialog = None;
+    let film = dir.0.join("Feature.anima");
+    t.app.save_to(film.clone(), None);
+    t.until("saving", |app| app.path.as_ref() == Some(&film));
+}
+
+/// Numbers that look random and are the same every time.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+}
+
+/// Somebody who clicks, drags and types without knowing what for.
+fn play_around(t: &mut Trial, dir: &Folder, seed: u64, steps: usize) {
+    let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut all: Vec<Cmd> = TABLE.iter().flat_map(|(_, l)| l.iter()).map(|c| c.0).collect();
+    // The microphone, and what would only wait for an answer.
+    all.retain(|c| matches!(c, Cmd::Film(d) if ![Do::Record, Do::Send].contains(d)));
+    all.extend([Cmd::Undo, Cmd::Undo, Cmd::Redo, Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::SelectAll, Cmd::Cancel]);
+    let keys = [Key::Tab, Key::Escape, Key::Space, Key::Enter, Key::ArrowLeft, Key::ArrowDown, Key::Delete, Key::A];
+    let ctx = t.ctx.clone();
+    let mut last = String::new();
+    for i in 0..steps {
+        let body = t.app.film.view.body;
+        // Mostly where the clips are.
+        let area = if dice.next(4) > 0 { body } else { Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)) };
+        let part = |dice: &mut Dice| dice.next(1000) as f32 / 1000.0;
+        let any = |d: &mut Dice| area.min + vec2(part(d) * area.width(), part(d) * area.height());
+        let mods = [Modifiers::NONE, Modifiers::NONE, Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT];
+        t.keys = *mods.iter().chain(&[Modifiers::COMMAND]).nth(dice.next(6)).unwrap();
+        let what = match dice.next(12) {
+            0..=4 => {
+                let (a, b) = (any(&mut dice), any(&mut dice));
+                // Not all the way through the film every time.
+                let b = if dice.next(2) == 0 { a + (b - a) * 0.1 } else { b };
+                let button = if dice.next(9) == 0 { PointerButton::Middle } else { LEFT };
+                t.to(a);
+                t.button(a, button, true);
+                (1..=5).for_each(|i| t.to(a + (b - a) * (i as f32 / 5.0)));
+                if dice.next(8) == 0 {
+                    let c = all[dice.next(all.len())];
+                    t.app.run(c, &ctx);
+                    last += &format!(" (with {c:?})");
+                }
+                (0..3).for_each(|i| t.to(b + (a - b) * (i as f32 / 4.0)));
+                t.button(b, button, false);
+                format!("dragged from {a:?} to {b:?}")
+            }
+            5 => {
+                let (a, right) = (any(&mut dice), dice.next(3) == 0);
+                let button = if right { PointerButton::Secondary } else { LEFT };
+                t.to(a);
+                for _ in 0..1 + dice.next(2) {
+                    t.button(a, button, true);
+                    t.button(a, button, false);
+                }
+                format!("clicked at {a:?} with {button:?}")
+            }
+            6 => {
+                let k = keys[dice.next(keys.len())];
+                t.key(k);
+                format!("pressed {k:?}")
+            }
+            7 if dice.next(3) == 0 => {
+                // Somebody works on one of the scenes.
+                let path = dir.0.join(format!("SC{:02}.anima", dice.next(3)));
+                if let Ok(mut p) = file::load(&path) {
+                    let i = dice.next(p.shots.len());
+                    match dice.next(4) {
+                        0 if p.shots.len() > 1 => {
+                            let id = p.shots.remove(i).id;
+                            p.film_mut().forget_shot(id);
+                        }
+                        1 => {
+                            let shot = Shot::empty("New", 5 + dice.next(40) as u32);
+                            let end = p.film_mut().len();
+                            p.film_mut().video[0].strips.push(Arc::new(Strip::of_shot(&shot, end)));
+                            p.shots.push(Arc::new(shot));
+                        }
+                        _ => {
+                            let s = p.shot_mut(i);
+                            s.layers[0] = Arc::new(Layer::with_instances(
+                                "a",
+                                0,
+                                vec![Instance::blank(1 + dice.next(60) as u32)],
+                            ));
+                        }
+                    }
+                    p.follow_shots();
+                    file::save(&p, &path).unwrap();
+                }
+                "changed a scene".into()
+            }
+            _ => {
+                let c = all[dice.next(all.len())];
+                t.app.run(c, &ctx);
+                format!("chose {c:?}")
+            }
+        };
+        t.wait();
+        if dice.next(20) == 0 {
+            t.app.dialog = None;
+            t.app.hide_panels = false;
+        }
+        if !t.app.film.on {
+            t.app.go(crate::app::Mode::Edit);
+        }
+        t.check(&format!("{what} after{last} (seed {seed}, step {i})"));
+        last = format!(" {what}");
+    }
+    t.keys = Modifiers::NONE;
+    t.app.film.view.live = None;
+}
+
+/// `ANIMA_TRIALS=1000..1010` tries others than usual.
+#[test]
+fn whatever_one_does_the_film_stays_in_order() {
+    let usual = std::env::var("ANIMA_TRIALS").ok();
+    let range = usual.as_ref().and_then(|v| v.split_once("..")).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
+    let (range, steps) = range.map_or((1..3u64, 120), |(a, b)| (a..b, 1000));
+    for seed in range {
+        let dir = Folder::new(&format!("around-{seed}"));
+        let mut t = Trial::new(scenes(&dir, 3));
+        play_around(&mut t, &dir, seed, steps);
+        // It can be saved, and is the same when it is opened again.
+        let path = dir.0.join("Film.anima");
+        file::save(&t.app.project, &path).unwrap();
+        let read = file::load(&path).unwrap();
+        assert_eq!(read.film().strips().count(), t.app.cut().strips().count(), "seed {seed}");
+        // And be sent to the scenes.
+        for l in t.app.project.scenes() {
+            let _: Option<Letter> = Some(t.app.cut().draft(&t.app.project, l).letter("Film", String::new()));
+        }
+    }
+}

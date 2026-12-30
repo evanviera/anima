@@ -8,6 +8,7 @@
 //! under the same frame of our film.
 
 use super::{Cut, Edge, Linked, Loaded, Moment, Place, Source, Strip};
+use crate::comp::Looks;
 use crate::doc::{new_id, Project, MAX_FRAME};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -142,7 +143,16 @@ impl Part {
 
     /// What is known of it, if it is in the film of its scene.
     pub fn piece(&self) -> Option<Piece> {
-        Piece::find(&self.scene.extent().pieces, &self.which).cloned()
+        let pieces = self.scene.extent().pieces;
+        self.index(&pieces, self.scene.loaded().as_ref()).map(|i| pieces[i].clone())
+    }
+
+    /// Another one that is called the same will do, but not while its own shot
+    /// is still drawn and only left out there.
+    fn index(&self, pieces: &[Piece], scene: Option<&Loaded>) -> Option<usize> {
+        let own = pieces.iter().position(|p| p.which == self.which);
+        let drawn = || scene.is_some_and(|l| l.spare.contains_key(&self.which.key));
+        own.or_else(|| if drawn() { None } else { Piece::index(pieces, &self.which) })
     }
 
     /// How many frames there are of its shot, or `None` if there are always
@@ -161,7 +171,7 @@ impl Part {
     /// Where it is seen, and what is seen there. `own` is a frame of its shot,
     /// `back` if it runs backwards.
     pub(super) fn frame(&self, scene: &Loaded, own: f64, back: bool) -> Option<(Arc<Cut>, u32)> {
-        let i = Piece::index(&scene.pieces, &self.which);
+        let i = self.index(&scene.pieces, Some(scene));
         let whole = |t: f64, back: bool| if back { (t - 1e-4).ceil() - 1.0 } else { (t + 1e-4).floor() };
         if let Some(p) = i.map(|i| &scene.pieces[i]) {
             let (first, last) = (p.at as f64, p.end() as f64 - 1.0);
@@ -171,18 +181,14 @@ impl Part {
             }
         }
         let alone = match i {
-            Some(i) => scene.alone[i].clone(),
+            Some(i) => &scene.alone[i],
             // It is not in the film of the scene any more, but still drawn.
-            None => {
-                let shot = self.shot(scene)?;
-                let strip = Strip::new(Source::Shot(shot.id), 0, shot.len());
-                Alone { strip: None, ..Alone::of(strip, 0.0, 1.0) }
-            }
+            None => scene.spare.get(&self.which.key)?,
         };
         // The scene leaves out what is seen here. After the last drawing that one
         // stays.
         let t = whole((own - alone.from) / alone.speed, back != (alone.speed < 0.0));
-        Some((alone.cut, t.clamp(0.0, MAX_FRAME as f64 - 1.0) as u32))
+        Some((alone.cut.clone(), t.clamp(0.0, MAX_FRAME as f64 - 1.0) as u32))
     }
 
     /// What is heard of it if it runs from its frame `own` on, `speed` of them
@@ -195,11 +201,9 @@ impl Part {
             speed: speed / a.speed,
             heard: (heard.start - a.from) / a.speed / fps..(heard.end - a.from) / a.speed / fps,
         };
-        let Some(i) = Piece::index(&scene.pieces, &self.which) else {
-            let Some(shot) = self.shot(scene) else { return Vec::new() };
-            let len = shot.len();
-            let a = Alone::of(Strip::new(Source::Shot(shot.id), 0, len), 0.0, 1.0);
-            return vec![alone(&a, 0.0..len as f64)];
+        let Some(i) = self.index(&scene.pieces, Some(scene)) else {
+            let Some((shot, a)) = self.shot(scene).zip(scene.spare.get(&self.which.key)) else { return Vec::new() };
+            return vec![alone(a, 0.0..shot.len() as f64)];
         };
         let p = &scene.pieces[i];
         let mut out = vec![Heard {
@@ -244,7 +248,7 @@ impl Strip {
 }
 
 impl Alone {
-    fn of(strip: Strip, from: f64, speed: f64) -> Alone {
+    pub(super) fn of(strip: Strip, from: f64, speed: f64) -> Alone {
         let strip = Strip { len: MAX_FRAME, ..strip };
         let mut cut = Cut { audio: Vec::new(), ..Cut::new("") };
         cut.video[0].strips.push(Arc::new(strip));
@@ -287,9 +291,16 @@ impl Cut {
         edges.sort_unstable();
         edges.dedup();
         let mut runs: Vec<(Option<&Arc<Strip>>, Range<u32>)> = Vec::new();
+        // Cut in two, but nothing is left out: that is one clip for everybody
+        // else.
+        let goes_on = |a: Option<&Arc<Strip>>, b: Option<&Arc<Strip>>| {
+            let (Some(a), Some(b)) = (a, b) else { return false };
+            let same = a.source == b.source && a.speed == b.speed && a.speed != 0.0 && a.end() == b.start;
+            same && (a.position(a.len as f64) - b.from).abs() < 1e-3
+        };
         for (a, b) in edges.iter().zip(&edges[1..]) {
             let main = self.main_at(p, a + (b - a) / 2);
-            match runs.last_mut().filter(|r| r.0.map(|s| s.id) == main.map(|s| s.id)) {
+            match runs.last_mut().filter(|r| r.0.map(|s| s.id) == main.map(|s| s.id) || goes_on(r.0, main)) {
                 Some(r) => r.1.end = *b,
                 None => runs.push((main, *a..*b)),
             }
@@ -325,6 +336,8 @@ impl Cut {
     /// Clips of scenes go by the names they have there now. Those that both
     /// sides have cut the same way go along with the scene from then on.
     pub(super) fn follow_parts(&mut self, p: &Project) {
+        self.correct();
+        self.find_pieces(p);
         let mut new = Vec::new();
         for s in self.tracks_mut().flat_map(|t| &mut t.strips) {
             if let (Some(which), Source::Part(part)) = (s.new_name(), &s.source) {
@@ -337,6 +350,98 @@ impl Cut {
             }
         }
         new.into_iter().for_each(|(scene, which)| self.know(&scene, [which]));
+    }
+
+    /// Titles and pictures go by what is in them. If somebody has corrected one,
+    /// what stands in its place now is the same clip. Returns those: the scene,
+    /// what it was, and what it is.
+    pub(super) fn corrected(&self) -> Vec<(Arc<Linked>, Which, Which)> {
+        let mut out = Vec::new();
+        for a in &self.apart {
+            let Some(scene) = a.scene.loaded() else { continue };
+            let there = |w: &Which| scene.pieces.iter().position(|p| p.which == *w);
+            let other = |w: &Which| w.name != BLACK && !scene.spare.contains_key(&w.key);
+            for (i, w) in a.known.iter().enumerate().filter(|(_, w)| other(w) && there(w).is_none()) {
+                // If its neighbours are still there, there is one between them.
+                let from = i.checked_sub(1).map_or(Some(0), |i| Some(there(&a.known[i])? + 1));
+                let to = a.known.get(i + 1).map_or(Some(scene.pieces.len()), there);
+                let Some((from, to)) = from.zip(to) else { continue };
+                if let Some([new]) = scene.pieces.get(from..to) {
+                    if other(&new.which) && !a.known.contains(&new.which) {
+                        out.push((a.scene.clone(), w.clone(), new.which.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn correct(&mut self) {
+        for (scene, old, new) in self.corrected() {
+            let part = Arc::new(Part::new(scene.clone(), new.clone()));
+            for s in self.tracks_mut().flat_map(|t| &mut t.strips) {
+                if matches!(&s.source, Source::Part(o) if o.scene.id == scene.id && o.which == old) {
+                    Arc::make_mut(s).source = Source::Part(part.clone());
+                }
+            }
+            let known = self.apart.iter_mut().filter(|a| a.scene.id == scene.id).flat_map(|a| &mut a.known);
+            known.filter(|w| **w == old).for_each(|w| *w = new.clone());
+        }
+    }
+
+    /// A shot that is seen in several pieces: which of them is the first one may
+    /// be another one now, so each strip gets the one that has its frames.
+    fn find_pieces(&mut self, p: &Project) {
+        struct Use {
+            id: u64,
+            part: Arc<Part>,
+            /// Frames of its shot.
+            used: Range<f64>,
+            whole: bool,
+        }
+        let mut all: Vec<Use> = Vec::new();
+        for (_, s) in self.strips() {
+            let Source::Part(o) = &s.source else { continue };
+            let (r, rate) = (s.used(), o.scene.extent().rate(p.fps));
+            all.push(Use { id: s.id, part: o.clone(), used: r.start * rate..r.end * rate, whole: s.whole });
+        }
+        let mut uses: HashMap<(u64, u64), u32> = HashMap::new();
+        all.iter().for_each(|u| *uses.entry((u.part.scene.id, u.part.which.key)).or_default() += 1);
+        for u in &all {
+            let (which, scene) = (&u.part.which, &u.part.scene);
+            let pieces = scene.extent().pieces;
+            let same: Vec<&Piece> = pieces.iter().filter(|p| p.which.key == which.key).collect();
+            if same.is_empty() || same.len() == 1 && uses[&(scene.id, which.key)] == 1 {
+                continue;
+            }
+            let shared = |p: &Piece, r: &Range<f64>| {
+                let (a, b) = (p.from, p.from + p.len as f64 * p.speed);
+                r.end.min(a.max(b)) - r.start.max(a.min(b))
+            };
+            let has = |p: &Piece| shared(p, &u.used) > 0.5;
+            if u.whole && same.iter().any(|p| p.which == *which && has(p)) {
+                continue;
+            }
+            // Its own one if there are several just as good.
+            let of = |p: &Piece| shared(p, &u.used) + if p.which == *which { 0.01 } else { 0.0 };
+            let best = same.iter().max_by(|a, b| of(a).total_cmp(&of(b))).filter(|p| has(p));
+            if let Some(best) = best {
+                if best.which != *which {
+                    let part = Source::Part(Arc::new(Part::new(scene.clone(), best.which.clone())));
+                    self.strip_mut(u.id).into_iter().for_each(|s| s.source = part.clone());
+                    self.know(scene, [best.which.clone()]);
+                }
+                continue;
+            }
+            // Somebody else has the piece that goes by its number now.
+            let taken = |o: &Use| {
+                let own = |p: &&Piece| p.which == *which && shared(p, &o.used) > 0.5;
+                o.id != u.id && o.part.scene.id == scene.id && same.iter().any(own)
+            };
+            if u.whole && all.iter().any(taken) {
+                self.strip_mut(u.id).into_iter().for_each(|s| s.whole = false);
+            }
+        }
     }
 
     /// What is known of a scene that was broken up.
@@ -387,22 +492,69 @@ impl Cut {
         matches!(&s.source, Source::Part(p) if p.scene.id == scene)
     }
 
-    /// Puts all of a scene that was broken up back in one strip, where the
-    /// first clip of it is. What was changed about its timing is gone.
-    pub fn put_together(&mut self, p: &Project, scene: &Arc<Linked>) -> Option<u64> {
-        let all: Vec<_> = self.strips().filter(|(_, s)| Self::is_part_of(s, scene.id)).collect();
-        let (at, first) = all.iter().filter(|(at, _)| at.video).min_by_key(|(at, s)| (s.start, at.track))?;
-        let (at, start) = (*at, first.start);
-        let ids: Vec<u64> = all.iter().map(|(_, s)| s.id).collect();
-        if !ids.iter().all(|i| self.is_free(*i)) {
-            return None;
+    /// The looks that a new clip of a scene comes with: those of its other
+    /// clips, if they all have the same.
+    pub fn looks_for(&self, source: &Source) -> Looks {
+        let Some(scene) = source.scene() else { return Looks::All };
+        let same = |s: &&Arc<Strip>| s.source.scene().is_some_and(|l| l.id == scene.id);
+        let mut all = self.video.iter().flat_map(|t| &t.strips).filter(same).map(|s| s.looks);
+        let first = all.next().unwrap_or_default();
+        if all.all(|l| l == first) {
+            first
+        } else {
+            Looks::All
         }
-        self.remove(&ids, true);
-        let strip = Strip { start, ..Strip::all_of(p, &Source::Linked(scene.clone())) };
-        let id = strip.id;
-        self.place(vec![(at, strip)], true);
-        self.apart.retain(|a| a.scene.id != scene.id);
-        Some(id)
+    }
+
+    /// The clips of a scene that was broken up. If the film shows it more than
+    /// once, those of each time are together.
+    fn times(&self, scene: u64) -> Vec<Vec<u64>> {
+        let ours = |s: &&Arc<Strip>| Self::is_part_of(s, scene);
+        let mut video: Vec<_> = self.video.iter().flat_map(|t| &t.strips).filter(ours).collect();
+        video.sort_by_key(|s| s.start);
+        let mut out: Vec<(u32, Vec<&Arc<Strip>>)> = Vec::new();
+        for s in video {
+            // The same pictures again: that is another time.
+            let r = s.used();
+            let again = |o: &&Arc<Strip>| {
+                let u = o.used();
+                o.source == s.source && r.end.min(u.end) - r.start.max(u.start) > 0.5
+            };
+            match out.last_mut().filter(|t| !t.1.iter().any(again)) {
+                Some(t) => t.1.push(s),
+                None => out.push((s.start, vec![s])),
+            }
+        }
+        for s in self.audio.iter().flat_map(|t| &t.strips).filter(ours) {
+            let tied = |t: &(u32, Vec<&Arc<Strip>>)| s.link.is_some() && t.1.iter().any(|o| o.link == s.link);
+            let i = out.iter().position(tied).or_else(|| out.iter().rposition(|t| t.0 <= s.start)).unwrap_or(0);
+            out.get_mut(i).into_iter().for_each(|t| t.1.push(s));
+        }
+        out.into_iter().map(|t| t.1.iter().map(|s| s.id).collect()).collect()
+    }
+
+    /// Puts what a scene was broken up into back in one strip, where the first
+    /// clip of it is. What was changed about its timing is gone. If the film
+    /// shows the scene more than once, only that with one of these clips.
+    pub fn put_together(&mut self, p: &Project, scene: &Arc<Linked>, ids: &[u64]) -> Vec<u64> {
+        let with = self.linked(ids);
+        let mut made = Vec::new();
+        for all in self.times(scene.id).into_iter().rev().filter(|t| t.iter().any(|id| with.contains(id))) {
+            let first = all.iter().filter_map(|id| self.find(*id)).filter(|(at, _)| at.video);
+            let first = first.min_by_key(|(at, i)| (self.track(*at).strips[*i].start, at.track));
+            let Some((at, i)) = first.filter(|_| all.iter().all(|i| self.is_free(*i))) else { continue };
+            let start = self.track(at).strips[i].start;
+            let source = Source::Linked(scene.clone());
+            let looks = self.looks_for(&source);
+            self.remove(&all, true);
+            let strip = Strip { start, looks, ..Strip::all_of(p, &source) };
+            made.push(strip.id);
+            self.place(vec![(at, strip)], true);
+        }
+        if !self.strips().any(|(_, s)| Self::is_part_of(s, scene.id)) {
+            self.apart.retain(|a| a.scene.id != scene.id);
+        }
+        made
     }
 
     /// What is new in a scene since it was broken up.
@@ -422,7 +574,8 @@ impl Cut {
     }
 
     /// Puts what is new in a scene where it is there: after the clip that comes
-    /// before it. The rest makes room. Returns the new strips.
+    /// before it. The rest makes room. What belongs on a locked track stays new.
+    /// Returns the new strips.
     pub fn add_new_parts(&mut self, p: &Project, scene: &Arc<Linked>) -> Vec<u64> {
         let new = self.new_parts(scene);
         let pieces = scene.extent().pieces;
@@ -443,11 +596,11 @@ impl Cut {
                 continue;
             }
             let part = Source::Part(Arc::new(Part::new(scene.clone(), w.clone())));
-            let strip = Strip { start, ..Strip::all_of(p, &part) };
+            let strip = Strip { start, looks: self.looks_for(&part), ..Strip::all_of(p, &part) };
             made.push(strip.id);
             self.place(vec![(at, strip)], true);
+            self.know(scene, [w.clone()]);
         }
-        self.know(scene, new);
         made
     }
 }
@@ -663,8 +816,28 @@ mod tests {
         assert!(p.film().new_parts(&l).is_empty());
         // And all of it in one again.
         let q = p.clone();
-        p.film_mut().put_together(&q, &l).unwrap();
+        let first = p.film().video[0].strips[0].id;
+        assert_eq!(p.film_mut().put_together(&q, &l, &[first]).len(), 1);
         assert_eq!((lengths(&p), p.film().apart.len()), (vec![(0, 9)], 0));
+    }
+
+    #[test]
+    fn what_is_new_waits_until_its_track_is_open() {
+        let dir = Folder::new("locked");
+        let path = dir.at("a.anima");
+        let mut s = scene(3, 4);
+        save(&s, &path);
+        let l = Arc::new(Linked::open(&path).unwrap());
+        let mut p = broken(&l);
+        s.shots.insert(1, shot("new", 9, 2));
+        change(&s, &path, &mut p);
+        let q = p.clone();
+        let c = p.film_mut();
+        c.video[0].locked = true;
+        assert!(c.add_new_parts(&q, &l).is_empty() && c.new_parts(&l).len() == 1);
+        c.video[0].locked = false;
+        assert_eq!((c.add_new_parts(&q, &l).len(), c.new_parts(&l).len()), (1, 0));
+        assert_eq!((names(&p)[1].as_str(), lengths(&p)), ("a · new", vec![(0, 3), (3, 2), (5, 4)]));
     }
 
     #[test]
@@ -748,5 +921,98 @@ mod tests {
         let cut = p.film();
         let link = |i: usize| (cut.video[0].strips[i].link, cut.audio[0].strips[i].link);
         assert!(link(0).0 == link(0).1 && link(1).0 == link(1).1 && link(0) != link(1) && link(0).0.is_some());
+    }
+
+    fn title(text: &str) -> Source {
+        Source::Title(Arc::new(Title { text: text.into(), ..Title::default() }))
+    }
+
+    #[test]
+    fn a_title_that_was_corrected_is_the_same_clip() {
+        let dir = Folder::new("typo");
+        let path = dir.at("a.anima");
+        let mut s = scene(3, 4);
+        s.film_mut().video[0].strips.push(Arc::new(Strip::new(title("Teh end"), 7, 5)));
+        save(&s, &path);
+        let l = Arc::new(Linked::open(&path).unwrap());
+        let mut p = broken(&l);
+        let old = (*s.film().video[0].strips[2]).clone();
+        s.film_mut().video[0].strips[2] = Arc::new(Strip { source: title("The end"), len: 6, ..old });
+        assert!(change(&s, &path, &mut p));
+        assert_eq!((p.film().len(), p.film().new_parts(&l).len()), (13, 0));
+        assert_eq!((names(&p), px(&p, 8)), (names(&broken(&l)), px(&s, 8)));
+        assert!(!p.film().draft(&p, &l).is_news() && !p.follow_shots());
+    }
+
+    #[test]
+    fn cuts_that_change_nothing_are_not_seen() {
+        let dir = Folder::new("razor");
+        let path = dir.at("a.anima");
+        let mut s = scene(6, 4);
+        save(&s, &path);
+        let l = Arc::new(Linked::open(&path).unwrap());
+        let mut p = broken(&l);
+        let before = names(&p);
+        s.film_mut();
+        let first = s.film().video[0].strips[0].id;
+        s.film_mut().split_at(Some(&[first]), 2);
+        change(&s, &path, &mut p);
+        assert_eq!((names(&p), p.film().new_parts(&l).len()), (before, 0));
+    }
+
+    #[test]
+    fn pieces_are_found_again_when_others_go() {
+        let dir = Folder::new("others");
+        let path = dir.at("a.anima");
+        // The first shot, the second one, and the rest of the first.
+        let mut s = scene(6, 4);
+        s.film_mut();
+        let first = s.film().video[0].strips[0].id;
+        let rest = s.film_mut().split_at(Some(&[first]), 2)[0];
+        s.film_mut().shift(&[rest], 8, (0, 0), true);
+        save(&s, &path);
+        let mut p = broken(&Arc::new(Linked::open(&path).unwrap()));
+        let before = px(&p, 6);
+        s.film_mut().remove(&[first], true);
+        change(&s, &path, &mut p);
+        assert!(p.film().video[0].strips[2].start == 6 && px(&p, 6) == before);
+        // Of two shots with the same name, one is taken out: nothing changes.
+        let path = dir.at("b.anima");
+        let mut s = Project::new("s", W, H, 24.0);
+        s.shots = vec![shot("x", 0, 3), shot("x", 10, 5), shot("y", 20, 2)];
+        save(&s, &path);
+        let mut p = broken(&Arc::new(Linked::open(&path).unwrap()));
+        let before: Vec<_> = (0..10).map(|i| px(&p, i)).collect();
+        s.film_mut();
+        let one = s.film().video[0].strips[0].id;
+        s.film_mut().remove(&[one], true);
+        change(&s, &path, &mut p);
+        assert_eq!((0..10).map(|i| px(&p, i)).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn only_the_clips_of_one_time_are_put_together() {
+        let dir = Folder::new("times");
+        let path = dir.at("a.anima");
+        save(&scene(3, 4), &path);
+        let l = Arc::new(Linked::open(&path).unwrap());
+        let mut p = film(&[&l, &l]);
+        let ids: Vec<u64> = p.film().strips().map(|s| s.1.id).collect();
+        p.film_mut().break_up(&ids, 24.0);
+        let all: Vec<_> = (0..14).map(|i| px(&p, i)).collect();
+        let q = p.clone();
+        let last = p.film().video[0].strips[3].id;
+        assert_eq!(p.film_mut().put_together(&q, &l, &[last]).len(), 1);
+        let lens = |p: &Project| p.film().video[0].strips.iter().map(|s| s.len).collect::<Vec<_>>();
+        assert_eq!((lens(&p), p.film().apart.len()), (vec![3, 4, 7], 1));
+        assert_eq!((0..14).map(|i| px(&p, i)).collect::<Vec<_>>(), all);
+        let first = p.film().video[0].strips[0].id;
+        p.film_mut().put_together(&q, &l, &[first]);
+        assert_eq!((lens(&p), p.film().apart.len()), (vec![7, 7], 0));
+        // Both at once.
+        let mut p = q.clone();
+        let ids: Vec<u64> = p.film().strips().map(|s| s.1.id).collect();
+        assert_eq!(p.film_mut().put_together(&q, &l, &ids).len(), 2);
+        assert_eq!((lens(&p), p.film().apart.len()), (vec![7, 7], 0));
     }
 }
