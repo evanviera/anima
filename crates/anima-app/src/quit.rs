@@ -11,14 +11,17 @@ static UNSAVED: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicBool = AtomicBool::new(false);
 static WINDOW: OnceLock<egui::Context> = OnceLock::new();
 
-/// Tells the system whether there is something to ask about.
+/// Tells the system whether there is something to ask about. Only the app with
+/// the window has a say in this: tests run others beside each other.
 pub fn unsaved(is: bool) {
-    UNSAVED.store(is, Relaxed);
+    if WINDOW.get().is_some() {
+        UNSAVED.store(is, Relaxed);
+    }
 }
 
 /// Whether the system wanted to quit and was told to wait.
 pub fn asked() -> bool {
-    ASKED.swap(false, Relaxed)
+    WINDOW.get().is_some() && ASKED.swap(false, Relaxed)
 }
 
 type Method = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
@@ -79,10 +82,14 @@ mod tests {
             let answer: usize = msg_send![delegate, applicationShouldTerminate: nobody];
             answer
         };
-        assert_eq!((ask(), asked()), (1, false));
-        unsaved(true);
-        assert_eq!((ask(), asked(), asked()), (0, true, false));
+        let asked_once = || ASKED.swap(false, Relaxed);
+        assert_eq!((ask(), asked_once()), (1, false));
+        UNSAVED.store(true, Relaxed);
+        assert_eq!((ask(), asked_once(), asked_once()), (0, true, false));
+        // There is no window here, so apps in other tests change nothing.
         unsaved(false);
-        assert_eq!((ask(), asked()), (1, false));
+        assert_eq!((ask(), asked(), asked_once()), (0, false, true));
+        UNSAVED.store(false, Relaxed);
+        assert_eq!((ask(), asked_once()), (1, false));
     }
 }
