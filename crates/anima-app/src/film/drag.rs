@@ -1013,7 +1013,8 @@ fn menu(app: &mut App, ui: &mut Ui) {
         Source::Part(_) => item(app, ui, Do::Together),
         _ => {}
     }
-    if s.source.scene().is_some() {
+    let own = shot_of(&s).and_then(|id| app.project.shot_by_id(id)).is_some_and(|s| app.project.home_of(s).is_some());
+    if s.source.scene().is_some() || own {
         item(app, ui, Do::Tell);
     }
     if at.video {

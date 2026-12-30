@@ -194,6 +194,8 @@ pub struct Film {
     pub inspector: inspector::State,
     /// What films have sent to this project.
     pub inbox: letters::Inbox,
+    /// The new shots of the letter that is being read.
+    pub unpacked: Option<letters::Unpacked>,
     /// The note that is being written.
     pub writing: Option<notes::Writing>,
     pub notes: notes::View,
@@ -230,6 +232,7 @@ impl Default for Film {
             watch: Default::default(),
             inspector: Default::default(),
             inbox: Default::default(),
+            unpacked: None,
             writing: None,
             notes: Default::default(),
             talks: Default::default(),

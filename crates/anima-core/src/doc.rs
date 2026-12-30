@@ -535,6 +535,9 @@ pub struct Shot {
     pub look: Option<u64>,
     /// What there is to draw along. It is never part of the picture.
     pub guide: Option<Guide>,
+    /// Id of the scene that it was drawn for, in a film that is linked to it.
+    /// See [`crate::film::parcel`].
+    pub home: Option<u64>,
 }
 
 impl Shot {
@@ -550,6 +553,7 @@ impl Shot {
             camera: Camera::default(),
             look: None,
             guide: None,
+            home: None,
         }
     }
 
@@ -985,6 +989,7 @@ impl Shot {
             camera,
             look: self.look,
             guide: self.guide,
+            home: self.home,
         };
         tail.last_for(len - frame);
         Some(tail)

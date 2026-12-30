@@ -1,5 +1,23 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
+**New shots for a scene, made in the film.** If the film needs a shot that no scene has, make it right there and send it to the scene.
+
+- *Film › New empty shot here* (`Ctrl+Shift+N`) next to a scene, or in the middle of one, makes a shot for that scene, with a number that fits between those around it. Double-click it to draw. *Belongs to* on the right says which scene gets it, or that it stays a shot of the film.
+- *File › Send to the scenes…* sends it along with your cut and your notes. An empty shot can be sent too, to say that one is needed there.
+- Whoever draws the scene sees what the new shots look like. *Take it* adds them to the scene, where they belong. Nothing that is drawn there is changed.
+- Once the scene is saved, your clip shows the shot as it is there and follows what is drawn on it from then on. What you drew stays in your project as a copy.
+- Scenes with another size or frame rate get the shots made to fit.
+
+**Better with scenes that are broken up**
+
+- A scene that is still one clip in the film is in its shots after you have sent a new cut of it. Before, the film could change once the scene had taken that cut.
+- Clips keep to the right shot in more cases: when a shot is in the scene's film several times, when two clips of it follow each other, and at other speeds.
+- A copy of a whole film folder uses its own scenes, sounds and movies now. Before, it went on using those of the folder it was copied from, as long as that was still there.
+
+Films with new shots for a scene cannot be opened by older versions, and neither can what they send. For all others nothing changes.
+
+## If you come from 0.13
+
 **Work on the shots of a scene, and send it back.** In a film that is made of many projects, a scene does not have to stay one clip any more.
 
 - *Clip › Break up into its shots* (`Ctrl+B`) makes one clip of each shot. Trim them, move them or leave some out. They go on showing what is drawn in the scene. *Put back as one clip* makes one of them again.

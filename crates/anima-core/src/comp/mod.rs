@@ -22,6 +22,7 @@ pub mod starters;
 pub mod table;
 
 pub use eval::{final_px, final_px_with, picture, stamp, Memo, Scene};
+pub(crate) use group::plain;
 pub use group::{Dial, Use};
 pub use kinds::{Family, Input, Kind, Param, Spec, Unit, What, SPECS};
 pub use nodes::hints::hints;
@@ -703,6 +704,17 @@ impl Look {
             match v {
                 Value::Number(k) => k.shift(by),
                 Value::Colour(k) => k.shift(by),
+                _ => {}
+            }
+        }
+    }
+
+    /// Spreads all keys out from frame 0, or brings them together.
+    pub(crate) fn stretch_keys(&mut self, k: f64) {
+        for v in self.nodes.iter_mut().flat_map(|n| &mut n.values) {
+            match v {
+                Value::Number(n) => n.stretch(k),
+                Value::Colour(c) => c.stretch(k),
                 _ => {}
             }
         }

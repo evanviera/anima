@@ -10,13 +10,15 @@ use crate::app::App;
 use crate::dialogs::{self, Dialog, Outcome};
 use crate::files::stem;
 use crate::theme;
-use anima_core::film::{linked, Answer, Draft, Letter, Linked, Note, Which};
-use anima_core::Project;
-use egui::{Color32, RichText, Ui};
+use anima_core::export::Progress;
+use anima_core::film::{linked, parcel, Answer, Draft, Letter, Linked, Note, Which};
+use anima_core::{render, Project, Shot};
+use egui::{vec2, Color32, RichText, TextureHandle, Ui};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -235,6 +237,13 @@ impl App {
         }
     }
 
+    /// Whether one of our own shots looks different than when it was sent.
+    pub(super) fn was_drawn_on_since(&self, shot: &Shot) -> bool {
+        let sent = shot.home.and_then(|id| self.film.watch.sent.list.get(&id)?.own.as_ref());
+        let print = sent.and_then(|l| l.new.iter().find(|n| n.0 == shot.key));
+        print.is_some_and(|n| n.1 != self.project.print(shot))
+    }
+
     pub(super) fn tell_scenes(&mut self) {
         if self.path.is_none() {
             return self.toast("Save the film first. Its name tells the scenes who is writing");
@@ -256,16 +265,20 @@ impl App {
             if t.is_outdated() {
                 return Some((t.scene.clone(), None));
             }
-            let mut l = Letter { film_key: key, ..t.draft.clone().letter(&film, s.text.trim().to_owned()) };
-            l.takes = l.takes.filter(|_| s.cut);
-            l.notes.retain(|_| s.notes);
+            let l = Letter { film_key: key, ..t.draft.clone().letter(&film, s.text.trim().to_owned()) };
+            let l = l.only(s.cut, s.notes);
             (l.takes.is_some() || !l.notes.is_empty()).then(|| (t.scene.clone(), Some(l)))
         };
         let list: Vec<_> = self.talks().list.iter().filter(|t| s.to.contains(&t.scene.id)).filter_map(letter).collect();
+        let cut = |l: &(Arc<Linked>, Option<Letter>)| l.1.as_ref().is_some_and(|l| l.takes.is_some());
+        self.open_up(list.iter().filter(|l| cut(l)).map(|l| &l.0));
+        let project = self.project.clone();
         self.files.task("Sending".into(), None, move || {
             let send = |(l, letter): (Arc<Linked>, Option<Letter>)| {
                 match &letter {
-                    Some(n) => _ = n.send(&l.path).map_err(|e| format!("Could not send to “{}”: {e}", l.name))?,
+                    Some(n) => {
+                        n.send(&project, &l.path).map_err(|e| format!("Could not send to “{}”: {e}", l.name))?;
+                    }
                     None => Letter::take_back(&l.path, &film, key, None)
                         .map_err(|e| format!("Could not take back what was sent to “{}”: {e}", l.name))?,
                 }
@@ -298,6 +311,22 @@ impl App {
     }
 
     // ---- Breaking up ------------------------------------------------------------
+
+    /// Scenes that get a new cut are in their shots from then on. One clip of all
+    /// of it would show something else once they have taken it.
+    fn open_up<'a>(&mut self, scenes: impl Iterator<Item = &'a Arc<Linked>>) {
+        let mut p = (*self.project).clone();
+        let names: Vec<&str> = scenes.filter(|l| p.open_up(l)).map(|l| l.name.as_str()).collect();
+        if names.is_empty() {
+            return;
+        }
+        self.edit("Break up", |old, _| *old = p);
+        self.film.selected.clear();
+        self.toast(match names[..] {
+            [one] => format!("“{one}” is in its shots now, so that the film stays as it is when they take this"),
+            _ => format!("{} scenes are in their shots now, so that the film stays as it is", names.len()),
+        });
+    }
 
     pub(super) fn break_up(&mut self) {
         let (ids, fps) = (self.subjects(), self.project.fps);
@@ -461,6 +490,48 @@ fn collect(own: &Path, known: Vec<Got>) -> Vec<Got> {
     all
 }
 
+/// New shots that came with a letter, for somebody who reads it.
+pub struct Unpacked {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    /// What they were made to fit.
+    size: (u32, u32),
+    fps: f32,
+    progress: Arc<Progress>,
+    /// Nothing while it goes on.
+    pub got: Option<Result<New, String>>,
+}
+
+pub struct New {
+    pub shots: Arc<Project>,
+    /// Their names, how long they are, and what they look like.
+    pictures: Vec<(String, u32, TextureHandle)>,
+    /// The size and speed of the film that they are from.
+    size: (u32, u32),
+    fps: f32,
+}
+
+impl New {
+    /// Reads them and makes them fit into this project. Slow.
+    fn read(path: &Path, into: &Project, progress: &Progress, ctx: &egui::Context) -> Result<New, String> {
+        let theirs = parcel::read(path)?;
+        let shots = theirs.fitted(into, progress)?;
+        let k = 2.0 * PICTURE / into.width.max(1) as f32;
+        let size = [into.width, into.height].map(|v| ((v as f32 * k) as usize).max(1));
+        let picture = |s: &Arc<Shot>| {
+            let px = render::shot_thumbnail(&shots, s, crate::thumbs::middle(s), size[0], size[1]);
+            let px = px.iter().map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])).collect();
+            let t = ctx.load_texture("new-shot", egui::ColorImage::new(size, px), egui::TextureOptions::LINEAR);
+            (s.name.clone(), s.range().len() as u32, t)
+        };
+        let pictures = shots.shots.iter().map(picture).collect();
+        Ok(New { pictures, size: (theirs.width, theirs.height), fps: theirs.fps, shots: Arc::new(shots) })
+    }
+}
+
+/// How wide the pictures of new shots are.
+const PICTURE: f32 = 136.0;
+
 /// The dialog about a letter.
 pub struct Reading {
     path: PathBuf,
@@ -471,8 +542,39 @@ pub struct Reading {
 }
 
 impl App {
+    /// Gets new shots ready while somebody reads the letter that they came with.
+    fn unpack_letter(&mut self) {
+        let reads = if let Some(Dialog::Letter(r)) = &self.dialog { Some(&r.path) } else { None };
+        let new = |g: &&Got| Some(&g.path) == reads && g.letter.as_ref().is_ok_and(|l| !l.new.is_empty());
+        let (p, got) = (&self.project, self.film.inbox.list.iter().find(new));
+        let (size, fps) = ((p.width, p.height), p.fps);
+        let is = |u: &Unpacked, g: &Got| u.path == g.path && u.stamp == g.stamp && (u.size, u.fps) == (size, fps);
+        if got.is_some_and(|g| self.film.unpacked.as_ref().is_some_and(|u| is(u, g))) {
+            return;
+        }
+        let (progress, project) = (Arc::new(Progress::default()), self.project.clone());
+        let (path, stamp) = got.map(|g| (g.path.clone(), g.stamp)).unzip();
+        if let Some(old) = self.film.unpacked.take() {
+            old.progress.cancel.store(true, Ordering::Relaxed);
+        }
+        let (Some(path), Some(stamp)) = (path, stamp) else { return };
+        let now = Unpacked { path: path.clone(), stamp, size, fps, progress: progress.clone(), got: None };
+        self.film.unpacked = Some(now);
+        let ctx = self.files.ctx.clone();
+        self.files.background(move || {
+            let got = New::read(&path, &project, &progress, &ctx);
+            Box::new(move |app| {
+                // Nobody may be waiting for it any more.
+                if let Some(u) = app.film.unpacked.as_mut().filter(|u| Arc::ptr_eq(&u.progress, &progress)) {
+                    u.got = Some(got);
+                }
+            })
+        });
+    }
+
     /// Looks every now and then whether a film has sent something.
     pub fn watch_letters(&mut self) {
+        self.unpack_letter();
         let Some(own) = self.path.clone() else { return };
         let (b, now) = (&self.film.inbox, Instant::now());
         if b.busy || self.player.is_some() || self.film.play.is_some() {
@@ -520,6 +622,7 @@ impl App {
             [] => None,
             [(_, l)] => {
                 let what = match (l.takes.is_some(), l.notes.len()) {
+                    (true, _) if !l.new.is_empty() => format!("has {} for this scene", count(l.new.len(), "new shot")),
                     (true, 0) => "has a new cut for this scene".to_owned(),
                     (true, _) => "has a new cut and notes for this scene".to_owned(),
                     (_, 1) => "has a note for this scene".to_owned(),
@@ -539,17 +642,26 @@ impl App {
         self.dialog = Some(Dialog::Letter(Reading { path, cut: true, notes: true, ask: None }));
     }
 
-    fn take_letter(&mut self, l: &Letter, cut: bool, notes: bool) {
+    pub(super) fn take_letter(&mut self, l: &Letter, new: Option<&Project>, cut: bool, notes: bool) {
         let (cut, notes) = (cut && l.takes.is_some(), notes && !l.notes.is_empty());
         let label = match cut {
             true => format!("Take the cut of “{}”", l.film),
             false => format!("Take the notes of “{}”", l.film),
         };
-        let lost = self.edit(&label, |p, _| p.take_letter(l, cut, notes));
+        let (lost, n) = self.edit(&label, |p, c| {
+            let (at, before) = (p.shots[c.shot].id, p.shots.len());
+            let lost = p.take_letter(l, new, cut, notes);
+            // New shots may have come before the one that is open.
+            c.shot = p.shots.iter().position(|s| s.id == at).unwrap_or(0);
+            (lost, p.shots.len() - before)
+        });
         self.film.view.fit = true;
         self.film.notes.open |= notes;
         self.prepare_film();
         self.toast(match cut {
+            true if n > 0 => {
+                format!("{} from “{}”. Save the scene, and they see that you took it", count(n, "new shot"), l.film)
+            }
             true => format!("This scene is cut as in “{}” now. Save it, and they see that you took it", l.film),
             false => format!("Save the scene, and “{}” sees that you have the notes", l.film),
         });
@@ -598,6 +710,8 @@ pub fn letter_dialog(ui: &mut Ui, r: &mut Reading, app: &App) -> Outcome {
             ui.label(l.text.trim());
         });
     }
+    // The new shots, once they are there.
+    let mut ready: Option<Arc<Project>> = None;
     let height = (ui.ctx().content_rect().height() - 360.0).max(120.0);
     egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
         ui.set_width(450.0);
@@ -606,7 +720,16 @@ pub fn letter_dialog(ui: &mut Ui, r: &mut Reading, app: &App) -> Outcome {
             ui.indent("cut", |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 l.changes().into_iter().for_each(|c| _ = ui.add(egui::Label::new(c).wrap()));
-                ui.weak("The film of this scene gets a new version. Yours stays, and no drawing is changed.");
+                if !l.new.is_empty() {
+                    ready = new_shots(ui, app, &l);
+                }
+                ui.weak(match l.new.is_empty() {
+                    true => "The film of this scene gets a new version. Yours stays, and no drawing is changed.",
+                    false => {
+                        "The film of this scene gets a new version, and yours stays. New shots are added to those of \
+                         the scene. Nothing that is drawn here is changed."
+                    }
+                });
             });
         }
         if !l.notes.is_empty() {
@@ -648,9 +771,10 @@ pub fn letter_dialog(ui: &mut Ui, r: &mut Reading, app: &App) -> Outcome {
     dialogs::button_row(ui, |ui| {
         let text = if answer.is_some_and(|a| a.taken) { "Take it again" } else { "Take it" };
         let main = egui::Button::new(RichText::new(text).color(Color32::BLACK)).fill(theme::ACCENT);
-        if ui.add_enabled(cut || notes, main).clicked() {
-            let l = l.clone();
-            out = Outcome::Do(Box::new(move |app| app.take_letter(&l, cut, notes)));
+        let waits = cut && !l.new.is_empty() && ready.is_none();
+        if ui.add_enabled((cut || notes) && !waits, main).clicked() {
+            let (l, new) = (l.clone(), ready.clone());
+            out = Outcome::Do(Box::new(move |app| app.take_letter(&l, new.as_deref(), cut, notes)));
         }
         if ui.button("Ask something…").clicked() {
             r.ask = Some(String::new());
@@ -660,6 +784,48 @@ pub fn letter_dialog(ui: &mut Ui, r: &mut Reading, app: &App) -> Outcome {
         }
     });
     out
+}
+
+/// What the new shots look like that come with a letter. Returns them once they
+/// are ready to be taken.
+fn new_shots(ui: &mut Ui, app: &App, l: &Letter) -> Option<Arc<Project>> {
+    let got = app.film.unpacked.as_ref().and_then(|u| u.got.as_ref());
+    let new = match got {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(format!("Getting {} ready", count(l.new.len(), "new shot")));
+            });
+            return None;
+        }
+        Some(Err(e)) => {
+            ui.colored_label(theme::DANGER, format!("The new shots cannot be read: {e}"));
+            return None;
+        }
+        Some(Ok(new)) => new,
+    };
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        for (name, len, picture) in &new.pictures {
+            ui.vertical(|ui| {
+                let [w, h] = picture.resolution();
+                let size = vec2(PICTURE, PICTURE * h as f32 / w.max(1) as f32);
+                ui.set_width(PICTURE);
+                ui.add(egui::Image::new((picture.id(), size)).corner_radius(3));
+                ui.add(egui::Label::new(RichText::new(format!("{name}, {len} frames")).small()).truncate());
+            });
+        }
+    });
+    ui.add_space(4.0);
+    let p = &app.project;
+    if new.size != (p.width, p.height) {
+        let ((w, h), (to_w, to_h)) = (new.size, (p.width, p.height));
+        ui.weak(format!("Drawn on {w} × {h}, and made to fit {to_w} × {to_h} here."));
+    }
+    if new.fps != p.fps {
+        ui.weak(format!("Drawn for {} pictures a second. Here are {}, so their timing was adapted.", new.fps, p.fps));
+    }
+    Some(new.shots.clone())
 }
 
 /// What is known of a scene, for the inspector.
@@ -711,7 +877,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let scene = dir.join("SC010.anima");
         let letter = Draft::default().letter("Feature", "Hello".into());
-        let path = letter.send(&scene).unwrap();
+        let path = letter.send(&Project::new("film", 8, 8, 24.0), &scene).unwrap();
         std::fs::write(dir.join("SC010 from Broken.animacut"), "{").unwrap();
         let got = collect(&scene, Vec::new());
         assert_eq!(got.iter().map(|g| g.letter.is_ok()).collect::<Vec<_>>(), [false, true]);

@@ -11,9 +11,10 @@ use anima_core::comp::Looks;
 use anima_core::film::linked::{self, same_file};
 use anima_core::film::{Linked, Source, Strip};
 use anima_core::sound::Mix;
+use anima_core::{Project, Shot};
 use egui::Ui;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -96,6 +97,9 @@ impl App {
             let (start, scenes) = (Instant::now(), project.scenes());
             let before: Vec<_> = scenes.iter().map(|l| l.loaded()).collect();
             project.refresh_scenes(own.as_deref());
+            // Whether they were drawn on since they were sent is asked for all
+            // the time, and takes long only the first time.
+            project.shots.iter().filter(|s| s.home.is_some()).for_each(|s| _ = project.print(s));
             let other = |(l, old): (&&Arc<Linked>, Option<linked::Loaded>)| {
                 let (old, new) = (old?, l.loaded()?);
                 (!Arc::ptr_eq(&old.project, &new.project)).then(|| l.name.clone())
@@ -133,25 +137,50 @@ impl App {
         if let Some(s) = &mut self.film.source {
             s.of = Weak::new();
         }
-        self.follow_scenes();
+        let taken = self.follow_scenes();
         self.film_changed();
+        self.say_what_was_taken(&taken);
         self.prepare_film();
     }
 
     /// Clips that stand for whole scenes get as long as those are now. Nobody
     /// did that here, so it is no step to undo, and nothing that has to be
-    /// saved.
-    pub fn follow_scenes(&mut self) {
+    /// saved. Returns our own shots whose clips show a scene from now on, because
+    /// that has them now.
+    pub fn follow_scenes(&mut self) -> Vec<Arc<Shot>> {
         if self.project.cuts.is_empty() || self.project.scenes().is_empty() {
-            return;
+            return Vec::new();
         }
+        let shown = |p: &Project| -> HashSet<u64> {
+            let of = |s: &Arc<Strip>| if let Source::Shot(id) = s.source { Some(id) } else { None };
+            p.cuts.iter().flat_map(|c| c.strips()).filter_map(|(_, s)| of(s)).collect()
+        };
         let (clean, mut p) = (!self.dirty(), (*self.project).clone());
-        if p.follow_shots() {
-            self.project = Arc::new(p);
-            if clean {
-                self.saved = self.project.clone();
-            }
+        if !p.follow_shots() {
+            return Vec::new();
         }
+        let (before, now) = (shown(&self.project), shown(&p));
+        let taken = p.shots.iter().filter(|s| before.contains(&s.id) && !now.contains(&s.id)).cloned().collect();
+        self.project = Arc::new(p);
+        if clean {
+            self.saved = self.project.clone();
+        }
+        taken
+    }
+
+    fn say_what_was_taken(&mut self, taken: &[Arc<Shot>]) {
+        let name = |s: &Shot| self.project.home_of(s).map_or(String::new(), |l| l.name.clone());
+        let what = match taken {
+            [] => return,
+            [one] => format!("“{}” is a shot of “{}” now", one.name, name(one)),
+            all => format!("{} of your new shots are in their scenes now", all.len()),
+        };
+        let late = taken.iter().find(|s| self.was_drawn_on_since(s)).map(|s| (&s.name, name(s)));
+        let late = late.map(|(shot, scene)| {
+            format!("You have drawn on “{shot}” after it was sent. That is only in your own copy, not in “{scene}”")
+        });
+        self.toast(what);
+        late.into_iter().for_each(|l| self.toast(l));
     }
 
     /// What is heard of a scene, once it was read.
@@ -219,8 +248,12 @@ impl App {
         });
     }
 
-    /// A new clip of all there is of a source.
+    /// A new clip of all there is of a source. A shot that its scene has taken
+    /// is shown as it is there.
     pub fn clip_of(&self, s: &Source) -> Strip {
+        let shot = if let Source::Shot(id) = s { self.project.shot_by_id(*id) } else { None };
+        let given = shot.and_then(|s| self.project.given_source(s));
+        let s = given.as_ref().unwrap_or(s);
         Strip { looks: self.cut().looks_for(s), ..Strip::all_of(&self.project, s) }
     }
 

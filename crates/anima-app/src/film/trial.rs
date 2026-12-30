@@ -475,6 +475,114 @@ fn what_was_sent_can_be_taken_back() {
 }
 
 #[test]
+fn a_shot_that_is_drawn_in_the_film_gets_into_its_scene() {
+    let dir = Folder::new("new-shot");
+    let mut film = scenes(&dir, 2);
+    film.film_key = 7;
+    let mut t = Trial::new(film);
+    t.app.path = Some(dir.0.join("Feature.anima"));
+    let path = dir.0.join("SC00.anima");
+    // In the middle of a scene that is one clip: after the shot that is there.
+    t.app.go_to(30);
+    t.run(Do::NewShot);
+    assert_eq!(t.starts(), [0, 24, 48, 72, 96], "{:?}", t.says());
+    let i = t.app.project.shots.iter().position(|s| s.home.is_some()).unwrap();
+    let own = t.app.project.shots[i].clone();
+    assert_eq!(t.app.project.home_of(&own).unwrap().name, "SC00");
+    assert!(t.says().iter().any(|s| s.contains("new shot for “SC00”")), "{:?}", t.says());
+    let draw = |t: &mut Trial, color: u8| {
+        t.app.edit("Draw", |p, _| {
+            let r = anima_core::IRect::new(20, 20, 120, 90);
+            let image = anima_core::Image::from_pixels(r, &vec![[color, 60, 9, 255]; r.area()]);
+            let lines = Layer::with_instances("Lines", 0, vec![anima_core::Instance::new(Arc::new(image), 24)]);
+            p.shot_mut(i).layers = vec![Arc::new(lines)];
+        });
+        t.wait();
+    };
+    draw(&mut t, 200);
+    let sent = |app: &App| !app.talks().list[0].is_unsent();
+    assert!(!sent(&t.app));
+    t.run(Do::Tell);
+    let Some(Dialog::Tell(s)) = t.app.dialog.take() else { panic!("it asks before it sends: {:?}", t.says()) };
+    t.app.send_letters(s);
+    t.until("sending", sent);
+    // What is drawn later has to be sent again.
+    draw(&mut t, 90);
+    assert!(!sent(&t.app));
+
+    // Whoever works on the scene opens it, and looks at what there is.
+    let mut s = Trial::new(file::load(&path).unwrap());
+    s.app.path = Some(path.clone());
+    s.until("finding the letter", |app| app.letter_news().is_some());
+    assert_eq!(s.app.letter_news().unwrap(), "“Feature” has 1 new shot for this scene");
+    s.app.show_letters();
+    let new = |app: &App| Some(app.film.unpacked.as_ref()?.got.as_ref()?.as_ref().ok()?.shots.clone());
+    s.until("getting the shot", |app| new(app).is_some());
+    let new = new(&s.app);
+    let letter = Letter::read(&Letter::files(&path)[0]).unwrap();
+    s.app.dialog = None;
+    s.app.take_letter(&letter, new.as_deref(), true, true);
+    s.wait();
+    assert!(s.app.dialog.is_none() && s.app.film.unpacked.is_none(), "{:?}", s.says());
+    let keys: Vec<bool> = s.app.project.shots.iter().map(|s| s.key == own.key).collect();
+    assert_eq!((keys, s.starts()), (vec![false, false, true, false], vec![0, 24, 48, 72]));
+    file::save(&s.app.project, &path).unwrap();
+
+    // From then on the film shows that.
+    let theirs = |app: &App| {
+        let of = |s: &Arc<Strip>| matches!(&s.source, Source::Part(p) if p.which.key == own.key);
+        app.cut().video[0].strips.iter().position(of)
+    };
+    t.until("following", |app| theirs(app) == Some(2));
+    let says = t.says();
+    assert!(says.iter().any(|s| s.contains("is a shot of “SC00” now")), "{says:?}");
+    assert!(says.iter().any(|s| s.contains("only in your own copy")), "{says:?}");
+    assert_eq!((t.starts(), t.app.missing_shots().contains(&own.id)), (vec![0, 24, 48, 72, 96], false));
+    assert!(sent(&t.app) && !t.app.talks().list[0].is_news());
+    // Also if one goes back to a time when it was not.
+    t.app.run(Cmd::Undo, &t.ctx.clone());
+    t.wait();
+    assert_eq!(theirs(&t.app), Some(2));
+    // And its own copy leads there.
+    let clip = t.app.clip_of(&Source::Shot(own.id));
+    assert!(matches!(&clip.source, Source::Part(p) if p.which.key == own.key));
+}
+
+#[test]
+fn new_shots_belong_to_what_is_next_to_them() {
+    let dir = Folder::new("belongs");
+    let mut film = scenes(&dir, 2);
+    // Two shots of the film itself at the end.
+    film.shots = shots(2, 24).shots;
+    let more: Vec<_> = film.shots.iter().zip([144, 168]).map(|(s, at)| Arc::new(Strip::of_shot(s, at))).collect();
+    film.film_mut().video[0].strips.extend(more);
+    let mut t = Trial::new(film);
+    let home = |t: &mut Trial, at: u32| {
+        t.app.film.gap = None;
+        t.app.go_to(at);
+        t.run(Do::NewShot);
+        let id = t.app.film.selected[0];
+        let Source::Shot(shot) = t.app.cut().strip(id).unwrap().source else { panic!("it is a shot") };
+        let p = &t.app.project;
+        let name = p.home_of(p.shot_by_id(shot).unwrap()).map(|l| l.name.clone());
+        (t.app.cut().strip(id).unwrap().start, name, shot)
+    };
+    // At the end of the second scene that stays one clip.
+    let (at, name, shot) = home(&mut t, 140);
+    assert_eq!((at, name.as_deref(), t.starts().len()), (144, Some("SC01"), 5));
+    let (at, name, _) = home(&mut t, 200);
+    assert_eq!((at, name), (216, None), "after a shot of the film");
+    // Anybody can say something else.
+    let scenes = t.app.project.scenes().into_iter().cloned().collect::<Vec<_>>();
+    t.app.set_home(&[shot], Some(&scenes[0]));
+    t.wait();
+    let belongs = |t: &Trial| t.app.project.shot_by_id(shot).unwrap().home;
+    assert_eq!(belongs(&t), Some(scenes[0].id));
+    t.app.set_home(&[shot], None);
+    assert_eq!((belongs(&t), t.app.talks().list.iter().any(|t| t.is_news())), (None, false));
+}
+
+#[test]
 fn a_film_is_not_saved_over_its_scenes() {
     let dir = Folder::new("over");
     let mut t = Trial::new(scenes(&dir, 1));

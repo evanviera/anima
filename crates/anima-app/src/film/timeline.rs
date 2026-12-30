@@ -737,6 +737,10 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<S
         }
         if r.width() > 60.0 {
             let small = Color32::from_rgb(244, 208, 140);
+            let shot = if let Source::Shot(id) = &s.source { project.shot_by_id(*id) } else { None };
+            if let Some(l) = shot.and_then(|s| project.home_of(s)) {
+                say(&format!("new for {}", l.name), small);
+            }
             match s.speed {
                 0.0 => say("still", small),
                 v if v != 1.0 => {

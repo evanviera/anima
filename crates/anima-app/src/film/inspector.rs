@@ -10,7 +10,7 @@ use crate::keyrows::diamond;
 use crate::theme::{self, Icon};
 use anima_core::camera::{untouched, Pose};
 use anima_core::comp::Looks;
-use anima_core::film::{fonts, Align, Source, Strip, Title};
+use anima_core::film::{fonts, Align, Linked, Source, Strip, Title};
 use anima_core::keyed::Keyed;
 use anima_core::sound::Sound;
 use anima_core::BlendMode;
@@ -251,6 +251,11 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
         });
     }
 
+    let own = |s: &Arc<Strip>| if let Source::Shot(id) = s.source { Some(id) } else { None };
+    if let Some(shots) = list.iter().map(own).collect::<Option<Vec<u64>>>() {
+        belongs(app, ui, &shots);
+    }
+
     if let (true, Source::Title(t)) = (one, &s.source) {
         title(app, ui, &s, t);
     }
@@ -381,6 +386,47 @@ fn clips(app: &mut App, ui: &mut Ui, list: &[Arc<Strip>]) {
             });
         }
         keyed_percent(app, ui, "Volume", 7, 2.0_f32.min(Sound::MAX_VOLUME), &s, |s| &mut s.volume);
+    }
+}
+
+/// For which scene our own shots were drawn.
+fn belongs(app: &mut App, ui: &mut Ui, shots: &[u64]) {
+    let p = app.project.clone();
+    let mut scenes = p.scenes();
+    if scenes.is_empty() {
+        return;
+    }
+    scenes.sort_by_cached_key(|l| anima_core::export::natural_key(&l.name));
+    let homes: Vec<Option<&Arc<Linked>>> =
+        shots.iter().filter_map(|id| p.shot_by_id(*id)).map(|s| p.home_of(s)).collect();
+    let id = |l: &Option<&Arc<Linked>>| l.map(|l| l.id);
+    let same = homes.windows(2).all(|w| id(&w[0]) == id(&w[1]));
+    let now = homes.first().copied().flatten();
+    let name = |l: Option<&Arc<Linked>>| l.map_or("This film", |l| &l.name).to_owned();
+    let mut new = None;
+    row(ui, "Belongs to", |ui| {
+        let text = if same { name(now) } else { "Several".into() };
+        let combo = egui::ComboBox::from_id_salt("belongs").selected_text(text).width(150.0);
+        combo.show_ui(ui, |ui| {
+            for l in [None].into_iter().chain(scenes.into_iter().map(Some)) {
+                let tip = match l {
+                    Some(l) => format!("It is sent to “{}” with the cut, and becomes one of its shots", l.name),
+                    None => "It stays here, and no scene gets it".into(),
+                };
+                let on = same && id(&l) == id(&now);
+                if ui.selectable_label(on, name(l)).on_hover_text(tip).clicked() && !on {
+                    new = Some(l);
+                }
+            }
+        });
+    });
+    if let Some(home) = new {
+        app.set_home(shots, home.map(|l| &**l));
+    }
+    let Some(l) = now.filter(|_| same && new.is_none()) else { return };
+    super::letters::about(app, ui, l);
+    if ui.button("Send…").on_hover_text(Cmd::Film(Do::Tell).tip(ui.ctx())).clicked() {
+        app.run(Cmd::Film(Do::Tell), ui.ctx());
     }
 }
 

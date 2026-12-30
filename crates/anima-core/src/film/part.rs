@@ -235,10 +235,6 @@ impl Strip {
         (now != p.which || now.name != p.which.name).then_some(now)
     }
 
-    pub(super) fn is_renamed(&self) -> bool {
-        self.new_name().is_some()
-    }
-
     /// It was trimmed, but now the scene has it the same way.
     pub(super) fn agrees(&self, p: &Project) -> bool {
         let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
@@ -395,37 +391,75 @@ impl Cut {
         struct Use {
             id: u64,
             part: Arc<Part>,
-            /// Frames of its shot.
+            /// Frames of its shot that are seen in it.
+            own: Range<f64>,
+            /// The same with the clips that go on from it or that it goes on from.
             used: Range<f64>,
+            speed: f64,
             whole: bool,
         }
         let mut all: Vec<Use> = Vec::new();
-        for (_, s) in self.strips() {
+        // Those that go on as if nobody had cut them in two are one for the scene.
+        let mut runs: Vec<usize> = Vec::new();
+        let mut last: Option<(Place, &Arc<Strip>)> = None;
+        for (at, s) in self.strips() {
             let Source::Part(o) = &s.source else { continue };
+            let goes_on = last.is_some_and(|(place, l)| {
+                let same =
+                    matches!(&l.source, Source::Part(b) if b.scene.id == o.scene.id && b.which.key == o.which.key);
+                let on = place == at && l.end() == s.start && l.speed == s.speed && s.speed != 0.0;
+                same && on && (l.position(l.len as f64) - s.from).abs() < 1e-3
+            });
+            last = Some((at, s));
             let (r, rate) = (s.used(), o.scene.extent().rate(p.fps));
-            all.push(Use { id: s.id, part: o.clone(), used: r.start * rate..r.end * rate, whole: s.whole });
+            let own = r.start * rate..r.end * rate;
+            let mut used = own.clone();
+            let run = if goes_on { runs[runs.len() - 1] } else { all.len() };
+            if goes_on {
+                used = all[run].used.start.min(used.start)..all[run].used.end.max(used.end);
+                all[run..].iter_mut().for_each(|u| u.used = used.clone());
+            }
+            runs.push(run);
+            all.push(Use { id: s.id, part: o.clone(), own, used, speed: s.speed, whole: s.whole });
         }
         let mut uses: HashMap<(u64, u64), u32> = HashMap::new();
         all.iter().for_each(|u| *uses.entry((u.part.scene.id, u.part.which.key)).or_default() += 1);
-        for u in &all {
+        let mut found: Vec<Option<Which>> = vec![None; all.len()];
+        for (i, u) in all.iter().enumerate() {
             let (which, scene) = (&u.part.which, &u.part.scene);
             let pieces = scene.extent().pieces;
             let same: Vec<&Piece> = pieces.iter().filter(|p| p.which.key == which.key).collect();
-            if same.is_empty() || same.len() == 1 && uses[&(scene.id, which.key)] == 1 {
+            let only = same.len() == 1 && uses[&(scene.id, which.key)] == 1;
+            if same.is_empty() || only && same[0].which == *which {
                 continue;
             }
             let shared = |p: &Piece, r: &Range<f64>| {
                 let (a, b) = (p.from, p.from + p.len as f64 * p.speed);
                 r.end.min(a.max(b)) - r.start.max(a.min(b))
             };
-            let has = |p: &Piece| shared(p, &u.used) > 0.5;
-            if u.whole && same.iter().any(|p| p.which == *which && has(p)) {
+            // In slow motion a clip may have less than one frame.
+            let sizes = |p: &Piece| [(p.len as f64 * p.speed).abs(), u.used.end - u.used.start];
+            let has = |p: &Piece| sizes(p).iter().all(|n| shared(p, &u.used) > 0.5f64.min(n * 0.6));
+            let exact = |p: &Piece| sizes(p).iter().all(|n| n - shared(p, &u.used) < 0.5f64.min(n * 0.4));
+            // It goes on being the same one if that was trimmed there. But not if
+            // another one is just what this one was.
+            let own = same.iter().find(|p| p.which == *which && has(p));
+            let moved = |own: &Piece| !exact(own) && same.iter().any(|p| exact(p) && p.speed == u.speed);
+            if u.whole && own.is_some_and(|p| !moved(p)) {
+                found[i] = Some(which.clone());
                 continue;
             }
-            // Its own one if there are several just as good.
-            let of = |p: &Piece| shared(p, &u.used) + if p.which == *which { 0.01 } else { 0.0 };
+            // If there are several just as good, one with the same frames and no
+            // more, then one that is as fast, for one that is faster leaves out
+            // drawings, and then its own one.
+            let bonus = |yes: bool, by: f64| if yes { by } else { 0.0 };
+            let of = |p: &Piece| {
+                let more = bonus(exact(p), 0.04) + bonus(p.speed == u.speed, 0.02) + bonus(p.which == *which, 0.01);
+                shared(p, &u.used) + more
+            };
             let best = same.iter().max_by(|a, b| of(a).total_cmp(&of(b))).filter(|p| has(p));
             if let Some(best) = best {
+                found[i] = Some(best.which.clone());
                 if best.which != *which {
                     let part = Source::Part(Arc::new(Part::new(scene.clone(), best.which.clone())));
                     self.strip_mut(u.id).into_iter().for_each(|s| s.source = part.clone());
@@ -439,6 +473,25 @@ impl Cut {
                 o.id != u.id && o.part.scene.id == scene.id && same.iter().any(own)
             };
             if u.whole && all.iter().any(taken) {
+                self.strip_mut(u.id).into_iter().for_each(|s| s.whole = false);
+            }
+        }
+        // Those that were apart are one there now, because nothing is between them
+        // any more. Each of them is only a part of that.
+        for (i, u) in all.iter().enumerate().filter(|(_, u)| u.whole) {
+            let Some(which) = &found[i] else { continue };
+            let pieces = u.part.scene.extent().pieces;
+            let Some(p) = pieces.iter().find(|p| p.which == *which) else { continue };
+            let (a, b) = (p.from, p.from + p.len as f64 * p.speed);
+            let (low, high) = (a.min(b), a.max(b));
+            if u.own.start < low + 0.5 && u.own.end > high - 0.5 {
+                continue;
+            }
+            let ours = |(k, o): &(usize, &Use)| o.part.scene.id == u.part.scene.id && found[*k] == found[i];
+            let mut used: Vec<&Range<f64>> = all.iter().enumerate().filter(ours).map(|(_, o)| &o.own).collect();
+            used.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let end = used.iter().fold(low, |end, r| if r.start < end + 0.5 { end.max(r.end) } else { end });
+            if end > high - 0.5 {
                 self.strip_mut(u.id).into_iter().for_each(|s| s.whole = false);
             }
         }
@@ -616,8 +669,9 @@ pub(super) fn parts_of(s: &Strip, scene: &Arc<Linked>, fps: f32) -> Vec<(usize, 
     let edges = pieces.iter().skip(1).map(|p| p.at as f64 / rate);
     let mut cuts: Vec<u32> = match s.speed {
         0.0 => Vec::new(),
+        // The first frame that shows what is on the other side.
         v => edges
-            .map(|e| ((e - s.from) / v).round())
+            .map(|e| ((e - s.from) / v - 1e-4).ceil())
             .filter(|n| *n > 0.0 && *n < s.len as f64)
             .map(|n| n as u32)
             .collect(),
@@ -632,8 +686,9 @@ pub(super) fn parts_of(s: &Strip, scene: &Arc<Linked>, fps: f32) -> Vec<(usize, 
     }
     out.push(rest);
     let part = |mut o: Strip| {
-        let middle = o.position(o.len as f64 / 2.0) * rate;
-        let i = pieces.iter().rposition(|p| p.at as f64 <= middle).unwrap_or(0);
+        // What is seen in the middle of it.
+        let seen = o.position(((o.len - 1) / 2) as f64) * rate + if s.speed < 0.0 { -1e-3 } else { 1e-3 };
+        let i = pieces.iter().rposition(|p| p.at as f64 <= seen).unwrap_or(0);
         let p = &pieces[i];
         let used = o.used();
         let near = |a: f64, b: u32| (a * rate - b as f64).abs() < 0.6 * rate;

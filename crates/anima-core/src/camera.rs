@@ -309,6 +309,12 @@ impl Camera {
             Way::Curves(_) => {}
         }
     }
+    pub(crate) fn stretch(&mut self, k: f64) {
+        match &mut self.0 {
+            Way::Whole(v) => v.stretch(k),
+            Way::Curves(m) => m.stretch(k),
+        }
+    }
     pub fn shift(&mut self, by: i32) {
         match &mut self.0 {
             Way::Whole(v) => v.shift(by),

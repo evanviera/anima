@@ -650,7 +650,7 @@ impl Project {
 
 /// A look without anything that differs between two that do the same: ids are
 /// places in the list or names.
-fn plain(look: &Look, p: &Project, deep: usize) -> Look {
+pub(crate) fn plain(look: &Look, p: &Project, deep: usize) -> Look {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let number = |s: &dyn Fn(&mut DefaultHasher)| {
         let mut h = DefaultHasher::new();

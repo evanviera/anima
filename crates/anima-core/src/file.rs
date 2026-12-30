@@ -22,7 +22,7 @@ use crate::comp::{Backdrop, Dial, File, Kind, Look, Looks, Node, Source, Value, 
 use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::export::has_ffmpeg;
 use crate::film::{
-    self, key_of, Answer, Apart, Cut, Linked, Marker, Movie, Note, Part, Piece, Strip, Title, Track, Which,
+    self, key_of, Answer, Apart, Cut, Letter, Linked, Marker, Movie, Note, Part, Piece, Strip, Title, Track, Which,
 };
 use crate::guide::{self, Guide};
 use crate::image::{Image, Shelf, Tile};
@@ -49,7 +49,10 @@ const HEADER: u64 = 24;
 /// a look for the whole film. 10: outlines that follow a shape. 11: everything is
 /// packed better, and sounds stay where they are. 12: films that are linked to
 /// other projects. 13: scenes that were broken up, and what is sent to them.
-const VERSION: u32 = 13;
+/// 14: shots that were drawn for a scene.
+const VERSION: u32 = 14;
+/// What it is as long as there are none of those.
+const APART: u32 = 13;
 /// What it is as long as its scenes are whole.
 const WHOLE: u32 = 12;
 /// What a project is that is not linked to others. The last version of the
@@ -142,6 +145,9 @@ struct Manifest {
     /// Only if there are scenes.
     #[serde(default, skip_serializing_if = "is_default")]
     film_key: u64,
+    /// Only in the file of a letter. The shots are those that come with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    letter: Option<Letter>,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -818,6 +824,9 @@ struct ShotDto {
     look: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guide: Option<GuideDto>,
+    /// The scene that it was drawn for, by its place in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -885,7 +894,7 @@ pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
     let tmp = path.with_file_name(name);
     let file = std::fs::File::create(&tmp).map_err(FileError::from);
     let folder = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_owned));
-    let result = file.and_then(|f| write(project, f, &mut Written::default(), folder.as_deref(), true));
+    let result = file.and_then(|f| write(project, None, f, &mut Written::default(), folder.as_deref(), true));
     let result = result.and_then(|_| Ok(std::fs::rename(&tmp, path)?));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -926,14 +935,14 @@ impl Journal {
         // More than half of it may be old, but not of a big file.
         let tidy = w.end < w.used * 2 + (64 << 20);
         let result = match file.ok().filter(same).filter(|_| tidy) {
-            Some(f) => write(project, f, w, None, false),
+            Some(f) => write(project, None, f, w, None, false),
             None => {
                 *w = Written::default();
                 let mut tmp = self.path.clone().into_os_string();
                 tmp.push(".tmp");
                 let all = std::fs::File::create(&tmp)
                     .map_err(FileError::from)
-                    .and_then(|f| write(project, f, w, None, false));
+                    .and_then(|f| write(project, None, f, w, None, false));
                 all.and_then(|_| Ok(std::fs::rename(&tmp, &self.path)?)).inspect_err(|_| {
                     let _ = std::fs::remove_file(&tmp);
                 })
@@ -971,6 +980,7 @@ fn hash(bytes: &[u8]) -> u64 {
 /// that the project. It takes longer the first time if it is to be `small`.
 fn write(
     project: &Project,
+    letter: Option<&Letter>,
     file: std::fs::File,
     w: &mut Written,
     folder: Option<&Path>,
@@ -1020,6 +1030,7 @@ fn write(
                 let Guide { kind, eye, tilt, one, two, third, corner, spacing } = g.sane();
                 GuideDto { kind, eye, tilt, one, two, third, corner, spacing }
             }),
+            home: project.home_of(s).map(|l| files.scene(l)),
             layers: s
                 .layers
                 .iter()
@@ -1161,7 +1172,8 @@ fn write(
         !c.apart.is_empty() || c.looks != Looks::All || strips.any(new)
     };
     let version = match () {
-        _ if cuts.iter().any(apart) || !notes.is_empty() || !project.answers.is_empty() => VERSION,
+        _ if shots.iter().any(|s| s.home.is_some()) => VERSION,
+        _ if cuts.iter().any(apart) || !notes.is_empty() || !project.answers.is_empty() => APART,
         _ if !scenes.is_empty() => WHOLE,
         _ => UNLINKED,
     };
@@ -1195,6 +1207,7 @@ fn write(
         notes,
         answers: project.answers.clone(),
         film_key: if project.scenes().is_empty() { 0 } else { project.film_key },
+        letter: letter.cloned(),
     };
     let json = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
     let packed = zstd::bulk::compress(&json, 3)?;
@@ -1229,6 +1242,30 @@ pub fn open(path: &Path, folder: Option<&Path>) -> Result<Project, FileError> {
     parse(Data::Shelf(Arc::new(Shelf::open(path)?)), folder)
 }
 
+/// Writes a letter with the shots that come with it, which are all there is in
+/// `parcel`.
+pub(crate) fn save_letter(parcel: &Project, letter: &Letter, path: &Path) -> Result<(), FileError> {
+    write(parcel, Some(letter), std::fs::File::create(path)?, &mut Written::default(), None, true)
+}
+
+/// Reads a letter from such a file, without its shots, which takes no time. None
+/// if it is another kind of file.
+pub(crate) fn read_letter(path: &Path) -> Option<Result<Letter, FileError>> {
+    let data = Data::Shelf(Arc::new(Shelf::open(path).ok()?));
+    if data.get(0, HEADER).ok()?[..8] != *MAGIC {
+        return None;
+    }
+    Some(contents(&data).and_then(|m| m.0.letter.ok_or_else(|| damaged("there is no letter in it"))))
+}
+
+/// The same with its shots.
+pub(crate) fn load_letter(path: &Path) -> Result<(Letter, Project), FileError> {
+    let bytes = std::fs::read(path)?;
+    let data = Data::Memory(&bytes);
+    let letter = contents(&data)?.0.letter.ok_or_else(|| damaged("there is no letter in it"))?;
+    Ok((letter, parse(data, path.parent())?))
+}
+
 /// What a project is read from.
 enum Data<'a> {
     Memory(&'a [u8]),
@@ -1260,11 +1297,12 @@ impl Data<'_> {
 }
 
 /// Where a file is that was at `path` when the project was saved in the folder
-/// `then`. If it is not there any more, it may have moved together with the
-/// project, or it is right beside it.
+/// `then`. If the project is somewhere else now and the file has come along, it
+/// is that one: a copy of a whole film has nothing to do with the other. If it
+/// is not where it was, it may be right beside the project.
 fn find(path: &str, then: Option<&str>, now: Option<&Path>) -> PathBuf {
     let old = PathBuf::from(path);
-    let Some(now) = now.filter(|_| !old.is_file()) else { return old };
+    let Some(now) = now else { return old };
     // The path may be one of another system.
     let parts = |p: &str| -> Vec<String> { p.split(['/', '\\']).map(str::to_owned).collect() };
     let all = parts(path);
@@ -1276,7 +1314,7 @@ fn find(path: &str, then: Option<&str>, now: Option<&Path>) -> PathBuf {
         let base = now.ancestors().nth(then.len() - common).filter(|_| common > 1)?;
         Some(base.join(all[common..].iter().collect::<PathBuf>()))
     });
-    moved.into_iter().chain([now.join(name)]).find(|p| p.is_file()).unwrap_or(old)
+    moved.into_iter().chain([old.clone(), now.join(name)]).find(|p| p.is_file()).unwrap_or(old)
 }
 
 /// None if it is damaged or longer than `most`.
@@ -1286,8 +1324,8 @@ fn inflate(packed: &[u8], most: u64) -> Option<Vec<u8>> {
     (out.len() as u64 <= most).then_some(out)
 }
 
-/// `folder` is where files are looked for that are not where they were.
-fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
+/// What there is in a file, and whether it is packed the new way.
+fn contents(data: &Data) -> Result<(Manifest, bool), FileError> {
     let head = data.get(0, HEADER).map_err(|e| if let FileError::Io(_) = e { e } else { FileError::NotAProject })?;
     if &head[..8] != MAGIC {
         return Err(FileError::NotAProject);
@@ -1306,6 +1344,12 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
     } else {
         serde_json::from_slice(&json).map_err(damaged)?
     };
+    Ok((m, small))
+}
+
+/// `folder` is where files are looked for that are not where they were.
+fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
+    let (m, small) = contents(&data)?;
     if !(1..=Project::MAX_SIZE).contains(&m.width) || !(1..=Project::MAX_SIZE).contains(&m.height) {
         return Err(damaged("bad canvas size"));
     }
@@ -1377,6 +1421,7 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
     (project.looks, project.node_groups) = (looks, node_groups);
     project.film_look = m.film_look.and_then(|i| project.looks.get(i as usize)).map(|l| l.id);
     let mut shots = Vec::new();
+    let homes: Vec<Option<u32>> = m.shots.iter().map(|s| s.home).collect();
     let mut keys = HashSet::new();
     for s in m.shots {
         let mut shot = Shot::new(s.name);
@@ -1476,7 +1521,12 @@ fn parse(data: Data, folder: Option<&Path>) -> Result<Project, FileError> {
         let extent = film::Extent { size, fps, range: from..d.to.clamp(from + 1, MAX_FRAME), len, pieces };
         Arc::new(Linked::new(d.name, find(&d.path), extent))
     };
-    let scenes = m.scenes.into_iter().map(scene).collect();
+    let scenes: Vec<Arc<Linked>> = m.scenes.into_iter().map(scene).collect();
+    for (s, home) in shots.iter_mut().zip(homes) {
+        if let Some(l) = home.and_then(|i| scenes.get(i as usize)) {
+            Arc::make_mut(s).home = Some(l.id);
+        }
+    }
     let read = Read { shots: shots.iter().map(|s| s.id).collect(), clips, pictures, movies, scenes };
     project.media = m.media.into_iter().filter_map(|s| read.source(s)).collect();
     project.cuts = m.cuts.into_iter().take(MAX_TRACKS).map(|c| Arc::new(read.cut(c))).collect();
@@ -1825,6 +1875,14 @@ mod tests {
             p.sounds[0].clip.path().unwrap().to_owned()
         };
         assert_eq!(at(&path), wav);
+        // A copy of the whole folder uses its own files, a copy of only the
+        // project those that are there.
+        let copy = top.join("copy");
+        std::fs::create_dir_all(copy.join("audio")).unwrap();
+        std::fs::copy(&path, copy.join("p.anima")).unwrap();
+        assert_eq!(at(&copy.join("p.anima")), wav);
+        std::fs::copy(&wav, copy.join("audio/mix.wav")).unwrap();
+        assert_eq!(at(&copy.join("p.anima")), copy.join("audio/mix.wav"));
         // The whole folder moves, and then only the project.
         std::fs::rename(&home, &away).unwrap();
         assert_eq!(at(&away.join("p.anima")), away.join("audio/mix.wav"));
