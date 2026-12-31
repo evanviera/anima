@@ -518,7 +518,8 @@ impl Project {
         let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
         let mut out: Vec<&Arc<Linked>> = Vec::new();
         for l in film.chain(&self.media).filter_map(Source::scene) {
-            if out.iter().all(|o| o.id != l.id) {
+            // Most often it is the same as the one before.
+            if out.iter().rev().all(|o| o.id != l.id) {
                 out.push(l);
             }
         }

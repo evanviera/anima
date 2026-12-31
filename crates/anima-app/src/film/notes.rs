@@ -342,7 +342,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, r: Rect) {
     if app.film.play.is_some() {
         return;
     }
-    let (talks, frame, cut) = (app.talks(), app.film.frame, app.cut());
+    let (talks, frame, cut) = (app.talks_seen(), app.film.frame, app.cut());
     let screen = on_screen(app, r);
     let mut y = r.bottom() - 8.0;
     for f in talks.flags.iter().filter(|f| f.frame == frame) {
@@ -369,7 +369,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, r: Rect) {
 
 /// The notes of the film, for the inspector.
 pub(super) fn list(app: &mut App, ui: &mut Ui) {
-    let talks = app.talks();
+    let talks = app.talks_seen();
     let fps = app.project.fps;
     let mut open: Vec<&Flag> = talks.flags.iter().collect();
     open.sort_by_key(|f| f.frame);

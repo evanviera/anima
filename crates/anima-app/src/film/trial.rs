@@ -1518,3 +1518,27 @@ fn a_range_in_the_bin_begins_at_something_that_is_seen() {
     click(&mut t, "blue.wav");
     assert_eq!(t.app.film.bin.picked, [b, c]);
 }
+
+#[test]
+fn what_there_is_to_say_waits_until_a_drag_is_over() {
+    let dir = Folder::new("held");
+    let mut t = Trial::new(scenes(&dir, 2));
+    let ctx = t.ctx.clone();
+    t.app.run(Cmd::SelectAll, &ctx);
+    t.run(Do::BreakUp);
+    let news = |t: &Trial| t.app.talks_seen().list.iter().filter(|t| t.is_news()).count();
+    assert_eq!(news(&t), 0);
+    // The end of the last clip is moved.
+    t.app.prefs.film.snap = false;
+    let from = t.at(Place::video(0), 144.0) - vec2(2.0, 0.0);
+    t.to(from);
+    t.button(from, LEFT, true);
+    (1..=4).for_each(|i| t.to(from - vec2(i as f32 * 10.0, 0.0)));
+    assert!(t.app.cut().len() < 144);
+    assert_eq!(news(&t), 0, "nobody reads it now");
+    assert_eq!(t.app.talks().list.iter().filter(|t| t.is_news()).count(), 1, "but it is known if it has to be");
+    t.to(from - vec2(50.0, 0.0));
+    t.button(from - vec2(50.0, 0.0), LEFT, false);
+    t.wait();
+    assert_eq!(news(&t), 1);
+}

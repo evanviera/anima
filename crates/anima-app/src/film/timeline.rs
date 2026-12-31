@@ -528,7 +528,7 @@ pub fn wave_rect(r: Rect) -> Rect {
 
 fn paint_strips(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut) {
     let mut flags: HashMap<u64, Vec<u32>> = HashMap::new();
-    app.talks().flags.iter().for_each(|f| flags.entry(f.strip).or_default().push(f.frame));
+    app.talks_seen().flags.iter().for_each(|f| flags.entry(f.strip).or_default().push(f.frame));
     let selected: HashSet<u64> = app.film.selected.iter().copied().collect();
     for row in &g.rows {
         if row.top > g.rect.bottom() || row.top + row.height < g.rect.top() {

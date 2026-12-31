@@ -720,7 +720,7 @@ fn film(app: &mut App, ui: &mut Ui) {
         });
         ui.add_space(4.0);
     }
-    let talks = app.talks();
+    let talks = app.talks_seen();
     let say = |t: &&super::letters::Talk| t.is_news() || !t.new.is_empty() || t.status().is_some();
     let list: Vec<_> = talks.list.iter().filter(say).collect();
     let news = talks.list.iter().any(|t| t.is_news());

@@ -74,7 +74,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 fn sections(app: &mut App, ui: &mut Ui) {
     let search = app.film.bin.search.trim().to_lowercase();
-    let name = |app: &App, s: &Source| Strip::new(s.clone(), 0, 1).title(&app.project).to_owned();
+    let name = |app: &App, s: &Source| match s {
+        Source::Shot(id) => app.shot_of(*id).map_or(String::new(), |s| s.name.to_lowercase()),
+        _ => Strip::new(s.clone(), 0, 1).title(&app.project).to_lowercase(),
+    };
     let of = |app: &App, kind: usize| -> Vec<Source> {
         let p = &app.project;
         let all: Vec<Source> = match kind {
@@ -88,7 +91,7 @@ fn sections(app: &mut App, ui: &mut Ui) {
             3 => p.media.iter().filter(|m| matches!(m, Source::Picture(_))).cloned().collect(),
             _ => p.movies().into_iter().cloned().map(Source::Movie).collect(),
         };
-        all.into_iter().filter(|s| search.is_empty() || name(app, s).to_lowercase().contains(&search)).collect()
+        all.into_iter().filter(|s| search.is_empty() || name(app, s).contains(&search)).collect()
     };
     let lists: Vec<Vec<Source>> = (0..SECTIONS.len()).map(|k| of(app, k)).collect();
     let all: Vec<Source> = lists.concat();
