@@ -34,12 +34,14 @@ use crate::keys::Keymap;
 use crate::theme::Icon;
 use crate::{panels, prefs};
 use anima_core::comp::Looks;
+use anima_core::doc::MAX_FRAME;
 use anima_core::export::Progress;
 use anima_core::film::{linked, movie, Cut, Edge, Place, Source, Strip, Track, Use};
 use anima_core::sound::Mix;
-use anima_core::Project;
+use anima_core::{Project, Shot};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -204,12 +206,21 @@ pub struct Film {
     talks: letters::Cache,
     /// Copied clips with their tracks.
     clip: Vec<(Place, Strip)>,
-    cache: RefCell<(Weak<Project>, Arc<Cut>)>,
+    cache: RefCell<Cache>,
     /// The clip one went to draw on.
     pub drawn: Option<u64>,
     /// Files that were just dropped on the window, and when. Where that was is
     /// known only once the pointer moves again.
     drop: Option<(Vec<std::path::PathBuf>, f64)>,
+}
+
+/// What is asked for again and again as long as the project stays the same.
+#[derive(Default)]
+struct Cache {
+    of: Weak<Project>,
+    cut: Option<Arc<Cut>>,
+    /// Where each shot is in the list.
+    shots: OnceCell<HashMap<u64, usize>>,
 }
 
 impl Default for Film {
@@ -240,7 +251,7 @@ impl Default for Film {
             notes: Default::default(),
             talks: Default::default(),
             clip: Vec::new(),
-            cache: RefCell::new((Weak::new(), Arc::new(Cut::new("")))),
+            cache: Default::default(),
             drawn: None,
             drop: None,
         }
@@ -248,13 +259,31 @@ impl Default for Film {
 }
 
 impl Film {
+    /// Selects these clips and nothing else: no edge, gap or dissolve either.
+    pub fn select(&mut self, ids: Vec<u64>) {
+        self.selected = ids;
+        (self.edge, self.gap, self.joint) = (None, None, None);
+    }
+
     pub fn can_paste(&self) -> bool {
         !self.clip.is_empty()
     }
 
+    /// Copied clips show the same as those in the film after files were replaced.
+    pub fn replace_copied(&mut self, list: &[(Source, Source)]) {
+        for (_, s) in &mut self.clip {
+            if let Some((_, new)) = list.iter().find(|(old, _)| *old == s.source) {
+                s.source = new.clone();
+            }
+        }
+    }
+
     pub fn dropped(&mut self, paths: Vec<std::path::PathBuf>, now: f64) {
         if !paths.is_empty() {
-            self.drop = Some((paths, now));
+            // Those from just before may still be waiting.
+            let mut all = self.drop.take().map_or(Vec::new(), |(paths, _)| paths);
+            all.extend(paths);
+            self.drop = Some((all, now));
         }
     }
 }
@@ -268,16 +297,17 @@ pub fn timecode(frame: u32, fps: f32) -> String {
 
 /// The other way round. A number without colons counts frames.
 pub fn from_timecode(text: &str, fps: f32) -> Option<u32> {
-    let parts: Vec<u32> = text.trim().split([':', '.', ';']).map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
-    let fps = fps.round().max(1.0) as u32;
-    match parts[..] {
-        [f] => Some(f),
-        [s, f] => Some(s * fps + f),
-        [m, s, f] => Some((m * 60 + s) * fps + f),
-        [h, m, s, f] => Some(((h * 60 + m) * 60 + s) * fps + f),
-        _ => None,
-    }
-    .filter(|f| *f < 10_000_000)
+    let part = |p: &str| p.trim().parse::<u32>().ok().map(u64::from);
+    let parts: Vec<u64> = text.trim().split([':', '.', ';']).map(part).collect::<Option<_>>()?;
+    let fps = fps.round().max(1.0) as u64;
+    let (seconds, frames) = match parts[..] {
+        [f] => (0, f),
+        [s, f] => (s, f),
+        [m, s, f] => (m * 60 + s, f),
+        [h, m, s, f] => (h * 3600 + m * 60 + s, f),
+        _ => return None,
+    };
+    Some(seconds * fps + frames).filter(|f| *f <= MAX_FRAME as u64).map(|f| f as u32)
 }
 
 /// Half a second, for fades and dissolves.
@@ -304,11 +334,22 @@ fn alone(p: &Project, source: &Source, looks: Looks) -> Cut {
 impl App {
     /// The film as it is now.
     pub fn cut(&self) -> Arc<Cut> {
+        self.cached(|c| c.cut.get_or_insert_with(|| self.project.film()).clone())
+    }
+
+    /// The same as [`Project::shot_by_id`], but quick with thousands of them.
+    pub fn shot_of(&self, id: u64) -> Option<&Arc<Shot>> {
+        let all = &self.project.shots;
+        let index = || all.iter().enumerate().rev().map(|(i, s)| (s.id, i)).collect();
+        all.get(self.cached(|c| c.shots.get_or_init(index).get(&id).copied())?)
+    }
+
+    fn cached<R>(&self, f: impl FnOnce(&mut Cache) -> R) -> R {
         let mut c = self.film.cache.borrow_mut();
-        if c.0.as_ptr() != Arc::as_ptr(&self.project) {
-            *c = (Arc::downgrade(&self.project), self.project.film());
+        if c.of.as_ptr() != Arc::as_ptr(&self.project) {
+            *c = Cache { of: Arc::downgrade(&self.project), ..Cache::default() };
         }
-        c.1.clone()
+        f(&mut c)
     }
 
     /// Changes the film as one undo step. Steps with the same key merge.
@@ -353,19 +394,13 @@ impl App {
         if self.is_held(ids) {
             return;
         }
-        self.try_cut(label, key, |_, c| {
-            for id in ids {
-                if let Some(s) = c.free_mut(*id) {
-                    f(s);
-                }
-            }
-        });
+        self.try_cut(label, key, |_, c| c.change_all(ids, f));
     }
 
     /// Whether all of these are on locked tracks, and says so.
     pub fn is_held(&mut self, ids: &[u64]) -> bool {
         let cut = self.cut();
-        let held = !ids.is_empty() && !ids.iter().any(|id| cut.is_free(*id));
+        let held = !ids.is_empty() && cut.picked(ids).all(|(at, _)| cut.track(at).locked);
         if held {
             self.toast("This track is locked");
         }
@@ -379,8 +414,9 @@ impl App {
         }
         let cut = self.cut();
         let f = &mut self.film;
-        let there = |id: &u64| cut.find(*id).is_some();
         f.mixer.tidy(&cut);
+        let all: HashSet<u64> = cut.strips().map(|(_, s)| s.id).collect();
+        let there = |id: &u64| all.contains(id);
         f.selected.retain(there);
         f.edge = f.edge.filter(|e| there(&e.0));
         f.joint = f.joint.filter(|id| cut.strip(*id).is_some_and(|s| s.dissolve > 0));
@@ -390,8 +426,7 @@ impl App {
         });
         f.targets = [f.targets[0].min(cut.video.len() - 1), f.targets[1].min(cut.audio.len().max(1) - 1)];
         // What was chosen in the list on the left may be gone.
-        let p = &self.project;
-        f.bin.picked.retain(|s| !matches!(s, Source::Shot(id) if p.shot_by_id(*id).is_none()));
+        f.bin.tidy(&self.project);
         // A shot that is looked at may be gone.
         if let Some(Source::Shot(id)) = f.source.as_ref().map(|s| &s.source) {
             if self.project.shot_by_id(*id).is_none() {
@@ -528,7 +563,7 @@ impl App {
 
     /// Moves the playhead.
     pub fn go_to(&mut self, frame: u32) {
-        let frame = frame.min(9_999_999);
+        let frame = frame.min(MAX_FRAME);
         match &mut self.film.source {
             Some(s) if self.film.on_source => s.frame = frame.min(s.cut.len().max(1) - 1),
             _ => {
@@ -544,7 +579,7 @@ impl App {
         if frame != self.film.frame {
             self.film.frame = frame;
             let (cut, p) = (self.cut(), self.project.clone());
-            self.scrub(|| Mix::film(&p, &cut), frame);
+            self.scrub(|part| Mix::film_during(&p, &cut, part), frame);
         }
     }
 
@@ -578,7 +613,7 @@ impl App {
         // From the end, start over.
         if speed > 0.0 && at + 1 >= range.end {
             at = range.start;
-        } else if speed < 0.0 && at <= range.start {
+        } else if speed < 0.0 && (at <= range.start || at >= range.end) {
             at = range.end - 1;
         }
         let now = self.files.ctx.input(|i| i.time);
@@ -713,16 +748,22 @@ impl App {
     /// Puts clips one after the other from a frame on, and selects them.
     /// Returns where they end, or None if they could not be put there.
     pub fn put_strips(&mut self, label: &str, strips: Vec<Strip>, at: u32, insert: bool) -> Option<u32> {
-        let mut ends = [at; 2];
+        self.put_after(label, strips, [at; 2], insert)
+    }
+
+    /// The same, with a frame of its own for sounds, the first, and for pictures.
+    fn put_after(&mut self, label: &str, strips: Vec<Strip>, mut ends: [u32; 2], insert: bool) -> Option<u32> {
+        let mut last = 0;
         let mut list = Vec::new();
         for mut s in strips {
             let place = self.track_for(&s.source);
             let end = &mut ends[place.video as usize];
             s.start = *end;
             *end = s.end();
+            last = last.max(*end);
             list.push((place, s));
         }
-        self.put_at(label, list, insert).then_some(ends[0].max(ends[1]))
+        self.put_at(label, list, insert).then_some(last)
     }
 
     /// False if there is nothing to put there, or it is not possible.
@@ -739,19 +780,17 @@ impl App {
         }
         let ids: Vec<u64> = list.iter().map(|(_, s)| s.id).collect();
         self.edit_cut(label, 0, |_, c| c.place(list, insert));
-        self.film.selected = ids;
+        self.film.select(ids);
         if self.film.tool == Tool::Punch {
             self.film.tool = Tool::Select;
         }
-        (self.film.edge, self.film.gap, self.film.joint) = (None, None, None);
         self.prepare_film();
         true
     }
 
     /// Selects a clip with those that are linked to it.
     pub fn select_strip(&mut self, id: u64, alone: bool) {
-        self.film.selected = if alone || !self.prefs.film.linked { vec![id] } else { self.cut().linked(&[id]) };
-        (self.film.edge, self.film.gap, self.film.joint) = (None, None, None);
+        self.film.select(if alone || !self.prefs.film.linked { vec![id] } else { self.cut().linked(&[id]) });
     }
 }
 
@@ -777,15 +816,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> egui::Rect {
     app.update_source();
     app.film.monitor.begin(&ctx);
     app.film.stills.begin(&ctx);
+    if app.hide_panels || app.film.mixer.open {
+        // There are no tracks to drop anything on.
+        let files = app.film.drop.take().map(|(paths, _)| paths);
+        app.import_media(files.unwrap_or_default(), None);
+    }
     if app.hide_panels {
         // Nobody would notice where it is let go.
         app.drop_drag();
     } else {
         panels::menu_bar(app, ui);
         if app.film.mixer.open {
-            // There are no tracks to drop anything on.
-            let files = app.film.drop.take().map(|(paths, _)| paths);
-            app.import_media(files.unwrap_or_default(), None);
             mixer::show(app, ui);
         } else {
             timeline::show(app, ui);
@@ -801,17 +842,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> egui::Rect {
 
 impl App {
     /// Lets one hear a frame that the playhead was dragged to.
-    fn scrub(&mut self, mix: impl FnOnce() -> Mix, frame: u32) {
+    fn scrub(&mut self, mix: impl FnOnce(Range<f64>) -> Mix, frame: u32) {
         if !self.prefs.scrub_sound || self.film.play.is_some() {
-            return;
-        }
-        let mix = mix();
-        if mix.is_empty() {
             return;
         }
         let fps = self.project.fps.max(1.0) as f64;
         let from = frame as f64 / fps;
-        self.speaker.play(mix, from, from..from + (1.0 / fps).max(0.07), false, 1.0);
+        let part = from..from + (1.0 / fps).max(0.07);
+        // A little more, for effects that look ahead or go on for a while.
+        let mix = mix(from - 1.0..part.end + 1.0);
+        if !mix.is_empty() {
+            self.speaker.play(mix, from, part, false, 1.0);
+        }
     }
 
     /// Writes the film for other editing programs.

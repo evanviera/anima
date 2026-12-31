@@ -216,6 +216,18 @@ impl Sender<'_> {
         Some(Item { level, ..item(m, before) })
     }
 
+    /// Another strip needs more of a sound: what is said in a shot may run on
+    /// over its last drawing.
+    fn lengthen(&mut self, media: usize, to: u32) {
+        for (_, job) in self.jobs.iter_mut().filter(|j| j.0 == media) {
+            if let Job::Wave { track, len } = job {
+                *len = to.max(*len);
+                track.strips.iter_mut().for_each(|s| Arc::make_mut(s).len = *len);
+                self.media[media].len = Some(*len);
+            }
+        }
+    }
+
     fn sound(&mut self, t: &Track, s: &Strip, need: (u32, u32)) -> Option<Item> {
         // Nothing to hear.
         let mut alone = Track::new("");
@@ -238,10 +250,11 @@ impl Sender<'_> {
             _ => return None,
         };
         let (strip, from, key) = if plain && s.from >= need.0 as f64 {
+            let len = all.max((s.from + (s.len + need.1) as f64).ceil() as u32).max(1);
             if let Some(&(media, _)) = self.known.get(&key) {
+                self.lengthen(media, len);
                 return Some(Item { media, from: s.from as u32, scale: 100.0, level });
             }
-            let len = all.max((s.from + (s.len + need.1) as f64).ceil() as u32).max(1);
             (Strip::new(s.source.clone(), 0, len), s.from as u32, Some(key))
         } else {
             let (before, after) = self.handles(s, need);
@@ -467,7 +480,8 @@ impl Sender<'_> {
             let mut lines = Vec::new();
             for (i, s) in t.strips.iter().enumerate() {
                 let (into, out) = ends(t, i);
-                let item = self.picture(s, need(s, (into, out)));
+                let shown = Strip { fade: t.fades(i), ..(**s).clone() };
+                let item = self.picture(&shown, need(s, (into, out)));
                 lines.extend(item.map(|item| Line { strip: s, item, into, out, ids: vec![id()] }));
                 if mode(s.blend).is_none() {
                     let note =
@@ -482,7 +496,8 @@ impl Sender<'_> {
             let mut lines = Vec::new();
             for (i, s) in t.strips.iter().enumerate().filter(|s| own || !s.1.silent) {
                 let (into, out) = ends(t, i);
-                let item = self.sound(t, s, need(s, (into, out)));
+                let heard = Strip { fade: t.fades(i), ..(**s).clone() };
+                let item = self.sound(t, &heard, need(s, (into, out)));
                 lines.extend(item.map(|item| Line { strip: s, item, into, out, ids: vec![id(), id()] }));
             }
             if own || !lines.is_empty() {
@@ -532,13 +547,20 @@ impl Sender<'_> {
                 transition(o, d, side, &rate);
             }
         };
+        // What is soloed here is all that is seen and heard there.
+        let (seen, passes): (HashSet<u64>, _) = (cut.active(true).map(|t| t.id).collect(), cut.passes());
         for (t, lines) in &video {
             o.push_str("<track>\n");
             for (k, l) in lines.iter().enumerate() {
                 self.clip(&mut o, l, None, &rate, &friends[&group(l.strip)], &mut written);
                 last(&mut o, lines, k, None);
             }
-            let _ = writeln!(o, "<enabled>{}</enabled><locked>{}</locked>\n</track>", yes(t.on), yes(t.locked));
+            let _ = writeln!(
+                o,
+                "<enabled>{}</enabled><locked>{}</locked>\n</track>",
+                yes(seen.contains(&t.id)),
+                yes(t.locked)
+            );
         }
         o.push_str("</video>\n<audio>\n<numOutputChannels>2</numOutputChannels>\n");
         o.push_str(
@@ -559,7 +581,7 @@ impl Sender<'_> {
                 let _ = writeln!(
                     o,
                     "<enabled>{}</enabled><locked>{}</locked><outputchannelindex>{}</outputchannelindex>\n</track>",
-                    yes(!cut.is_muted(t.id)),
+                    yes(passes.is_heard(t.id)),
                     yes(t.locked),
                     side + 1
                 );

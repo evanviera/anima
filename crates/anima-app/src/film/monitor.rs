@@ -656,7 +656,7 @@ fn scrubber(app: &mut App, ui: &mut Ui, r: Rect) {
         if s.frame != f {
             s.frame = f;
             let p = app.project.clone();
-            app.scrub(|| anima_core::sound::Mix::film(&p, &clip), f);
+            app.scrub(|part| anima_core::sound::Mix::film_during(&p, &clip, part), f);
         }
     }
 }
@@ -819,7 +819,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, mut area: Rect) {
     if b.clicked() {
         match b.interact_pointer_pos().and_then(under) {
             Some((_, s)) => app.select_strip(s.id, false),
-            None => app.film.selected.clear(),
+            None => app.film.select(Vec::new()),
         }
     }
     if b.double_clicked() {
@@ -1100,8 +1100,8 @@ fn punch_options(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     let pose = s.view.at(at);
     let mut zoom = pose.zoom * 100.0;
-    let field = egui::DragValue::new(&mut zoom).range(5.0..=2000.0).suffix(" %").speed(0.5).max_decimals(0);
-    if ui.add(field).on_hover_text("How close it is").changed() {
+    let field = ui.push_id((s.id, at), |ui| super::inspector::percent(ui, &mut zoom, 5.0..=2000.0)).inner;
+    if field.on_hover_text("How close it is").changed() {
         app.edit_strip("Punch in", 0x61_0000 ^ s.id, s.id, |s| s.view.set(at, Pose { zoom: zoom / 100.0, ..pose }));
     }
     if push {

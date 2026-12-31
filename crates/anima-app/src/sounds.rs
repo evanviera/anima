@@ -219,6 +219,7 @@ impl App {
                 if n == 0 {
                     return;
                 }
+                let mut copied = Vec::new();
                 app.edit("Find files", |p, _| {
                     for (old, new) in read.into_iter().filter_map(|(old, new)| Some((old, new.ok()?))) {
                         let new = match new {
@@ -226,8 +227,10 @@ impl App {
                             new => p.add_media(new),
                         };
                         p.replace_media(&old, &new);
+                        copied.push((old, new));
                     }
                 });
+                app.film.replace_copied(&copied);
                 app.media_changed();
                 let left = app.lost_files().len();
                 let have = if n == 1 { "The file is back".to_owned() } else { format!("{n} files are back") };
@@ -269,10 +272,13 @@ impl App {
                     let r = write_out(&clip, &path);
                     Box::new(move |app| match r {
                         Ok(new) => {
-                            app.edit("Move sound out", |p, _| {
-                                let new = p.known_clip(Arc::new(new));
-                                p.replace_media(&Source::Sound(clip), &Source::Sound(new));
+                            let old = Source::Sound(clip);
+                            let new = app.edit("Move sound out", |p, _| {
+                                let new = Source::Sound(p.known_clip(Arc::new(new)));
+                                p.replace_media(&old, &new);
+                                new
                             });
+                            app.film.replace_copied(&[(old, new)]);
                             app.media_changed();
                             app.toast(format!("It is in {} now", path.display()));
                         }

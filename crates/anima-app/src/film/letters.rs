@@ -321,7 +321,7 @@ impl App {
             return;
         }
         self.edit("Break up", |old, _| *old = p);
-        self.film.selected.clear();
+        self.film.select(Vec::new());
         self.toast(match names[..] {
             [one] => format!("“{one}” is in its shots now, so that the film stays as it is when they take this"),
             _ => format!("{} scenes are in their shots now, so that the film stays as it is", names.len()),
@@ -334,7 +334,7 @@ impl App {
         if self.try_cut("Break up", 0, |_, c| made = c.break_up(&ids, fps)) {
             let cut = self.cut();
             let n = made.iter().filter(|id| cut.find(**id).is_some_and(|f| f.0.video)).count();
-            self.film.selected.clear();
+            self.film.select(Vec::new());
             self.toast(match n {
                 1 => "The scene has only one shot".to_owned(),
                 n => format!("{n} clips now. They go on showing what is drawn in the scene"),
@@ -346,7 +346,7 @@ impl App {
         let cut = self.cut();
         let mut scenes: Vec<Arc<Linked>> = Vec::new();
         let ids = self.subjects();
-        for s in ids.iter().filter_map(|id| cut.strip(*id)) {
+        for (_, s) in cut.picked(&ids) {
             let new = |l: &&Arc<Linked>| scenes.iter().all(|o| o.id != l.id);
             scenes.extend(s.source.scene().filter(new).cloned());
         }
@@ -357,7 +357,7 @@ impl App {
         if made.is_empty() {
             return self.toast("A track that a part of the scene is on is locked");
         }
-        self.film.selected = made;
+        self.film.select(made);
         self.toast("The scene is one clip again, cut the way it is there");
     }
 
@@ -373,11 +373,11 @@ impl App {
         if self.talks().list.iter().any(|t| !t.new.is_empty() && only.is_none_or(|id| t.scene.id == id)) {
             self.toast("The rest belongs on a track that is locked");
         }
-        if let Some(start) = made.iter().filter_map(|id| self.cut().strip(*id).map(|s| s.start)).min() {
+        if let Some(start) = self.cut().picked(&made).map(|(_, s)| s.start).min() {
             self.film.on_source = false;
             self.go_to(start);
         }
-        self.film.selected = made;
+        self.film.select(made);
     }
 }
 

@@ -1519,7 +1519,8 @@ impl eframe::App for App {
         self.keep_up_to_date(&ctx);
         self.open_picker(frame);
 
-        if ctx.input(|i| i.pointer.any_released()) {
+        // Another button may still hold something.
+        if ctx.input(|i| i.pointer.any_released() && !i.pointer.any_down()) {
             self.history.seal();
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {

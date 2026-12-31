@@ -25,11 +25,14 @@ pub use dsp::eq_at;
 pub use engine::{Engine, Level, Meters};
 use engine::{Node, Part, Plan};
 pub use loudness::Loudness;
+use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
+use std::time::SystemTime;
+use symphonia::core::audio::{Channels, Position};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -95,8 +98,33 @@ pub struct Clip {
     pub id: u64,
     pub name: String,
     home: Home,
-    /// Or why it cannot be heard.
-    audio: OnceLock<Result<Audio, String>>,
+    /// The same for all clips of one file.
+    audio: OnceLock<Arc<Heard>>,
+}
+
+/// What was read of a file, or why it cannot be heard.
+type Heard = OnceLock<Result<Audio, String>>;
+
+/// Thirty scenes may all have the same music. It is read, and kept, only once.
+fn heard_of(home: &Home) -> Arc<Heard> {
+    type Key = (PathBuf, bool, u64, Option<SystemTime>);
+    static ALL: LazyLock<Mutex<HashMap<Key, Weak<Heard>>>> = LazyLock::new(Default::default);
+    let (path, movie) = match home {
+        Home::Disk(path) => (path, false),
+        Home::Movie(path) => (path, true),
+        Home::Project(_) => return Arc::default(),
+    };
+    // It may be there later on.
+    let Ok(about) = std::fs::metadata(path) else { return Arc::default() };
+    let key = (path.clone(), movie, about.len(), about.modified().ok());
+    let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(heard) = all.get(&key).and_then(Weak::upgrade) {
+        return heard;
+    }
+    all.retain(|_, h| h.strong_count() > 0);
+    let heard = Arc::default();
+    all.insert(key, Arc::downgrade(&heard));
+    heard
 }
 
 impl std::fmt::Debug for Clip {
@@ -131,7 +159,7 @@ impl Clip {
     #[cfg(test)]
     pub(crate) fn from_audio(name: &str, audio: Audio) -> Clip {
         let clip = Clip::new(name, Vec::new());
-        let _ = clip.audio.set(Ok(audio));
+        let _ = clip.audio.set(Arc::new(OnceLock::from(Ok(audio))));
         clip
     }
 
@@ -178,7 +206,7 @@ impl Clip {
     }
 
     fn decoded(&self) -> &Result<Audio, String> {
-        self.audio.get_or_init(|| match &self.home {
+        self.audio.get_or_init(|| heard_of(&self.home)).get_or_init(|| match &self.home {
             Home::Disk(path) => {
                 let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
                 decode(Box::new(file), path.extension().and_then(|e| e.to_str()))
@@ -199,12 +227,12 @@ impl Clip {
 
     /// The decoded sound if it is there already.
     pub fn ready(&self) -> Option<&Audio> {
-        self.audio.get()?.as_ref().ok()
+        self.audio.get()?.get()?.as_ref().ok()
     }
 
     /// Why it cannot be heard, if somebody has tried.
     pub fn lost(&self) -> Option<&str> {
-        self.audio.get()?.as_ref().err().map(String::as_str)
+        self.audio.get()?.get()?.as_ref().err().map(String::as_str)
     }
 }
 
@@ -212,6 +240,38 @@ fn decode(file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, Str
     // Damaged files must never take the program down with them.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_inner(file, ending)));
     result.unwrap_or_else(|_| Err("the sound file is damaged".into()))
+}
+
+/// How much of each channel is heard on the left and on the right when there are
+/// more than two, such as with speech in the middle and sound from behind. Never
+/// louder than a file can be, which is also how ffmpeg does it for movies.
+fn two_sides(channels: &Channels, n: usize) -> Vec<[f32; 2]> {
+    const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let of = |p: Position| {
+        let (l, r) = (Position::FRONT_LEFT, Position::FRONT_RIGHT);
+        let left = Position::REAR_LEFT | Position::SIDE_LEFT | Position::FRONT_LEFT_CENTER;
+        let right = Position::REAR_RIGHT | Position::SIDE_RIGHT | Position::FRONT_RIGHT_CENTER;
+        match p {
+            _ if l.contains(p) => [1.0, 0.0],
+            _ if r.contains(p) => [0.0, 1.0],
+            _ if left.contains(p) => [HALF, 0.0],
+            _ if right.contains(p) => [0.0, HALF],
+            // Only a rumble, and small speakers cannot play it. A file with a few
+            // channels has something else there.
+            Position::LFE1 | Position::LFE2 if n >= 6 => [0.0; 2],
+            _ => [HALF; 2],
+        }
+    };
+    let mut out: Vec<[f32; 2]> = match channels {
+        Channels::Positioned(all) => all.iter().map(of).collect(),
+        // Nobody knows what they are.
+        _ => (0..n).map(|i| [[1.0, 0.0], [0.0, 1.0], [HALF; 2]][i.min(2)]).collect(),
+    };
+    out.resize(n, [HALF; 2]);
+    let most = [0, 1].map(|c| out.iter().map(|s| s[c]).sum::<f32>());
+    let most = most[0].max(most[1]).max(1.0);
+    out.iter_mut().flatten().for_each(|v| *v /= most);
+    out
 }
 
 fn decode_inner(mut file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<Audio, String> {
@@ -246,7 +306,13 @@ fn decode_inner(mut file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<
                 rate = buffer.spec().rate();
                 let n = buffer.num_planes().max(1);
                 buffer.copy_to_vec_interleaved(&mut part);
-                out.extend(part.chunks_exact(n).map(|f| [f[0], f[n.min(2) - 1]]));
+                if n <= 2 {
+                    out.extend(part.chunks_exact(n).map(|f| [f[0], f[n - 1]]));
+                    continue;
+                }
+                let sides = two_sides(buffer.spec().channels(), n);
+                let sum = |f: &[i16], c: usize| f.iter().zip(&sides).map(|(v, s)| *v as f32 * s[c]).sum::<f32>();
+                out.extend(part.chunks_exact(n).map(|f| [0, 1].map(|c| sum(f, c).round() as i16)));
             }
             Err(Error::DecodeError(_)) => {}
             Err(_) => break,
@@ -294,8 +360,11 @@ fn level(s: &Strip, frame: u32, into: Option<(u32, u32)>, out: Option<(u32, u32)
     let n = frame as i64 - s.start as i64;
     let mut v = s.volume.at(n as i32).clamp(0.0, Track::MAX_VOLUME);
     let part = |a: i64, len: u32| if len == 0 { 1.0 } else { (a as f32 / len as f32).clamp(0.0, 1.0) };
+    // Where it dissolves it does not fade as well.
     if (0..=s.len as i64).contains(&n) {
-        v *= part(n, s.fade[0]) * part(s.len as i64 - n, s.fade[1]);
+        let fade = |off: bool, len: u32| if off { 0 } else { len.min(s.len) };
+        v *= part(n, fade(into.is_some(), s.fade[0]));
+        v *= part(s.len as i64 - n, fade(out.is_some(), s.fade[1]));
     }
     // Two sounds are as loud as one while they change over like this.
     let turn = |k: f32| (k * std::f32::consts::FRAC_PI_2).sin();
@@ -373,7 +442,12 @@ impl Mix {
 
     /// The film. Its frame 0 is at 0 seconds.
     pub fn film(p: &Project, cut: &Cut) -> Mix {
-        Desk::film(p, cut, &mut Scenes::default())
+        Mix::film_during(p, cut, f64::MIN..f64::MAX)
+    }
+
+    /// The same, but only what is heard during some seconds.
+    pub fn film_during(p: &Project, cut: &Cut, seconds: Range<f64>) -> Mix {
+        Desk::film(p, cut, &Stretch { zero: 0.0, heard: seconds }, &mut Scenes::default())
     }
 
     /// One strip on its own, as it is in the film, for looking at its sound.
@@ -637,16 +711,14 @@ impl Desk<'_> {
         self.add_own(track, &shot.sounds, zero, heard.start, heard.end);
         let (Some(shift), fps) = (place.shift(), self.fps()) else { return };
         let stretch = Stretch { zero: (shift + zero as f64) / fps, heard };
-        // Frames of the film that are heard. A dissolve may reach as far as its
-        // neighbours do.
-        let (from, to) = ((stretch.heard.start - stretch.zero) * fps, (stretch.heard.end - stretch.zero) * fps);
         let mut scenes = Scenes::default();
         for (n, t) in cut.audio.iter().enumerate() {
-            let first = t.strips.partition_point(|s| (s.end() as f64) < from).saturating_sub(1);
-            let last = (t.strips.partition_point(|s| (s.start as f64) <= to) + 1).min(t.strips.len());
             // The sounds of the shot itself are there already.
             let own = |i: &usize| t.strips[*i].source == place.source;
-            (first..last).filter(|i| !own(i)).for_each(|i| self.add_strip(Place::audio(n), i, &stretch, &mut scenes));
+            stretch
+                .strips(t, fps)
+                .filter(|i| !own(i))
+                .for_each(|i| self.add_strip(Place::audio(n), i, &stretch, &mut scenes));
         }
     }
 }
@@ -661,7 +733,8 @@ mod tests {
         let n = (rate as f64 * seconds) as usize;
         let v = |i: usize| ((i as f64 / rate as f64 * hz * std::f64::consts::TAU).sin() * 16000.0) as i16;
         let clip = Clip::new("tone.wav", Vec::new());
-        clip.audio.set(Ok(Audio::new(rate, (0..n).map(|i| [v(i), -v(i)]).collect()))).unwrap();
+        let audio = Audio::new(rate, (0..n).map(|i| [v(i), -v(i)]).collect());
+        clip.audio.set(Arc::new(OnceLock::from(Ok(audio)))).unwrap();
         Arc::new(clip)
     }
     /// A mix of nothing but this.

@@ -649,7 +649,7 @@ fn channel_in(d: ChannelDto, volume: f32, groups: &[u64], ids: &[u64]) -> Mixed 
         mute: d.mute,
         solo: d.solo,
         to: d.to.and_then(group),
-        effects: d.effects.into_iter().take(MAX_EFFECTS).filter_map(effect).collect(),
+        effects: d.effects.into_iter().take(film::mixer::MAX_EFFECTS).filter_map(effect).collect(),
         ..Mixed::default()
     };
     let sends = d.sends.into_iter().filter_map(|(i, v)| Some((group(i)?, or(v, 1.0).clamp(0.0, Track::MAX_VOLUME))));
@@ -722,7 +722,7 @@ impl Read {
             out.channel_mut(*id).into_iter().for_each(|c| *c = sound.clone());
         }
         out.master = Mixed { to: None, sends: Vec::new(), ..channel_in(d.master, 1.0, &groups, &ids) };
-        let mut room = MAX_ALL_EFFECTS;
+        let mut room = film::mixer::MAX_ALL_EFFECTS;
         for id in ids.iter().copied().chain([film::MASTER]) {
             if let Some(c) = out.channel_mut(id) {
                 c.effects.truncate(room);
@@ -786,9 +786,6 @@ fn or(v: f32, d: f32) -> f32 {
 }
 
 const MAX_TRACKS: usize = 1000;
-const MAX_EFFECTS: usize = 64;
-/// Of all channels together.
-const MAX_ALL_EFFECTS: usize = 500;
 const MAX_STRIPS: usize = 1 << 18;
 
 fn look_out(l: &Look, p: &Project, pictures: &mut Vec<Arc<File>>) -> LookDto {
@@ -2492,7 +2489,7 @@ mod tests {
         let p = parse(&bytes(&p, "much")).unwrap();
         let c = p.film();
         assert_eq!(c.groups.len(), film::mixer::MAX_GROUPS);
-        assert_eq!(c.groups.iter().map(|g| g.channel.effects.len()).sum::<usize>(), MAX_ALL_EFFECTS);
+        assert_eq!(c.groups.iter().map(|g| g.channel.effects.len()).sum::<usize>(), film::mixer::MAX_ALL_EFFECTS);
         let sends = |id: &u64| c.channel(*id).map_or(0, |c| c.sends.len());
         assert!(c.groups.iter().all(|g| g.channel.sends.iter().all(|s| sends(&s.to) == 0)), "none goes on");
         crate::sound::Mix::film(&p, &c);

@@ -6,7 +6,7 @@
 //! Besides, a copy of either can be sent to other groups, for instance to a
 //! reverb that several of them share.
 
-use super::{Cut, Place, Source, Track};
+use super::{Cut, Place, Track};
 use crate::doc::new_id;
 use crate::sound::effects::{Effect, Kind};
 use std::collections::{HashMap, HashSet};
@@ -103,6 +103,10 @@ impl Group {
 /// More groups than anybody needs.
 pub const MAX_GROUPS: usize = 100;
 
+/// More effects than anybody needs: in one channel, and in all of them together.
+pub const MAX_EFFECTS: usize = 64;
+pub const MAX_ALL_EFFECTS: usize = 500;
+
 /// What most films are made of.
 pub const USUAL_GROUPS: [&str; 3] = ["Dialogue", "Music", "Effects"];
 
@@ -114,6 +118,14 @@ impl Cut {
     /// The group with this name. Large and small letters are the same.
     pub fn group_called(&self, name: &str) -> Option<&Group> {
         self.groups.iter().find(|g| Group::is_same(&g.name, name))
+    }
+
+    /// Whether a channel can have one more effect.
+    pub fn has_room(&self, channel: u64) -> bool {
+        let groups = self.groups.iter().map(|g| &g.channel);
+        let all = self.tracks().map(|(_, t)| &t.sound).chain(groups).chain([&self.master]);
+        let there = self.channel(channel).map_or(0, |c| c.effects.len());
+        there < MAX_EFFECTS && all.map(|c| c.effects.len()).sum::<usize>() < MAX_ALL_EFFECTS
     }
 
     /// Where the track with this id is.
@@ -266,14 +278,14 @@ impl Cut {
     /// already stays.
     pub fn set_up_groups(&mut self) {
         for name in USUAL_GROUPS {
-            if self.group_called(name).is_none() {
+            if self.group_called(name).is_none() && self.groups.len() < MAX_GROUPS {
                 self.add_group(name);
             }
         }
-        if self.group_called("Reverb").is_none() {
+        if self.group_called("Reverb").is_none() && self.groups.len() < MAX_GROUPS {
             self.add_reverb();
         }
-        if !self.master.effects.iter().any(|e| e.kind == Kind::Limiter) {
+        if !self.master.effects.iter().any(|e| e.kind == Kind::Limiter) && self.has_room(MASTER) {
             self.master.effects.push(Effect::new(Kind::Limiter));
         }
     }
@@ -345,11 +357,9 @@ impl Cut {
     /// The groups that scenes on a track go into, because theirs are called the
     /// same.
     fn groups_of_scenes(&self, t: &Track) -> HashSet<u64> {
-        let scenes = t.strips.iter().filter_map(|s| match &s.source {
-            Source::Linked(l) => l.loaded(),
-            Source::Part(p) => p.scene.loaded(),
-            _ => None,
-        });
+        let mut seen = HashSet::new();
+        let scenes = t.strips.iter().filter_map(|s| s.source.scene());
+        let scenes = scenes.filter(|l| seen.insert(l.id)).filter_map(|l| l.loaded());
         let names =
             |cut: &Cut| cut.groups.iter().filter_map(|g| Some(self.group_called(&g.name)?.id)).collect::<Vec<_>>();
         scenes.flat_map(|l| names(&l.cut)).collect()

@@ -45,7 +45,7 @@ impl Scenes {
     fn heard(&mut self, p: &Project, cut: &Arc<Cut>) -> Arc<Mix> {
         let key = Arc::as_ptr(cut);
         if !self.0.contains_key(&key) {
-            let mix = Arc::new(Desk::film(p, cut, self));
+            let mix = Arc::new(Desk::film(p, cut, &Stretch::ALL, self));
             self.0.insert(key, (cut.clone(), mix));
         }
         self.0[&key].1.clone()
@@ -61,6 +61,15 @@ pub(super) struct Stretch {
 
 impl Stretch {
     pub const ALL: Stretch = Stretch { zero: 0.0, heard: f64::MIN..f64::MAX };
+
+    /// The strips of a track that may be heard then. A dissolve may reach as far
+    /// as its neighbours do.
+    pub fn strips(&self, t: &Track, fps: f64) -> Range<usize> {
+        let (from, to) = ((self.heard.start - self.zero) * fps, (self.heard.end - self.zero) * fps);
+        let first = t.strips.partition_point(|s| (s.end() as f64) < from).saturating_sub(1);
+        let last = (t.strips.partition_point(|s| (s.start as f64) <= to) + 1).min(t.strips.len());
+        first..last
+    }
 }
 
 /// A track of the film with its place in the mix.
@@ -92,6 +101,43 @@ fn hash(v: impl Hash) -> u64 {
     h.finish()
 }
 
+impl Mix {
+    /// The channels of the film itself, and of those that scenes brought along the
+    /// ones that anything goes through.
+    fn used(&self) -> Vec<bool> {
+        let mut used: Vec<bool> = self.nodes.iter().map(|n| n.channel.is_some()).collect();
+        self.parts.iter().filter(|_| !self.nodes.is_empty()).for_each(|p| used[p.node] = true);
+        let mut next: Vec<usize> = (0..used.len()).filter(|i| used[*i]).collect();
+        while let Some(i) = next.pop() {
+            let n = &self.nodes[i];
+            let heard = n.effects.iter().filter_map(|(_, l)| if let Listen::To(i) = l { Some(*i) } else { None });
+            for to in n.ways.iter().map(|w| w.to).chain(heard) {
+                if !std::mem::replace(&mut used[to], true) {
+                    next.push(to);
+                }
+            }
+        }
+        used
+    }
+
+    /// Leaves out the other ones.
+    fn keep(&mut self, used: &[bool]) {
+        // Where each of them is then.
+        let new: Vec<usize> = used.iter().scan(0, |n, u| Some(std::mem::replace(n, *n + *u as usize))).collect();
+        let mut used = used.iter();
+        self.nodes.retain(|_| used.next() == Some(&true));
+        for n in &mut self.nodes {
+            n.ways.iter_mut().for_each(|w| w.to = new[w.to]);
+            for (_, l) in &mut n.effects {
+                if let Listen::To(i) = l {
+                    *i = new[*i];
+                }
+            }
+        }
+        self.parts.iter_mut().for_each(|p| p.node = new[p.node]);
+    }
+}
+
 impl<'a> Desk<'a> {
     pub fn new(p: &'a Project, cut: &'a Cut) -> Desk<'a> {
         let tracks = cut.tracks().map(|(_, t)| (t.id, &t.sound, None));
@@ -120,11 +166,11 @@ impl<'a> Desk<'a> {
         Desk { p, cut, passes, mix, nodes, scenes: HashMap::new() }
     }
 
-    pub fn film(p: &Project, cut: &Cut, scenes: &mut Scenes) -> Mix {
+    pub fn film(p: &Project, cut: &Cut, stretch: &Stretch, scenes: &mut Scenes) -> Mix {
         let mut d = Desk::new(p, cut);
         for (at, t) in cut.tracks() {
-            let heard = (0..t.strips.len()).filter(|i| !(at.video && t.strips[*i].silent));
-            heard.for_each(|i| d.add_strip(at, i, &Stretch::ALL, scenes));
+            let heard = stretch.strips(t, d.fps()).filter(|i| !(at.video && t.strips[*i].silent));
+            heard.for_each(|i| d.add_strip(at, i, stretch, scenes));
         }
         d.finish()
     }
@@ -139,6 +185,10 @@ impl<'a> Desk<'a> {
     /// The mix, without what nobody hears.
     pub fn finish(self) -> Mix {
         let mut m = self.mix;
+        let used = m.used();
+        if used.contains(&false) {
+            m.keep(&used);
+        }
         m.plan = Plan::new(&m.nodes);
         let mut open = vec![false; m.nodes.len()];
         // From the end of the way to its beginning.
@@ -186,6 +236,10 @@ impl<'a> Desk<'a> {
             let keys = s.volume.keys().last().map_or(0, |k| k.frame.max(0) as u32 + 1);
             let still = (s.fade[1] == 0 && out.is_none()).then(|| s.start + keys.max(s.fade[0]));
             let end = still.map_or(last, |f| f.max(into.map_or(0, |d| d.0 + d.1)).clamp(first, last));
+            // Only of the frames that are heard.
+            let frame = |t: f64| ((t - stretch.zero) * fps).clamp(0.0, last as f64);
+            let first = first.max(frame(from) as u32).min(end);
+            let end = end.min(frame(to).ceil() as u32 + 1).max(first);
             let points = (first..=end).map(|f| level(s, f, into, out)).collect();
             Curve { from: when(first), rate: fps, points }
         });
@@ -264,6 +318,9 @@ impl<'a> Desk<'a> {
         for part in &scene.parts {
             let ends = [inner.when(part.from), inner.when(part.to)];
             let (from, to) = (ends[0].min(ends[1]).max(seconds.start), ends[0].max(ends[1]).min(seconds.end));
+            if from >= to {
+                continue;
+            }
             let mut curves: Vec<Curve> = part.curves.iter().map(|c| inner.curve(c)).collect();
             let (node, gain) = match first {
                 Some(first) => (first + part.node - 1, part.gain),
@@ -274,7 +331,7 @@ impl<'a> Desk<'a> {
                     (node, [0, 1].map(|c| part.gain[c] * g[c] * own[c] * gain))
                 }
             };
-            if from >= to || gain == [0.0; 2] {
+            if gain == [0.0; 2] {
                 continue;
             }
             self.mix.parts.push(Part {

@@ -19,6 +19,16 @@ struct Trial {
     frame: eframe::Frame,
     time: f64,
     keys: Modifiers,
+    /// All that is written on the screen, and where.
+    texts: Vec<(String, Rect)>,
+}
+
+fn texts_in(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+        egui::Shape::Vec(list) => list.iter().for_each(|s| texts_in(s, out)),
+        _ => {}
+    }
 }
 
 impl Trial {
@@ -31,7 +41,8 @@ impl Trial {
         app.saved = app.project.clone();
         app.dialog = None;
         app.go(crate::app::Mode::Edit);
-        let mut t = Trial { app, ctx, frame: eframe::Frame::_new_kittest(), time: 1.0, keys: Modifiers::NONE };
+        let (frame, keys) = (eframe::Frame::_new_kittest(), Modifiers::NONE);
+        let mut t = Trial { app, ctx, frame, time: 1.0, keys, texts: Vec::new() };
         (0..4).for_each(|_| t.wait());
         t
     }
@@ -54,6 +65,8 @@ impl Trial {
             eframe::App::logic(app, &ctx, frame);
             eframe::App::ui(app, ui, frame);
         });
+        self.texts.clear();
+        out.shapes.iter().for_each(|s| texts_in(&s.shape, &mut self.texts));
         out.drop_without_applying_deltas();
     }
 
@@ -91,6 +104,19 @@ impl Trial {
         let ctx = self.ctx.clone();
         self.app.run(Cmd::Film(d), &ctx);
         self.wait();
+    }
+
+    /// What is written to the right of a label in the settings.
+    fn beside(&self, label: &str) -> (String, Pos2) {
+        let settings = self.texts.iter().filter(|t| t.1.left() > 1200.0);
+        let at = settings.clone().find(|t| t.0 == label).unwrap_or_else(|| panic!("no {label}")).1;
+        let row = settings.filter(|t| t.1.left() > at.right() && t.1.y_range().contains(at.center().y));
+        let (text, r) = row.min_by(|a, b| a.1.left().total_cmp(&b.1.left())).expect("something is beside it");
+        (text.clone(), r.center())
+    }
+
+    fn write(&mut self, text: &str) {
+        text.chars().for_each(|c| self.step(vec![Event::Text(c.into())]));
     }
 
     /// Where a frame of a track is on the screen.
@@ -952,4 +978,428 @@ fn whatever_one_does_the_film_stays_in_order() {
             let _: Option<Letter> = Some(t.app.cut().draft(&t.app.project, l).letter("Film", String::new()));
         }
     }
+}
+
+/// A clip on the first track that can be clicked in its middle.
+fn middle(t: &Trial, i: usize) -> Pos2 {
+    let s = t.app.cut().video[0].strips[i].clone();
+    t.at(Place::video(0), s.start as f32 + s.len as f32 / 2.0)
+}
+
+#[test]
+fn a_typed_time_is_for_the_clip_it_was_typed_for() {
+    let mut t = Trial::new(shots(3, 48));
+    let ids: Vec<u64> = t.app.cut().video[0].strips.iter().map(|s| s.id).collect();
+    t.click(middle(&t, 0));
+    assert_eq!((&t.app.film.selected[..], t.beside("Starts at").0.as_str()), (&ids[..1], "0:00:00"));
+    // Only looked at: nothing happens to the other one.
+    for label in ["Starts at", "Length", "Fade in"] {
+        let before = t.app.cut();
+        t.click(middle(&t, 0));
+        t.click(t.beside(label).1);
+        t.click(middle(&t, 2));
+        assert_eq!((&t.app.film.selected[..], &*t.app.cut()), (&ids[2..], &*before), "{label}");
+    }
+    // Typed, and then on to the next one without Enter.
+    t.click(middle(&t, 1));
+    t.click(t.beside("Length").1);
+    t.write("20");
+    t.click(middle(&t, 2));
+    let lens = |t: &Trial| t.app.cut().video[0].strips.iter().map(|s| s.len).collect::<Vec<_>>();
+    assert_eq!((lens(&t), &t.app.film.selected[..]), (vec![48, 20, 48], &ids[2..]));
+    // It is a step of its own, and what is dragged at once goes on from it.
+    t.click(middle(&t, 1));
+    t.click(t.beside("Fade in").1);
+    t.write("5");
+    t.drag(middle(&t, 2), vec2(200.0, 0.0));
+    let cut = t.app.cut();
+    let (one, two) = (&cut.video[0].strips[1], &cut.video[0].strips[2]);
+    assert!(one.fade[0] == 5 && two.start > 96, "{} {}", one.fade[0], two.start);
+    t.app.undo_step().expect("the drag");
+    assert_eq!((t.app.cut().video[0].strips[1].fade[0], t.starts()), (5, vec![0, 48, 96]));
+    // An empty place ends it as well.
+    t.click(middle(&t, 1));
+    t.click(t.beside("Fade in").1);
+    t.click(t.at(Place::video(0), 400.0));
+    t.click(middle(&t, 0));
+    assert_eq!(t.beside("Fade in").0, "0:00:00");
+}
+
+#[test]
+fn numbers_that_are_only_looked_at_stay_exact() {
+    let mut t = Trial::new(shots(2, 48));
+    let ids: Vec<u64> = t.app.cut().video[0].strips.iter().map(|s| s.id).collect();
+    t.app.edit_strip("", 0, ids[0], |s| {
+        s.volume = anima_core::keyed::Keyed::new(1.1223);
+        s.opacity = anima_core::keyed::Keyed::new(0.3333);
+        s.view = anima_core::keyed::Keyed::new(anima_core::camera::Pose { zoom: 1.2345, ..Default::default() });
+    });
+    t.app.film.selected = ids.clone();
+    (0..2).for_each(|_| t.wait());
+    let before = (t.app.cut(), t.app.history.last());
+    for (label, text) in [("Punch in", "123"), ("Opacity", "33")] {
+        let (shown, at) = t.beside(label);
+        assert_eq!(shown, text, "{label}");
+        t.click(at);
+        t.key(Key::Enter);
+        t.wait();
+        assert_eq!((&*t.app.cut(), t.app.history.last()), (&*before.0, before.1), "{label}");
+    }
+    // Typing it does something, for all that are selected.
+    t.click(t.beside("Opacity").1);
+    t.write("50");
+    t.key(Key::Enter);
+    t.wait();
+    assert!(t.app.cut().video[0].strips.iter().all(|s| s.opacity.at(0) == 0.5));
+}
+
+#[test]
+fn a_sound_may_be_very_loud() {
+    let mut p = with_sounds();
+    Arc::make_mut(&mut p.film_mut().audio[0].strips[0]).volume = anima_core::keyed::Keyed::new(3.0);
+    let mut t = Trial::new(p);
+    let before = (t.app.cut(), t.app.history.last());
+    let volume = |t: &Trial| t.app.cut().audio[0].strips[0].volume.at(0);
+    t.click(t.at(Place::audio(0), 6.0));
+    (0..3).for_each(|_| t.wait());
+    assert_eq!((&*t.app.cut(), t.app.history.last()), (&*before.0, before.1));
+    assert_eq!(t.beside("Volume").0, "300");
+    t.click(t.beside("Volume").1);
+    t.write("350");
+    t.key(Key::Enter);
+    t.wait();
+    assert_eq!(volume(&t), 3.5);
+}
+
+#[test]
+fn a_clip_does_not_wipe_out_what_it_passes_by() {
+    let mut t = Trial::new(shots(3, 48));
+    t.click(middle(&t, 0));
+    let at = t.beside("Starts at").1;
+    // Past both of the others, a bit at a time.
+    t.to(at);
+    t.button(at, LEFT, true);
+    (1..=60).for_each(|i| t.to(at + vec2(i as f32 * 10.0, 0.0)));
+    let far = t.starts();
+    assert!(far.len() == 3 && far[2] >= 144, "{far:?}");
+    (0..=60).rev().for_each(|i| t.to(at + vec2(i as f32 * 10.0, 0.0)));
+    t.button(at, LEFT, false);
+    assert_eq!(t.starts(), [0, 48, 96]);
+}
+
+#[test]
+fn a_typed_volume_is_for_the_channel_it_was_typed_for() {
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let ids: Vec<u64> = t.app.cut().audio.iter().map(|a| a.id).collect();
+    let sound = |t: &Trial, i: usize| t.app.cut().audio[i].sound.clone();
+    let name = |t: &Trial, i: usize| {
+        let (r, name) = (t.of_mixer("mix-fader", ids[i]), t.app.cut().audio[i].name.clone());
+        let mut names = t.texts.iter().filter(|x| r.x_range().contains(x.1.center().x) && x.1.bottom() < r.top());
+        names.find(|x| x.0 == name).expect("it has a name").1.center()
+    };
+    t.click(name(&t, 0));
+    assert_eq!(t.app.film.mixer.picked, Some(ids[0]));
+    assert_eq!(t.beside("Volume").0, "0.0 dB");
+    t.click(t.beside("Volume").1);
+    t.write("-12");
+    // Both are at 0 dB, so that it would look right for either.
+    t.click(name(&t, 1));
+    t.wait();
+    assert_eq!(t.app.film.mixer.picked, Some(ids[1]));
+    assert!((sound(&t, 0).volume - 0.251).abs() < 1e-3, "{}", sound(&t, 0).volume);
+    assert_eq!(sound(&t, 1).volume, 1.0);
+    // And left and right can be written the way they are shown.
+    t.click(t.beside("Pan").1);
+    t.write("Left 30");
+    t.key(Key::Enter);
+    t.wait();
+    assert_eq!((sound(&t, 1).pan, t.beside("Pan").0.as_str()), (-0.3, "Left 30"));
+}
+
+#[test]
+fn what_is_typed_in_an_effect_is_not_lost_by_opening_another() {
+    use anima_core::sound::effects::{Effect, Kind};
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let id = t.app.cut().audio[0].id;
+    let list = [Kind::Eq, Kind::Delay].map(Effect::new);
+    let ids = [list[0].id, list[1].id];
+    t.app.edit_cut("Effects", 0, |_, c| c.audio[0].sound.effects = list.into());
+    t.app.film.mixer.pick(id, Some(ids[1]));
+    (0..2).for_each(|_| t.wait());
+    let knob = Kind::Delay.knobs().iter().find(|k| k.key == "time").expect("it has one");
+    t.click(t.beside(knob.label).1);
+    t.write("0.7 s");
+    let title = t.texts.iter().find(|x| x.0 == Kind::Eq.label() && x.1.left() > 1200.0).expect("its name").1.center();
+    t.click(title);
+    assert_eq!(t.app.film.mixer.effect, Some(ids[0]));
+    let e = t.app.cut().audio[0].sound.effects[1].clone();
+    assert!((e.value("time") - 700.0).abs() < 1.0, "{}", e.value("time"));
+}
+
+#[test]
+fn an_eq_stays_off_where_it_is_off() {
+    use anima_core::sound::effects::{Effect, Kind};
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let eq = Effect::new(Kind::Eq);
+    let (channel, id) = (t.app.cut().audio[0].id, eq.id);
+    t.app.edit_cut("Effects", 0, |_, c| c.audio[0].sound.effects = vec![eq]);
+    t.app.film.mixer.pick(channel, Some(id));
+    (0..2).for_each(|_| t.wait());
+    let now = |t: &Trial| t.app.cut().audio[0].sound.effects[0].clone();
+    let before = now(&t);
+    for key in ["low_cut", "high_cut"] {
+        let at = t.ctx.read_response(egui::Id::unique(("eq", id, key))).expect("it is shown").rect.center();
+        t.drag(at, vec2(0.0, 30.0));
+        assert_eq!(now(&t), before, "{key}");
+        t.drag(at, vec2(if key == "low_cut" { 60.0 } else { -60.0 }, 0.0));
+        assert_ne!(now(&t).value(key), before.value(key), "{key}");
+        t.app.undo_step().expect("one step");
+        t.wait();
+    }
+}
+
+#[test]
+fn a_track_does_not_go_to_a_group_twice() {
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let track = t.app.cut().audio[0].id;
+    t.app.edit_cut("Groups", 0, |_, c| {
+        let music = c.add_group("Music");
+        c.audio[0].sound.send(music, Some(0.5));
+    });
+    t.app.film.mixer.pick(track, None);
+    (0..2).for_each(|_| t.wait());
+    let (now, at) = t.beside("Goes to");
+    assert_eq!(now, "Master");
+    t.click(at);
+    let item = t.texts.iter().filter(|x| x.0 == "Music" && x.1.top() > at.y).map(|x| x.1.center());
+    let item = item.min_by(|a, b| a.distance(at).total_cmp(&b.distance(at))).expect("it is in the menu");
+    t.click(item);
+    let c = t.app.cut().audio[0].sound.clone();
+    assert!(c.to.is_some() && c.sends.is_empty(), "{:?} {:?}", c.to, c.sends);
+}
+
+#[test]
+fn delete_is_for_what_was_selected_last() {
+    let mut t = Trial::new(shots(3, 48));
+    let id = t.app.cut().video[0].strips[1].id;
+    t.app.edit_strip("Dissolve", 0, id, |s| s.dissolve = 12);
+    t.wait();
+    // A click on the dissolve, and then everything.
+    let ctx = t.ctx.clone();
+    t.click(t.at(Place::video(0), 49.0) + vec2(0.0, t.app.prefs.film.video * 0.5));
+    assert_eq!(t.app.film.joint, Some(id));
+    t.app.run(Cmd::SelectAll, &ctx);
+    t.run(Do::Delete);
+    assert!(t.app.cut().is_empty(), "{:?}", t.starts());
+}
+
+#[test]
+fn copies_stay_on_their_tracks() {
+    let mut p = shots(2, 48);
+    let cut = p.film_mut();
+    cut.add_track(true);
+    let top = cut.video[0].strips.remove(1);
+    cut.video[1].strips.push(Arc::new(Strip { start: 0, ..(*top).clone() }));
+    let mut t = Trial::new(p);
+    let ctx = t.ctx.clone();
+    t.app.run(Cmd::SelectAll, &ctx);
+    t.wait();
+    // The upper one is taken hold of, and goes one down. The other cannot.
+    let (from, to) = (t.at(Place::video(1), 20.0), t.at(Place::video(0), 120.0));
+    t.to(from);
+    t.button(from, LEFT, true);
+    t.keys = Modifiers::ALT;
+    (1..=10).for_each(|i| t.to(from + (to - from) * (i as f32 / 10.0)));
+    let on = |t: &Trial| t.app.cut().video.iter().map(|t| t.strips.len()).collect::<Vec<_>>();
+    assert_eq!((on(&t), t.app.film.selected.len()), (vec![2, 2], 2));
+    // Escape brings back what was selected.
+    t.keys = Modifiers::NONE;
+    t.key(Key::Escape);
+    t.button(to, LEFT, false);
+    let ids: Vec<u64> = t.app.cut().strips().map(|(_, s)| s.id).collect();
+    assert_eq!((on(&t), &t.app.film.selected), (vec![1, 1], &ids));
+}
+
+#[test]
+fn what_is_added_at_the_end_is_after_everything_of_its_kind() {
+    let mut p = shots(2, 48);
+    let long = p.add_media(Source::Sound(Arc::new(Clip::new("music.wav", wav(20.0)))));
+    p.film_mut().audio[0].strips.push(Arc::new(Strip::new(long.clone(), 0, 480)));
+    let mut t = Trial::new(p);
+    let music = t.app.cut().audio[0].strips[0].clone();
+    let shot = Source::Shot(t.app.project.shots[0].id);
+    let list = [shot, long].map(|s| Strip::all_of(&t.app.project, &s)).to_vec();
+    t.app.append(list);
+    let cut = t.app.cut();
+    assert_eq!((t.starts(), cut.audio[0].strips[1].start), (vec![0, 48, 96], 480));
+    assert_eq!(cut.audio[0].strips[0], music, "nothing is written over");
+}
+
+#[test]
+fn cutting_a_clip_does_not_select_it() {
+    let mut t = Trial::new(shots(2, 48));
+    let ids: Vec<u64> = t.app.cut().video[0].strips.iter().map(|s| s.id).collect();
+    t.app.film.selected = vec![ids[0]];
+    t.app.split(Some(vec![ids[1]]), 60);
+    assert_eq!((t.starts(), &t.app.film.selected[..]), (vec![0, 48, 60], &ids[..1]));
+    t.app.split(Some(vec![ids[0]]), 20);
+    assert_eq!((t.starts(), t.app.film.selected.len()), (vec![0, 20, 48, 60], 2));
+}
+
+#[test]
+fn a_locked_track_gets_no_new_shot() {
+    let mut t = Trial::new(shots(2, 48));
+    t.app.edit_cut("Lock", 0, |_, c| c.video[0].locked = true);
+    let before = t.app.project.clone();
+    t.app.new_shot_here();
+    t.wait();
+    assert!(Arc::ptr_eq(&t.app.project, &before) && t.app.film.selected.is_empty());
+    assert_eq!(t.says(), ["Track V1 is locked"]);
+}
+
+#[test]
+fn it_plays_backwards_from_the_end() {
+    let mut t = Trial::new(shots(2, 48));
+    t.run(Do::End);
+    assert_eq!(t.app.film.frame, 96);
+    t.run(Do::Back);
+    (0..30).for_each(|_| t.wait());
+    assert!(t.app.film.play.is_some() && (50..95).contains(&t.app.film.frame), "{}", t.app.film.frame);
+}
+
+#[test]
+fn files_are_taken_while_the_panels_are_hidden() {
+    let dir = Folder::new("dropped-hidden");
+    let files = ["a.wav", "b.wav"].map(|n| dir.0.join(n));
+    files.iter().for_each(|f| std::fs::write(f, wav(0.5)).unwrap());
+    let mut t = Trial::new(shots(1, 48));
+    let before = t.app.cut();
+    t.key(Key::Tab);
+    assert!(t.app.hide_panels);
+    for f in files {
+        t.app.film.dropped(vec![f], t.time);
+    }
+    t.until("importing", |app| app.project.media.len() == 2);
+    t.key(Key::Tab);
+    (0..60).for_each(|_| t.wait());
+    assert!(t.app.film.drop.is_none() && *t.app.cut() == *before);
+}
+
+#[test]
+fn a_key_on_the_volume_line_is_one_step_with_its_drag() {
+    let mut t = Trial::new(with_sounds());
+    let s = t.app.cut().audio[0].strips[0].clone();
+    t.app.prefs.film.audio = 80.0;
+    (0..2).for_each(|_| t.wait());
+    let v = &t.app.film.view;
+    let rows = timeline::rows(&t.app, v.body);
+    let r = *rows.iter().find(|r| r.at == Place::audio(0)).expect("it is there");
+    let g = timeline::Grid { rect: v.body, cell: v.cell, scroll: v.scroll.x, rows };
+    let x = t.at(Place::audio(0), 12.0).x;
+    let line = (0..r.height as i32)
+        .map(|i| pos2(x, r.top + i as f32))
+        .find(|p| matches!(drag::hit(Tool::Select, &g, &t.app.cut(), *p), drag::Hit::Volume(..)));
+    let line = line.expect("there is a line") + vec2(0.0, 2.0);
+    let (keys, steps) = (|t: &Trial| t.app.cut().strip(s.id).unwrap().volume.keys().len(), t.app.history.last());
+    for escape in [true, false] {
+        t.keys = Modifiers::COMMAND;
+        t.to(line);
+        t.button(line, LEFT, true);
+        (1..=5).for_each(|i| t.to(line + vec2(0.0, i as f32 * 3.0)));
+        assert_eq!(keys(&t), 1);
+        t.keys = Modifiers::NONE;
+        if escape {
+            t.key(Key::Escape);
+        }
+        t.button(line + vec2(0.0, 15.0), LEFT, false);
+        if escape {
+            assert_eq!((keys(&t), t.app.history.last()), (0, steps));
+        }
+    }
+    assert_eq!(keys(&t), 1);
+    t.app.undo_step().expect("one step");
+    assert_eq!((keys(&t), t.app.history.last()), (0, steps));
+}
+
+#[test]
+fn two_clicks_with_the_magnifier_only_look_closer() {
+    let mut t = Trial::new(shots(2, 48));
+    for tool in [Tool::Zoom, Tool::Hand, Tool::Razor] {
+        t.app.film.tool = tool;
+        let at = t.at(Place::video(0), 20.0);
+        t.to(at);
+        for _ in 0..2 {
+            t.button(at, LEFT, true);
+            t.button(at, LEFT, false);
+        }
+        t.wait();
+        assert!(t.app.film.on, "{tool:?}");
+        t.time += 1.0;
+    }
+}
+
+#[test]
+fn another_button_does_not_end_the_step_of_a_drag() {
+    let mut t = Trial::new(shots(3, 48));
+    let steps = t.app.history.last();
+    let from = t.at(Place::video(0), 110.0);
+    t.to(from);
+    t.button(from, LEFT, true);
+    t.to(from + vec2(100.0, 0.0));
+    t.button(from + vec2(100.0, 0.0), PointerButton::Middle, true);
+    t.button(from + vec2(100.0, 0.0), PointerButton::Middle, false);
+    t.to(from + vec2(200.0, 0.0));
+    t.button(from + vec2(200.0, 0.0), LEFT, false);
+    assert_ne!(t.starts(), [0, 48, 96]);
+    t.app.undo_step().expect("one step");
+    assert_eq!((t.starts(), t.app.history.last()), (vec![0, 48, 96], steps));
+}
+
+#[test]
+fn numbers_that_are_too_large_are_no_times() {
+    assert_eq!((from_timecode("1:2:03", 24.0), from_timecode("50", 24.0)), (Some(62 * 24 + 3), Some(50)));
+    for text in ["178956971:0", "99999999:0:0", "4294967295:4294967295:4294967295:4294967295", "1000001", "x"] {
+        assert_eq!(from_timecode(text, 24.0), None, "{text}");
+    }
+}
+
+#[test]
+fn alt_on_the_way_trims_one_clip_alone() {
+    let mut p = shots(1, 48);
+    let sound = p.add_media(Source::Sound(Arc::new(Clip::new("a.wav", wav(4.0)))));
+    let cut = p.film_mut();
+    cut.audio[0].strips.push(Arc::new(Strip { link: Some(5), ..Strip::new(sound, 0, 48) }));
+    Arc::make_mut(&mut cut.video[0].strips[0]).link = Some(5);
+    let mut t = Trial::new(p);
+    let from = t.at(Place::video(0), 48.0) - vec2(2.0, 0.0);
+    let lens = |t: &Trial| t.app.cut().strips().map(|(_, s)| s.len).collect::<Vec<_>>();
+    t.app.prefs.film.snap = false;
+    t.to(from);
+    t.button(from, LEFT, true);
+    t.to(from - vec2(100.0, 0.0));
+    let both = lens(&t);
+    assert!(both[0] < 48 && both[0] == both[1], "{both:?}");
+    t.keys = Modifiers::ALT;
+    t.to(from - vec2(101.0, 0.0));
+    assert_eq!(lens(&t)[1], 48, "only the picture");
+    t.keys = Modifiers::NONE;
+    t.to(from - vec2(102.0, 0.0));
+    t.button(from - vec2(102.0, 0.0), LEFT, false);
+    let both = lens(&t);
+    assert!(both[0] < 48 && both[0] == both[1], "{both:?}");
+}
+
+#[test]
+fn what_is_not_in_the_project_any_more_cannot_be_inserted() {
+    let mut t = Trial::new(shots(1, 48));
+    let source = t.app.edit("Import", |p, _| p.add_media(Source::Sound(Arc::new(Clip::new("a.wav", wav(1.0))))));
+    t.app.film.bin.picked = vec![source];
+    t.wait();
+    assert!(t.app.can_film(Do::Insert));
+    t.app.undo_step().expect("the import");
+    assert!(t.app.film.bin.picked.is_empty() && !t.app.can_film(Do::Insert));
 }

@@ -6,6 +6,7 @@ use harfrust::Tag;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// One style of a font family.
@@ -33,8 +34,23 @@ pub fn all() -> &'static [Face] {
     ALL.get_or_init(|| {
         let mut files = Vec::new();
         folders().iter().for_each(|d| list(d, 0, &mut files));
-        use rayon::prelude::*;
-        let mut out: Vec<Face> = files.par_iter().flat_map_iter(|f| faces(f)).collect();
+        // On threads of its own. One of those that draw pictures would do others
+        // of them while it waits, and those with a title would wait for it.
+        let next = AtomicUsize::new(0);
+        let some = || {
+            let more = std::iter::from_fn(|| {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                Some((i, faces(files.get(i)?)))
+            });
+            more.collect::<Vec<_>>()
+        };
+        let mut read: Vec<(usize, Vec<Face>)> = std::thread::scope(|s| {
+            let count = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+            let threads: Vec<_> = (0..count).map(|_| s.spawn(some)).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+        });
+        read.sort_by_key(|r| r.0);
+        let mut out: Vec<Face> = read.into_iter().flat_map(|r| r.1).collect();
         // Those that start with a dot are for the system itself.
         out.retain(|f| !f.family.is_empty() && !f.family.starts_with('.'));
         let key = |f: &Face| (f.family.to_lowercase(), f.italic, f.weight as i32, f.style.clone());
@@ -209,6 +225,8 @@ const WIDE: [&str; 14] = [
 fn open(family: &str, style: &str) -> Option<Font> {
     static OPEN: LazyLock<Mutex<Vec<((String, String), Option<Font>)>>> = LazyLock::new(Default::default);
     let key = (family.to_owned(), style.to_owned());
+    // Before anybody has to wait for the list of open ones.
+    let all = all();
     let mut open = OPEN.lock().unwrap();
     if let Some(o) = open.iter().find(|o| o.0 == key) {
         return o.1.clone();
@@ -223,7 +241,7 @@ fn open(family: &str, style: &str) -> Option<Font> {
     if open.len() >= 32 {
         open.remove(0);
     }
-    let font = nearest(all(), family, style).and_then(load);
+    let font = nearest(all, family, style).and_then(load);
     open.push((key, font.clone()));
     font
 }

@@ -213,8 +213,13 @@ impl Strip {
     /// The part of its source that a strip has as long as it is whole: from
     /// where on, how long, and how fast.
     pub fn whole_of(&self, p: &Project) -> Option<(f64, u32, f64)> {
+        self.whole_in(p, |id| p.shot_by_id(id))
+    }
+
+    /// The same, for somebody who has a quicker way to find a shot.
+    fn whole_in<'a>(&self, p: &Project, shot: impl Fn(u64) -> Option<&'a Arc<crate::Shot>>) -> Option<(f64, u32, f64)> {
         match &self.source {
-            Source::Shot(id) => p.shot_by_id(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start, 1.0)),
+            Source::Shot(id) => shot(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start, 1.0)),
             Source::Linked(l) => Some(l.extent().span(p.fps)).map(|(from, len)| (from, len, 1.0)),
             Source::Part(o) => o.scene.extent().part(&o.piece()?.which, p.fps),
             _ => None,
@@ -408,6 +413,15 @@ impl Track {
         let len = b.dissolve.min(a.len.min(b.len).max(1));
         Some((b.start - len / 2, len))
     }
+
+    /// How long strip `i` really takes to appear and to go away: never longer
+    /// than it is there, and not at all where it dissolves instead.
+    pub fn fades(&self, i: usize) -> [u32; 2] {
+        let s = &self.strips[i];
+        let next = (i + 1 < self.strips.len()).then(|| self.dissolve(i + 1)).flatten();
+        let turns = [self.dissolve(i), next];
+        [0, 1].map(|e| if turns[e].is_some() { 0 } else { s.fade[e].min(s.len) })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -573,6 +587,19 @@ impl Cut {
         self.is_free(id).then(|| self.strip_mut(id))?
     }
 
+    /// Those of these strips that there are, in the order of the tracks.
+    pub fn picked(&self, ids: &[u64]) -> impl Iterator<Item = (Place, &Arc<Strip>)> {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        self.strips().filter(move |(_, s)| ids.contains(&s.id))
+    }
+
+    /// Changes each of these strips that is not on a locked track.
+    pub fn change_all(&mut self, ids: &[u64], mut f: impl FnMut(&mut Strip)) {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        let open = self.tracks_mut().filter(|t| !t.locked).flat_map(|t| &mut t.strips);
+        open.filter(|s| ids.contains(&s.id)).for_each(|s| f(Arc::make_mut(s)));
+    }
+
     pub fn has_track(&self, at: Place) -> bool {
         at.track < if at.video { self.video.len() } else { self.audio.len() }
     }
@@ -720,7 +747,13 @@ impl Project {
     /// them. What comes after them moves along. True if anything had to change.
     pub fn follow_shots(&mut self) -> bool {
         let (given, mut any) = (self.given(), false);
+        let shots: HashMap<u64, Arc<crate::Shot>> = self.shots.iter().map(|s| (s.id, s.clone())).collect();
         for i in 0..self.cuts.len() {
+            // This is asked for after every edit, and mostly there is nothing to
+            // do.
+            if self.cuts[i].is_up_to_date(self, &shots, &given) {
+                continue;
+            }
             let mut cut = (*self.cuts[i]).clone();
             cut.give(self, &given);
             cut.follow(self);

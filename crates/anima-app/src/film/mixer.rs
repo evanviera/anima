@@ -8,7 +8,7 @@ use crate::commands::{self, Cmd};
 use crate::theme::{self, Icon};
 use anima_core::film::mixer::MAX_GROUPS;
 use anima_core::film::{Cut, Group, Place, Track, MASTER};
-use anima_core::sound::effects::{Effect, Kind, Knob, Preset, DUCK};
+use anima_core::sound::effects::{Effect, Kind, Knob, Preset, Unit, DUCK};
 use anima_core::sound::{eq_at, Mix};
 use anima_core::Project;
 use egui::{
@@ -90,7 +90,7 @@ impl Mixer {
         self.measured.as_ref().map(|m| m.whole)
     }
 
-    fn pick(&mut self, channel: u64, effect: Option<u64>) {
+    pub(super) fn pick(&mut self, channel: u64, effect: Option<u64>) {
         if self.picked != Some(channel) || effect.is_some() {
             self.effect = effect;
         }
@@ -123,6 +123,27 @@ fn fader_at(volume: f32) -> f32 {
 }
 fn volume_at(fader: f32) -> f32 {
     Track::MAX_VOLUME * fader.clamp(0.0, 1.0).powi(4)
+}
+
+/// The same for left and right: "Left 30", "R 20", "Middle", or a number from
+/// -100 to 100.
+fn typed_pan(text: &str) -> Option<f64> {
+    let text = text.trim().to_lowercase();
+    let side = text.chars().next()?;
+    let number = || typed(text.trim_start_matches(|c: char| c.is_alphabetic() || c.is_whitespace())).map(f64::abs);
+    match side {
+        'm' | 'c' => Some(0.0),
+        'l' => Some(-number().unwrap_or(100.0)),
+        'r' => Some(number().unwrap_or(100.0)),
+        _ => typed(&text),
+    }
+}
+
+/// The same for a time. Seconds are a thousand times as much.
+fn typed_ms(text: &str) -> Option<f64> {
+    let seconds =
+        text.trim().to_lowercase().trim_end_matches("ec").ends_with('s') && !text.to_lowercase().contains("ms");
+    typed(text).map(|v| if seconds { v * 1000.0 } else { v })
 }
 
 /// A number that somebody typed, perhaps with what it counts.
@@ -186,8 +207,7 @@ impl App {
             self.drop_drag();
             // Nobody should change what they do not see.
             let f = &mut self.film;
-            f.selected.clear();
-            (f.edge, f.gap, f.joint) = (None, None, None);
+            f.select(Vec::new());
             f.on_source = false;
         }
     }
@@ -204,6 +224,9 @@ impl App {
 
     /// Adds an effect at the end of a channel, or before the limiter there.
     fn add_effect(&mut self, channel: u64, kind: Kind, preset: Option<&Preset>) {
+        if !self.has_room(channel) {
+            return;
+        }
         let mut e = Effect::new(kind);
         self.set_preset(channel, &mut e, preset);
         let id = e.id;
@@ -211,6 +234,15 @@ impl App {
             cut.channel_mut(channel).into_iter().for_each(|c| c.insert(e.clone()));
         });
         self.film.mixer.pick(channel, Some(id));
+    }
+
+    /// Whether a channel can have one more effect, and says so if not.
+    fn has_room(&mut self, channel: u64) -> bool {
+        let room = self.cut().has_room(channel);
+        if !room {
+            self.toast("There are too many effects already");
+        }
+        room
     }
 
     /// A preset may be about another channel: music is turned down by speech.
@@ -612,7 +644,7 @@ fn channel(app: &mut App, ui: &mut Ui, r: Rect, c: &Column, h: &Heights, cut: &C
     let value = next(VALUE);
     let mut v = db(ch.volume).max(SILENT);
     let field = db_field(&mut v, SILENT..=db(Track::MAX_VOLUME));
-    let field = ui.scope(|ui| {
+    let field = ui.push_id(("mix-db", c.id), |ui| {
         ui.style_mut().override_font_id = Some(FontId::proportional(11.0));
         ui.spacing_mut().interact_size.y = VALUE - 2.0;
         ui.spacing_mut().button_padding.y = 0.0;
@@ -741,15 +773,18 @@ fn effect_menu(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect) {
             ui.close();
         }
     }
-    ui.menu_button("Copy to", |ui| {
+    long_menu(ui, "Copy to", |ui| {
         let others = cut.tracks().map(|(_, t)| t.id).chain(cut.groups.iter().map(|g| g.id)).chain([MASTER]);
         for id in others.filter(|id| *id != channel) {
             if ui.button(cut.channel_name(id).unwrap_or_default()).clicked() {
+                ui.close();
+                if !app.has_room(id) {
+                    return;
+                }
                 let mut copy = e.copy();
                 // Nothing reacts to itself in this way.
                 copy.listens = copy.listens.filter(|to| *to != id);
                 app.mix("Copy effect", 0, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.insert(copy.clone())));
-                ui.close();
             }
         }
     });
@@ -758,6 +793,14 @@ fn effect_menu(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect) {
         app.delete_effect();
         ui.close();
     }
+}
+
+/// A menu of channels. If there are too many for the window, it scrolls.
+fn long_menu(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) -> egui::InnerResponse<Option<()>> {
+    let height = (ui.ctx().content_rect().height() * 0.6).max(120.0);
+    ui.menu_button(name, |ui| {
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| add(ui));
+    })
 }
 
 /// The row below the effects: how many there are that have no room, and more.
@@ -802,7 +845,13 @@ fn goes_to(app: &mut App, ui: &mut Ui, id: u64, cut: &Cut) {
     let list = std::iter::once((None, "Master")).chain(cut.groups.iter().map(|g| (Some(g.id), &*g.name)));
     for (to, name) in list {
         if ui.selectable_label(now == to, name).clicked() {
-            app.mix("Send track to", 0, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.to = to));
+            app.mix("Send track to", 0, |cut| {
+                if let Some(c) = cut.channel_mut(id) {
+                    c.to = to;
+                    // It has all of it now.
+                    to.into_iter().for_each(|to| c.send(to, None));
+                }
+            });
             ui.close();
         }
     }
@@ -931,7 +980,7 @@ fn pan(app: &mut App, ui: &mut Ui, r: Rect, id: u64, now: f32) {
     }
     if let Some(v) = dragged(app, ui, &b, (now + 1.0) / 2.0, |d| d.x / r.width()) {
         let v = v * 2.0 - 1.0;
-        let v = if v.abs() < 0.04 { 0.0 } else { (v * 100.0).round() / 100.0 };
+        let v = if v.abs() < 0.04 && !ui.input(|i| i.modifiers.shift) { 0.0 } else { (v * 100.0).round() / 100.0 };
         app.mix("Pan", app.mix_key(id, 2), |cut| cut.channel_mut(id).into_iter().for_each(|c| c.pan = v));
     }
     if b.double_clicked() {
@@ -1008,9 +1057,9 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     });
     row(ui, "Pan", "", |ui| {
         let mut v = c.pan * 100.0;
-        if slider(app, ui, &mut v, (-100.0, 100.0), false, |v| pan_text(v / 100.0), typed) {
+        if slider(app, ui, &mut v, (-100.0, 100.0), false, |v| pan_text(v / 100.0), typed_pan) {
             // The middle is easy to find with the mouse.
-            let near = v.abs() < 3.0 && ui.ctx().dragged_id().is_some();
+            let near = v.abs() < 3.0 && ui.ctx().dragged_id().is_some() && !ui.input(|i| i.modifiers.shift);
             let v = if near { 0.0 } else { v.round() / 100.0 };
             app.mix("Pan", app.mix_key(id, 2), |cut| cut.channel_mut(id).into_iter().for_each(|c| c.pan = v));
         }
@@ -1018,7 +1067,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     if is_track {
         row(ui, "Goes to", "", |ui| {
             let now = c.to.and_then(|id| cut.group(id)).map_or("Master", |g| &g.name);
-            ui.menu_button(now, |ui| goes_to(app, ui, id, &cut));
+            long_menu(ui, now, |ui| goes_to(app, ui, id, &cut));
         });
     }
     if id == MASTER {
@@ -1028,8 +1077,11 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     }
 
     super::inspector::section(ui, "Effects");
+    // The same one until the end, or what is typed there would be lost by a click
+    // on another one.
+    let open = app.film.mixer.effect;
     for e in &c.effects {
-        effect(app, ui, id, e, &cut);
+        ui.push_id(e.id, |ui| effect(app, ui, id, e, &cut, open == Some(e.id)));
     }
     if c.effects.is_empty() {
         ui.weak("None yet. They are heard from above to below.");
@@ -1068,24 +1120,29 @@ fn sends(app: &mut App, ui: &mut Ui, id: u64, cut: &Cut) {
     super::inspector::section(ui, "Sends");
     for s in &c.sends {
         let Some(g) = cut.group(s.to) else { continue };
-        row(ui, &g.name, "How much of it goes there as well", |ui| {
-            let mut v = db(s.amount).max(SILENT);
-            ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(30.0);
-            let a = ui.add(egui::Slider::new(&mut v, SILENT..=db(Track::MAX_VOLUME)).show_value(false));
-            let b = ui.add(db_field(&mut v, SILENT..=db(Track::MAX_VOLUME)));
-            if a.drag_started() || b.drag_started() {
-                app.film.view.drags += 1;
-            }
-            if a.changed() || is_new(&b, &db_text(db(s.amount).max(SILENT)), &db_text(v)) {
-                let key = app.mix_key(id ^ s.to.rotate_left(7), 3);
-                app.mix("Send", key, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.send(s.to, Some(gain(v)))));
-            }
-            if theme::icon_button(ui, Icon::Trash, 18.0, false, "Do not send it there").clicked() {
-                app.mix("Remove send", 0, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.send(s.to, None)));
-            }
+        let tip = "How much of it goes there as well";
+        ui.push_id(s.to, |ui| {
+            row(ui, &g.name, tip, |ui| {
+                let mut v = db(s.amount).max(SILENT);
+                ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(30.0);
+                let a = ui.add(egui::Slider::new(&mut v, SILENT..=db(Track::MAX_VOLUME)).show_value(false));
+                let b = ui.add(db_field(&mut v, SILENT..=db(Track::MAX_VOLUME)));
+                if a.drag_started() || b.drag_started() {
+                    app.film.view.drags += 1;
+                }
+                if a.changed() || is_new(&b, &db_text(db(s.amount).max(SILENT)), &db_text(v)) {
+                    let key = app.mix_key(id ^ s.to.rotate_left(7), 3);
+                    app.mix("Send", key, |cut| {
+                        cut.channel_mut(id).into_iter().for_each(|c| c.send(s.to, Some(gain(v))))
+                    });
+                }
+                if theme::icon_button(ui, Icon::Trash, 18.0, false, "Do not send it there").clicked() {
+                    app.mix("Remove send", 0, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.send(s.to, None)));
+                }
+            })
         });
     }
-    let r = ui.menu_button("Send to", |ui| {
+    let r = long_menu(ui, "Send to", |ui| {
         let free = |g: &&Group| c.sent_to(g.id).is_none() && cut.can_send(id, g.id);
         let mut to = None;
         for g in cut.groups.iter().filter(free) {
@@ -1111,8 +1168,7 @@ fn sends(app: &mut App, ui: &mut Ui, id: u64, cut: &Cut) {
     r.response.on_hover_text("A part of it goes to a group as well, such as a reverb that others share");
 }
 
-fn effect(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect, cut: &Cut) {
-    let open = app.film.mixer.effect == Some(e.id);
+fn effect(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect, cut: &Cut, open: bool) {
     let frame = egui::Frame::NONE.fill(theme::SUNKEN).corner_radius(4.0).inner_margin(egui::Margin::symmetric(7, 5));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1187,14 +1243,19 @@ fn set_effect(app: &mut App, channel: u64, key: u64, new: Effect) {
 fn knob(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect, i: u64, k: &'static Knob, now: f32) {
     row(ui, k.label, k.tip, |ui| {
         let mut v = now;
-        let changed = if k.unit == anima_core::sound::effects::Unit::Switch {
+        let changed = if k.unit == Unit::Switch {
             let mut on = now >= 0.5;
             let r = ui.checkbox(&mut on, "");
             v = on as u8 as f32;
             r.changed()
         } else {
             let off = if k.key == "high_cut" { k.range.1 } else { k.range.0 };
-            let read = |s: &str| if s.trim().eq_ignore_ascii_case("off") { Some(off as f64) } else { typed(s) };
+            let ms = k.unit == Unit::Milliseconds;
+            let read = |s: &str| match s.trim() {
+                s if s.eq_ignore_ascii_case("off") => Some(off as f64),
+                s if ms => typed_ms(s),
+                s => typed(s),
+            };
             slider(app, ui, &mut v, k.range, k.is_log(), |v| k.text(v), read)
         };
         if changed {
@@ -1210,7 +1271,7 @@ fn listens(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect, cut: &Cut) {
     row(ui, "Reacts to", "Its own sound, or another channel: music gets quieter while somebody speaks", |ui| {
         let name = |id: u64| cut.channel_name(id).unwrap_or_default().to_owned();
         let now = e.listens.map_or("Its own sound".into(), name);
-        ui.menu_button(now, |ui| {
+        long_menu(ui, &now, |ui| {
             let others = cut.groups.iter().map(|g| g.id).chain(cut.tracks().map(|(_, t)| t.id));
             let list = std::iter::once(None).chain(others.filter(|id| *id != channel).map(Some));
             for to in list {
@@ -1272,8 +1333,8 @@ fn curve(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect) {
     ];
     for (i, (at, much)) in handles.into_iter().enumerate() {
         let k = |key: &str| e.kind.knobs().iter().find(|k| k.key == key).expect("it has this knob");
-        let c = pos2(x(e.value(at)), y(much.map_or(0.0, |m| e.value(m))))
-            .clamp(r.min + Vec2::splat(6.0), r.max - Vec2::splat(6.0));
+        let real = pos2(x(e.value(at)), y(much.map_or(0.0, |m| e.value(m))));
+        let c = real.clamp(r.min + Vec2::splat(6.0), r.max - Vec2::splat(6.0));
         let b = ui.interact(
             Rect::from_center_size(c, Vec2::splat(16.0)),
             Id::unique(("eq", e.id, at)),
@@ -1283,14 +1344,23 @@ fn curve(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect) {
         p.circle(c, 4.5, fill, Stroke::new(1.3, color));
         if b.drag_started() {
             app.film.view.drags += 1;
-            ui.data_mut(|d| d.insert_temp(b.id, c));
+            ui.data_mut(|d| d.insert_temp(b.id, real));
         }
         let mut new = e.clone();
         if b.dragged() {
-            let to = ui.data(|d| d.get_temp::<Pos2>(b.id)).unwrap_or(c) + b.drag_delta();
+            let by = b.drag_delta();
+            let to = ui.data(|d| d.get_temp::<Pos2>(b.id)).unwrap_or(real) + by;
             ui.data_mut(|d| d.insert_temp(b.id, to));
-            new.set(at, LOW * (HIGH / LOW).powf((to.x - r.left()) / r.width()));
-            if let Some(m) = much {
+            // A cut that is off is at the border, and stays off for a little.
+            let part = match (to.x - r.left()) / r.width() {
+                v if much.is_none() && v < 0.02 => 0.0,
+                v if much.is_none() && v > 0.98 => 1.0,
+                v => v,
+            };
+            if by.x != 0.0 {
+                new.set(at, LOW * (HIGH / LOW).powf(part));
+            }
+            if let Some(m) = much.filter(|_| by.y != 0.0) {
                 let v = (r.center().y - to.y) / (r.height() / 2.0) * TALL;
                 new.set(m, if v.abs() < 0.4 { 0.0 } else { v });
             }
@@ -1376,6 +1446,16 @@ mod tests {
         assert_eq!(
             (typed("-6,5 dB"), typed(" 1.2 kHz"), typed("3k"), typed("x")),
             (Some(-6.5), Some(1200.0), Some(3000.0), None)
+        );
+        for (text, v) in
+            [("Left 30", -30.0), ("l", -100.0), ("R 20", 20.0), ("Middle", 0.0), ("centre", 0.0), ("-7", -7.0)]
+        {
+            assert_eq!(typed_pan(text), Some(v), "{text}");
+        }
+        assert_eq!(typed_pan(&pan_text(-0.5)), Some(-50.0));
+        assert_eq!(
+            (typed_ms("2 s"), typed_ms("1,5sec"), typed_ms("20 ms"), typed_ms("7")),
+            (Some(2000.0), Some(1500.0), Some(20.0), Some(7.0))
         );
         assert_eq!(
             (pan_text(0.0), pan_text(-0.5), pan_text(1.0)),

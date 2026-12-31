@@ -178,8 +178,8 @@ impl App {
     /// The selected clips at the playhead, or else the one that is there.
     fn at_head(&self) -> Vec<u64> {
         let (cut, f) = (self.cut(), self.film.frame);
-        let at = |id: &u64| cut.strip(*id).is_some_and(|s| s.contains(f));
-        let list: Vec<u64> = self.film.selected.iter().copied().filter(at).collect();
+        let list: Vec<u64> =
+            cut.picked(&self.film.selected).filter(|(_, s)| s.contains(f)).map(|(_, s)| s.id).collect();
         if list.is_empty() {
             self.here()
                 .map_or(Vec::new(), |id| if self.prefs.film.linked { self.cut().linked(&[id]) } else { vec![id] })
@@ -227,11 +227,11 @@ impl App {
             Do::Detach => self.subject().and_then(|id| cut.strip(id)).is_some_and(|s| !s.silent && self.has_sound(s)),
             Do::Whole => {
                 let trimmed = |s: &Arc<Strip>| s.can_be_whole() && !s.whole;
-                self.subjects().iter().filter_map(|id| cut.strip(*id)).any(trimmed)
+                cut.picked(&self.subjects()).any(|(_, s)| trimmed(s))
             }
             Do::ResetZoom => {
                 let zoomed = |s: &Arc<Strip>| !anima_core::camera::untouched(&s.view);
-                self.subjects().iter().filter_map(|id| cut.strip(*id)).any(zoomed)
+                cut.picked(&self.subjects()).any(|(_, s)| zoomed(s))
             }
             Do::ClearMarks | Do::GoToIn | Do::GoToOut => match &self.film.source {
                 Some(s) if self.film.on_source => s.marks.is_some(),
@@ -253,18 +253,20 @@ impl App {
 
     fn scenes_among(&self, f: impl Fn(&Source) -> bool) -> bool {
         let cut = self.cut();
-        self.subjects().iter().filter_map(|id| cut.strip(*id)).any(|s| f(&s.source))
+        let any = cut.picked(&self.subjects()).any(|(_, s)| f(&s.source));
+        any
     }
 
     fn linked_selection(&self) -> bool {
         let cut = self.cut();
-        self.film.selected.iter().filter_map(|id| cut.strip(*id)).any(|s| s.link.is_some())
+        let any = cut.picked(&self.film.selected).any(|(_, s)| s.link.is_some());
+        any
     }
 
     /// Whether a picture clip can be heard.
     pub fn has_sound(&self, s: &Strip) -> bool {
         match &s.source {
-            Source::Shot(id) => self.project.shot_by_id(*id).is_some_and(|s| !s.sounds.is_empty()),
+            Source::Shot(id) => self.shot_of(*id).is_some_and(|s| !s.sounds.is_empty()),
             Source::Movie(m) => m.sound.is_some(),
             Source::Linked(_) | Source::Part(_) => self.scene_mix(&s.source).is_some_and(|m| !m.is_empty()),
             Source::Sound(_) => true,
@@ -336,7 +338,8 @@ impl App {
             Cmd::Paste => self.paste_strips(false),
             Cmd::SelectAll => {
                 let cut = self.cut();
-                self.film.selected = cut.strips().filter(|(at, _)| !cut.track(*at).locked).map(|(_, s)| s.id).collect();
+                let free = cut.strips().filter(|(at, _)| !cut.track(*at).locked);
+                self.film.select(free.map(|(_, s)| s.id).collect());
             }
             Cmd::Deselect | Cmd::Cancel => {
                 if self.drop_drag() {
@@ -345,8 +348,7 @@ impl App {
                 self.stop();
                 let f = &mut self.film;
                 let nothing = f.selected.is_empty() && f.edge.is_none() && f.gap.is_none() && f.joint.is_none();
-                (f.edge, f.gap, f.joint) = (None, None, None);
-                f.selected.clear();
+                f.select(Vec::new());
                 if nothing && f.tool != Tool::Select {
                     f.tool = Tool::Select;
                 } else if nothing && f.source.is_some() {
@@ -360,8 +362,7 @@ impl App {
 
     fn copy_strips(&mut self, ctx: &egui::Context) {
         let cut = self.cut();
-        let of = |id: &u64| cut.find(*id).map(|(at, i)| (at, (*cut.track(at).strips[i]).clone()));
-        self.film.clip = self.film.selected.iter().filter_map(of).collect();
+        self.film.clip = cut.picked(&self.film.selected).map(|(at, s)| (at, (**s).clone())).collect();
         if self.film.clip.is_empty() {
             self.toast("Select a clip to copy it");
         } else {
@@ -459,8 +460,7 @@ impl App {
             }
             Do::Reverse => {
                 let (cut, ids) = (self.cut(), self.subjects());
-                let list: Vec<(u64, f64)> =
-                    ids.iter().filter_map(|id| cut.strip(*id)).map(|s| (s.id, s.speed)).collect();
+                let list: Vec<(u64, f64)> = cut.picked(&ids).map(|(_, s)| (s.id, s.speed)).collect();
                 self.try_cut("Play backwards", 0, |_, c| {
                     for (id, speed) in list.into_iter().filter(|(_, s)| *s != 0.0) {
                         super::drag::only(c, &[id], |c| c.set_speed(&[id], -speed, false));
@@ -468,11 +468,17 @@ impl App {
                 });
             }
             Do::Freeze => {
-                let Some(id) = self.at_head().first().copied() else { return };
+                let cut = self.cut();
+                // A sound cannot stand still.
+                let picture = |id: &u64| cut.find(*id).is_some_and(|(at, _)| at.video);
+                let Some(id) = self.at_head().into_iter().find(picture) else { return };
+                if self.is_held(&[id]) {
+                    return;
+                }
                 let mut made = None;
                 self.try_cut("Freeze", 0, |_, c| made = c.freeze(id, frame));
                 if let Some(id) = made {
-                    self.film.selected = vec![id];
+                    self.film.select(vec![id]);
                     self.toast("The picture stands still from here to the end of the clip");
                 }
             }
@@ -493,7 +499,7 @@ impl App {
                 if self.is_held(&ids) {
                     return;
                 }
-                ids.retain(|id| cut.is_free(*id));
+                ids = cut.picked(&ids).filter(|(at, _)| !cut.track(*at).locked).map(|(_, s)| s.id).collect();
                 if ids.len() == 1 && cut.strip(ids[0]).is_some_and(|s| s.link.is_none()) {
                     return self.toast("The other one is on a locked track");
                 }
@@ -506,16 +512,16 @@ impl App {
                 let mut made = None;
                 self.try_cut("Detach sound", 0, |_, c| made = c.detach_sound(id));
                 if let Some(sound) = made {
-                    self.film.selected = vec![id, sound];
+                    self.film.select(vec![id, sound]);
                     self.toast(crate::keys::in_words(
-                        "The sound has a clip of its own. Press Alt on the way to move or trim only one of the two",
+                        "The sound has a clip of its own. Press Alt on the way to trim only one of the two",
                     ));
                 }
             }
             Do::Enable => {
                 let ids = self.subjects();
                 let cut = self.cut();
-                let on = !ids.iter().any(|id| cut.is_free(*id) && cut.strip(*id).is_some_and(|s| s.on));
+                let on = !cut.picked(&ids).any(|(at, s)| !cut.track(at).locked && s.on);
                 self.edit_strips(if on { "Switch on" } else { "Switch off" }, 0, &ids, |s| s.on = on);
             }
             Do::Whole => {
@@ -593,7 +599,7 @@ impl App {
             }
             Do::MarkClip => {
                 let (cut, ids) = (self.cut(), self.subjects());
-                let list = || ids.iter().filter_map(|id| cut.strip(*id));
+                let list = || cut.picked(&ids).map(|(_, s)| s);
                 let (Some(a), Some(b)) = (list().map(|s| s.start).min(), list().map(|s| s.end() - 1).max()) else {
                     return;
                 };
@@ -670,7 +676,7 @@ impl App {
                     p.cut = p.cuts.len() - 1;
                 });
                 let name = self.cut().name.clone();
-                self.film.selected.clear();
+                self.film.select(Vec::new());
                 self.toast(format!("This is “{name}” now. The other one stays as it was"));
             }
             Do::Send => self.send_film(),
@@ -750,9 +756,13 @@ impl App {
             return self.toast("Move the playhead into a clip to cut it");
         }
         // What was selected stays selected on both sides of the cut.
-        if !self.film.selected.is_empty() && ids.is_some() {
-            self.film.selected.extend(made);
-        }
+        let cut = self.cut();
+        let before = |id: &u64| {
+            let (at, i) = cut.find(*id)?;
+            Some(cut.track(at).strips.get(i.checked_sub(1)?)?.id)
+        };
+        made.retain(|id| before(id).is_some_and(|id| self.film.selected.contains(&id)));
+        self.film.selected.extend(made);
     }
 
     fn delete(&mut self, ripple: bool) {
@@ -766,7 +776,7 @@ impl App {
             return;
         }
         let ids = std::mem::take(&mut self.film.selected);
-        let start = ids.iter().filter_map(|id| self.cut().strip(*id).map(|s| s.start)).min();
+        let start = self.cut().picked(&ids).map(|(_, s)| s.start).min();
         let label = if ids.len() == 1 { "Delete clip" } else { "Delete clips" };
         if !self.try_cut(label, 0, |_, c| _ = c.remove(&ids, ripple)) {
             self.toast("These clips are on a locked track");
@@ -793,8 +803,9 @@ impl App {
                 into.extend(t.strips.get(i).filter(|_| joined(t, i)).map(|s| s.id));
             }
         } else if picked.len() > 1 {
+            let ids: HashSet<u64> = picked.iter().copied().collect();
             for (_, t) in cut.tracks() {
-                let both = |i: &usize| picked.contains(&t.strips[*i].id) && picked.contains(&t.strips[*i - 1].id);
+                let both = |i: &usize| ids.contains(&t.strips[*i].id) && ids.contains(&t.strips[*i - 1].id);
                 into.extend((1..t.strips.len()).filter(both).filter(|i| joined(t, *i)).map(|i| t.strips[i].id));
             }
         }
@@ -809,7 +820,7 @@ impl App {
         if into.is_empty() {
             return self.toast("There is no cut between two clips here. Fades are at the upper corners of a clip");
         }
-        let all = into.iter().all(|id| cut.strip(*id).is_some_and(|s| s.dissolve > 0));
+        let all = cut.picked(&into).all(|(_, s)| s.dissolve > 0);
         let label = if all { "Remove dissolve" } else { "Dissolve" };
         if self.is_held(&into) {
             return;
@@ -837,12 +848,11 @@ impl App {
 
     /// Puts clips after everything else on their track.
     pub fn append(&mut self, strips: Vec<Strip>) {
-        let Some(first) = strips.first() else { return };
-        let (cut, place) = (self.cut(), self.track_for(&first.source));
-        let list = if place.video { &cut.video } else { &cut.audio };
-        let at = list.get(place.track).map_or(0, |t| t.end());
-        let n = strips.len();
-        let Some(end) = self.put_strips("Add to the film", strips, at, false) else { return };
+        let (cut, n) = (self.cut(), strips.len());
+        // Pictures and sounds each go to the end of their own track.
+        let end = |at: Place| if at.video { &cut.video } else { &cut.audio }.get(at.track).map_or(0, |t| t.end());
+        let ends = [end(Place::audio(self.film.targets[1])), end(Place::video(self.film.targets[0]))];
+        let Some(end) = self.put_after("Add to the film", strips, ends, false) else { return };
         self.film.on_source = false;
         self.go_to(end.saturating_sub(1));
         if n > 1 {
@@ -891,6 +901,10 @@ impl App {
             (None, Some(g)) if g.end != u32::MAX => (g.start, g.end - g.start, false),
             (None, g) => (g.map_or(frame, |g| g.start), usual, false),
         };
+        if t.locked {
+            let text = format!("Track {} is locked", t.name);
+            return self.toast(text);
+        }
         // In the list of shots it follows the one before it.
         let before = t.strips.iter().rev().filter(|s| s.start < start).find_map(|s| match s.source {
             Source::Shot(id) => self.project.shots.iter().position(|s| s.id == id),
@@ -913,8 +927,7 @@ impl App {
             let i = p.cut;
             p.cuts[i] = Arc::new(cut);
         });
-        self.film.selected = vec![id];
-        self.film.gap = None;
+        self.film.select(vec![id]);
         self.film.on_source = false;
         self.go_to(start);
         self.toast(match home {

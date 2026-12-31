@@ -131,7 +131,7 @@ impl App {
             let track = cut.free_audio(&strip.range(), r.track);
             cut.place(vec![(Place::audio(track), strip)], false);
         });
-        self.film.selected = vec![id];
+        self.film.select(vec![id]);
         self.toast(format!("“{name}” is on the timeline"));
     }
 }

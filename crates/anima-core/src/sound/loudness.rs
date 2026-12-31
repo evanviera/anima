@@ -96,7 +96,9 @@ impl Loudness {
     /// Of all of it. Pauses do not count.
     pub fn whole(&self) -> Option<f32> {
         let mean = |above: f64| {
-            let all = self.blocks.iter().map(|p| *p as f64).filter(|p| lufs(*p) > above);
+            // Asked many times a second, about hours.
+            let least = 10f64.powf((above + 0.691) / 10.0);
+            let all = self.blocks.iter().map(|p| *p as f64).filter(|p| *p > least);
             let (sum, n) = all.fold((0.0, 0), |(s, n), p| (s + p, n + 1));
             (n > 0).then_some(sum / n as f64)
         };
