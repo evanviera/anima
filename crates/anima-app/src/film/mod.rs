@@ -783,6 +783,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> egui::Rect {
     } else {
         panels::menu_bar(app, ui);
         if app.film.mixer.open {
+            // There are no tracks to drop anything on.
+            let files = app.film.drop.take().map(|(paths, _)| paths);
+            app.import_media(files.unwrap_or_default(), None);
             mixer::show(app, ui);
         } else {
             timeline::show(app, ui);

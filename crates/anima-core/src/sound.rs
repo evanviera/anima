@@ -632,6 +632,8 @@ impl Desk<'_> {
         let apart = |s: &Strip| s.source == place.source && s.link.is_some() && s.link == place.link;
         let apart = cut.audio.iter().find(|t| place.silent && t.strips.iter().any(|s| apart(s)));
         let track = apart.map(|t| t.id).or_else(|| Some(cut.track(cut.find(place.id)?.0).id));
+        // Without a mixer they are always as loud as they are.
+        let track = track.filter(|_| cut.is_mixed());
         self.add_own(track, &shot.sounds, zero, heard.start, heard.end);
         let (Some(shift), fps) = (place.shift(), self.fps()) else { return };
         let stretch = Stretch { zero: (shift + zero as f64) / fps, heard };

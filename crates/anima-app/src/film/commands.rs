@@ -135,12 +135,12 @@ impl Do {
 fn is_for_mixer(cmd: Cmd) -> bool {
     use Do::*;
     match cmd {
-        Cmd::Film(d) => match d {
-            Play | Back | Halt | Forward | Loop | PrevFrame | NextFrame | Back5 | Forward5 | PrevCut | NextCut => true,
-            Start | End | MarkIn | MarkOut | ClearMarks | GoToIn | GoToOut | Marker | PrevMarker | NextMarker => true,
-            Draw | Import | AddVideo | AddAudio | Version | Send | Note | Tell | Looks | AddNew | Mixer => true,
-            _ => false,
-        },
+        Cmd::Film(
+            Play | Back | Halt | Forward | Loop | PrevFrame | NextFrame | Back5 | Forward5 | PrevCut | NextCut | Start
+            | End | MarkIn | MarkOut | ClearMarks | GoToIn | GoToOut | Marker | PrevMarker | NextMarker | Draw | Import
+            | AddVideo | AddAudio | Version | Send | Note | Tell | Looks | AddNew | Mixer,
+        ) => true,
+        Cmd::Film(_) => false,
         _ => !matches!(cmd, Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll),
     }
 }
@@ -317,6 +317,10 @@ impl App {
                 }
                 // One should see what is changed.
                 _ if !is_for_mixer(cmd) => self.toggle_mixer(),
+                // The second time, its name is asked for on the timeline.
+                Cmd::Film(Do::Marker) if self.cut().markers.iter().any(|m| m.frame == self.film.frame) => {
+                    self.toggle_mixer();
+                }
                 _ => {}
             }
         }

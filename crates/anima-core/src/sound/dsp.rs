@@ -24,6 +24,14 @@ pub(super) fn from_db(v: f32) -> f32 {
 fn pace(seconds: f32, rate: f32) -> f32 {
     1.0 - (-1.0 / (seconds * rate).max(1.0)).exp()
 }
+/// Silence, if it is as good as that.
+fn calm(v: f32) -> f32 {
+    if v.abs() < NOTHING {
+        0.0
+    } else {
+        v
+    }
+}
 fn loudest(f: Frame) -> f32 {
     f[0].abs().max(f[1].abs())
 }
@@ -180,7 +188,7 @@ impl Compressor {
     }
 
     fn run(&mut self, x: Frame, heard: Frame) -> Frame {
-        self.loud = loudest(heard).max(self.loud * self.fall);
+        self.loud = calm(loudest(heard).max(self.loud * self.fall));
         let over = db(self.loud) - self.threshold;
         let want = match self.duck {
             Some(amount) => {
@@ -191,7 +199,8 @@ impl Compressor {
             None if over >= KNEE / 2.0 => over * self.slope,
             None => (over + KNEE / 2.0).powi(2) / (2.0 * KNEE) * self.slope,
         };
-        self.down += (want - self.down) * if want > self.down { self.attack } else { self.release };
+        let step = if want > self.down { self.attack } else { self.release };
+        self.down = calm(self.down + (want - self.down) * step);
         let gain = from_db(self.gain - self.down);
         x.map(|v| v * gain)
     }
@@ -331,7 +340,7 @@ impl Line {
 
     fn push(&mut self, v: f32) {
         self.at = (self.at + 1) & (self.all.len() - 1);
-        self.all[self.at] = if v.abs() < NOTHING { 0.0 } else { v };
+        self.all[self.at] = calm(v);
     }
 
     /// What it was given some samples ago. 1 is the last one.
@@ -454,7 +463,7 @@ impl Reverb {
             self.sway[i] = [c * tc - s * ts, c * ts + s * tc];
             let sway = self.rate * 0.00012 * (1.0 + s);
             let v = self.walls[i].back(self.lengths[i] + sway);
-            self.dull[i] += (v - self.dull[i]) * self.damp;
+            self.dull[i] = calm(self.dull[i] + (v - self.dull[i]) * self.damp);
             f[i] = self.dull[i] * self.keep[i];
         }
         let side = |c: usize| 0.5 * (f[c] - f[c + 2] + f[c + 4] - f[c + 6]);
@@ -507,7 +516,7 @@ impl Delay {
 
     fn run(&mut self, x: Frame) -> Frame {
         for c in 0..2 {
-            self.dull[c] += (self.lines[c].back(self.time) - self.dull[c]) * self.damp;
+            self.dull[c] = calm(self.dull[c] + (self.lines[c].back(self.time) - self.dull[c]) * self.damp);
         }
         let (d, k) = (self.dull, self.again);
         let same = [x[0] + d[0] * k, x[1] + d[1] * k];
@@ -571,6 +580,16 @@ impl Unit {
         let mut u = Unit { id: e.id, kind: e.kind, rate, works, now: *e.values(), listens, tick: 0, much };
         u.set();
         u
+    }
+
+    /// One that nothing is heard of yet, for an effect that comes while
+    /// something plays.
+    pub fn off(e: &Effect, rate: f32) -> Unit {
+        Unit { much: 0.0, ..Unit::new(e, rate) }
+    }
+
+    pub fn is_heard(&self) -> bool {
+        self.much > 0.0
     }
 
     /// How much later the sound comes out of an effect.
@@ -695,6 +714,32 @@ mod tests {
     fn through(e: &Effect, mut sound: Vec<Frame>) -> Vec<Frame> {
         Unit::new(e, RATE).run(e, Heard::Own, &mut sound);
         sound
+    }
+
+    #[test]
+    fn all_of_them_come_to_rest() {
+        // Numbers that are almost nothing are many times slower than others.
+        for kind in Kind::ALL {
+            let e = effect(kind, &[("low_cut", 80.0), ("low", 3.0), ("time", 0.3), ("release", 50.0)]);
+            let mut u = Unit::new(&e, RATE);
+            u.run(&e, Heard::Own, &mut noise(0.5, 0.5));
+            for second in 0..60 {
+                let mut out = vec![[0.0; 2]; RATE as usize];
+                u.run(&e, Heard::Own, &mut out);
+                let held = [u.down()];
+                let held = held.iter().chain(match &u.works {
+                    Works::Compressor(c) => std::slice::from_ref(&c.loud),
+                    Works::Reverb(r) => &r.dull[..],
+                    Works::Delay(d) => &d.dull[..],
+                    _ => &[],
+                });
+                let all = held.chain(out.iter().flatten());
+                assert!(all.clone().all(|v| *v == 0.0 || v.is_normal()), "{kind:?} after {second} s");
+            }
+            let mut out = vec![[0.0; 2]; 100];
+            u.run(&e, Heard::Own, &mut out);
+            assert_eq!(peak(&out), 0.0, "{kind:?}");
+        }
     }
 
     #[test]

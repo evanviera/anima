@@ -100,9 +100,9 @@ impl State {
                 break;
             }
             let n = (left.max(1.0) as usize).min(out.len() - done);
-            let (time, step) = if back { (p.part.end - t, -step * fast) } else { (p.part.start + t, step * fast) };
+            let (time, way) = if back { (p.part.end - t, -step * fast) } else { (p.part.start + t, step * fast) };
             let round = p.looped.then_some(&p.part);
-            p.engine.render(time, step, rate, round, &mut out[done..done + n]);
+            p.engine.render(time, way, rate, round, &mut out[done..done + n]);
             p.clock += n as f64 * step;
             done += n;
         }
@@ -418,6 +418,24 @@ mod tests {
         close(play(-1.0, true, 390), 0.7);
         assert_eq!(play(-4.0, false, 100), (0.0, false), "it is over");
         close(play(4.0, true, 100), 0.34);
+    }
+
+    #[test]
+    fn it_stays_in_time_at_any_speed() {
+        for (speed, looped) in [(1.0, false), (2.0, false), (-1.0, false), (-2.0, true), (4.0, true), (0.5, true)] {
+            let began = Instant::now();
+            let playing = Playing::new(ramp(), 0.5, 0.2..0.8, looped, speed, began);
+            let mut s =
+                State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+            for i in 0..14 {
+                let mut out = vec![[0.0; 2]; 480];
+                s.fill(began + Duration::from_millis(i * 10), 0.0, 48_000, &mut out);
+                let p = s.playing.as_ref().expect("it goes on");
+                assert!((p.clock - (i + 1) as f64 * 0.01).abs() < 1e-9 && p.gain > 0.9, "{speed} {i}");
+                let want = 0.2 + (0.3 + (i + 1) as f64 * 0.01 * speed).rem_euclid(0.6);
+                assert!((time(out[479]) - want).abs() < 2e-3, "{speed} {i}: {} {want}", time(out[479]));
+            }
+        }
     }
 
     #[test]

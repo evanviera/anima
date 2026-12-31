@@ -61,6 +61,12 @@ impl Channel {
         self.effects.iter_mut().find(|e| e.id == id)
     }
 
+    /// Adds an effect at the end. A limiter there stays the last one.
+    pub fn insert(&mut self, e: Effect) {
+        let last = e.kind != Kind::Limiter && self.effects.last().is_some_and(|e| e.kind == Kind::Limiter);
+        self.effects.insert(self.effects.len() - last as usize, e);
+    }
+
     /// How much of it goes to a group besides.
     pub fn sent_to(&self, group: u64) -> Option<f32> {
         self.sends.iter().find(|s| s.to == group).map(|s| s.amount)
@@ -93,6 +99,9 @@ impl Group {
         a.trim().to_lowercase() == b.trim().to_lowercase()
     }
 }
+
+/// More groups than anybody needs.
+pub const MAX_GROUPS: usize = 100;
 
 /// What most films are made of.
 pub const USUAL_GROUPS: [&str; 3] = ["Dialogue", "Music", "Effects"];
@@ -245,6 +254,11 @@ impl Cut {
         // It has all of it already.
         let there = self.place_of(from).is_some() && self.channel(from).is_some_and(|c| c.to == Some(to));
         !there && (self.group(from).is_none() || target.channel.sends.is_empty() && !gets(from))
+    }
+
+    /// Whether it could go to a group that is yet to be made.
+    pub fn can_send_on(&self, from: u64) -> bool {
+        from != MASTER && !self.groups.iter().any(|g| g.channel.sent_to(from).is_some())
     }
 
     /// Groups for speech, music and effects, a reverb that they can share, and a

@@ -182,34 +182,76 @@ fn nothing_is_late_because_of_a_limiter() {
 
 #[test]
 fn a_change_is_heard_without_a_click() {
-    let mut p = film(&[(tone(100.0, 0.3, 4.0), 0, 100), (tone(150.0, 0.3, 4.0), 0, 100)]);
-    let group = p.film_mut().add_group("One");
-    let first = mix(&p);
-    first.prepare();
-    let mut engine = Engine::new(first);
-    let mut all = Vec::new();
-    let steps: [&dyn Fn(&mut Cut); 7] = [
+    let start = film(&[(tone(100.0, 0.3, 4.0), 0, 100), (tone(150.0, 0.3, 4.0), 0, 100)]);
+    let steps: [&dyn Fn(&mut Cut); 13] = [
         &|c| c.audio[0].sound.volume = 2.0,
-        &|c| c.audio[1].sound.to = Some(group),
-        &|c| c.audio[0].sound.to = Some(group),
-        &|c| c.channel_mut(group).unwrap().effects.push(effect(Kind::Eq, &[("low", 9.0)])),
-        &|c| c.remove_track(Place::audio(1)),
-        &|c| c.audio[0].sound.effects.push(effect(Kind::Reverb, &[("mix", 20.0)])),
-        &|c| c.remove_group(group),
+        &|c| c.audio[0].on = false,
+        &|c| c.audio[0].on = true,
+        &|c| _ = c.add_group("One"),
+        &|c| c.audio[0].sound.to = Some(c.groups[0].id),
+        &|c| c.groups[0].channel.effects.push(effect(Kind::Eq, &[("low", 9.0)])),
+        &|c| c.audio[1].sound.effects.push(effect(Kind::Compressor, &[("gain", 9.0)])),
+        &|c| c.audio[1].sound.to = Some(c.groups[0].id),
+        &|c| c.audio[1].sound.effects.clear(),
+        &|c| c.audio[1].solo = true,
+        &|c| c.audio[1].sound.effects.push(effect(Kind::Reverb, &[("mix", 20.0)])),
+        &|c| c.groups[0].channel.effects.clear(),
+        &|c| c.audio[1].sound.to = None,
     ];
-    for (i, step) in steps.iter().enumerate() {
-        let mut out = vec![[0.0; 2]; 4801];
-        engine.render(all.len() as f64 / 48_000.0, 1.0 / 48_000.0, 48_000, None, &mut out);
-        all.extend(out);
-        step(p.film_mut());
-        let next = mix(&p);
-        assert!(engine.can_become(&next), "{i}");
-        engine.change(next);
+    // At all points of the waves, and also when the next change comes before
+    // the last one is over, or right away.
+    for (first, gap) in [(9601, 4801), (9721, 4843), (9661, 4920), (9700, 300), (9650, 7), (9660, 0)] {
+        let mut p = start.clone();
+        let m = mix(&p);
+        m.prepare();
+        let mut engine = Engine::new(m);
+        let mut all = Vec::new();
+        let mut play = |engine: &mut Engine, n: usize| {
+            let mut out = vec![[0.0; 2]; n];
+            engine.render(all.len() as f64 / 48_000.0, 1.0 / 48_000.0, 48_000, None, &mut out);
+            all.extend(out);
+        };
+        play(&mut engine, first);
+        for (i, step) in steps.iter().enumerate() {
+            step(p.film_mut());
+            // Told more than once, as it happens.
+            for _ in 0..2 {
+                let next = mix(&p);
+                assert!(engine.can_become(&next), "{i}");
+                engine.change(next);
+            }
+            play(&mut engine, gap);
+        }
+        play(&mut engine, 9600);
+        let bend = |w: &[Frame]| (w[2][0] - 2.0 * w[1][0] + w[0][0]).abs();
+        let (at, most) = all.windows(3).map(bend).enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        assert!(most < 0.012, "{most} at {at}, first {first}, every {gap}");
+        // In the end it is as if it had always been like that.
+        let mut other = Engine::new(mix(&p));
+        let (mut a, mut b) = (vec![[0.0; 2]; 24_000], vec![[0.0; 2]; 24_000]);
+        let time = all.len() as f64 / 48_000.0;
+        engine.render(time, 1.0 / 48_000.0, 48_000, None, &mut a);
+        other.render(time, 1.0 / 48_000.0, 48_000, None, &mut b);
+        assert!((peak(&a[20_000..]) - peak(&b[20_000..])).abs() < 0.01);
     }
-    let jump = all.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
-    assert!(jump < 0.03, "{jump}");
+}
+
+#[test]
+fn some_changes_need_a_pause() {
+    let mut p = film(&[(tone(100.0, 0.3, 4.0), 0, 100)]);
+    let engine = |p: &Project| Engine::new(mix(p));
+    let before = engine(&p);
     p.film_mut().master.effects.push(Effect::new(Kind::Limiter));
-    assert!(!engine.can_become(&mix(&p)), "that needs time to look ahead");
+    assert!(!before.can_become(&mix(&p)), "that needs time to look ahead");
+    let c = p.film_mut();
+    let group = c.add_group("One");
+    c.add_group("Two");
+    let empty = engine(&p);
+    p.film_mut().audio[0].sound.to = Some(group);
+    let used = engine(&p);
+    p.film_mut().remove_group(group);
+    assert!(!used.can_become(&mix(&p)), "all of it went through there");
+    assert!(empty.can_become(&mix(&p)));
 }
 
 #[test]
@@ -401,6 +443,123 @@ fn names_in(folder: &Path) -> Vec<String> {
 }
 
 #[test]
+fn groups_begin_where_the_film_does() {
+    // Loud before the in point, and a limiter that knows what comes.
+    let mut p = film(&[(flat(0.5, 1.0), 0, 24), (flat(0.1, 2.0), 24, 24)]);
+    let c = p.film_mut();
+    let group = c.add_group("One");
+    c.audio.iter_mut().for_each(|t| t.sound.to = Some(group));
+    c.groups[0].channel.effects.push(Effect::new(Kind::Limiter));
+    c.marks = Some((24, 47));
+    let dir = std::env::temp_dir().join(format!("anima-begin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let progress = crate::export::Progress::default();
+    let of = crate::export::Range::Film;
+    let (folder, _) = crate::export::export_groups(&p, of, &dir, "f", Bits::TwentyFour, &progress).unwrap();
+    let [a, b] = ["f - Mix.wav", "f - One.wav"].map(|n| Clip::read(&folder.join(n)).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (a, b) = (&a.audio().frames[..], &b.audio().frames[..]);
+    assert_eq!(a.len(), b.len());
+    let far = a.iter().zip(b).map(|(a, b)| (a[0] as i32 - b[0] as i32).abs()).max().unwrap();
+    assert!(far <= 1, "{far}");
+}
+
+#[test]
+fn what_is_sent_arrives_together() {
+    // A click that goes to the master and, with a limiter on the way, to two
+    // groups. All three have to come at the same moment.
+    let mut frames = vec![[0i16; 2]; 48_000];
+    frames[24_000] = [6554; 2];
+    let click = Arc::new(Clip::from_audio("click", Audio::new(48_000, frames)));
+    let mut p = film(&[(click, 0, 24)]);
+    let c = p.film_mut();
+    let [slow, slower, quick] = ["A", "B", "C"].map(|n| c.add_group(n));
+    for (id, n) in [(slow, 1), (slower, 2)] {
+        c.channel_mut(id).unwrap().effects.extend((0..n).map(|_| Effect::new(Kind::Limiter)));
+    }
+    for to in [slow, slower, quick] {
+        c.audio[0].sound.send(to, Some(1.0));
+    }
+    let out = render(&mix(&p), 0.0, 1.0);
+    let heard: Vec<usize> = (0..out.len()).filter(|i| out[*i][0].abs() > 0.01).collect();
+    assert_eq!(heard, [24_000]);
+    assert!((out[24_000][0] - 0.8).abs() < 0.01, "{:?}", out[24_000]);
+}
+
+#[test]
+fn a_fader_moves_while_nothing_is_heard() {
+    let mut p = film(&[(flat(0.5, 1.0), 12, 24)]);
+    p.film_mut().audio[0].sound.volume = 2.0;
+    p.film_mut().add_group("One");
+    let first = mix(&p);
+    first.prepare();
+    let mut engine = Engine::new(first);
+    let mut out = vec![[0.0; 2]; 12_000];
+    engine.render(0.0, 1.0 / 48_000.0, 48_000, None, &mut out);
+    p.film_mut().audio[0].sound.volume = 0.1;
+    engine.change(mix(&p));
+    let mut out = vec![[0.0; 2]; 24_000];
+    engine.render(0.25, 1.0 / 48_000.0, 48_000, None, &mut out);
+    assert!((peak(&out) - 0.05).abs() < 0.005, "no pop: {}", peak(&out));
+}
+
+#[test]
+fn music_also_gives_way_to_what_is_sent() {
+    let mut p = film(&[(flat(0.5, 2.0), 0, 48), (flat(0.2, 2.0), 0, 48)]);
+    let c = p.film_mut();
+    let side = c.add_group("Side");
+    c.audio[0].sound.send(side, Some(1.0));
+    c.groups[0].channel.volume = 0.5;
+    c.audio[1].sound.effects = vec![Effect { listens: Some(side), ..Effect::new(Kind::Compressor) }];
+    // It takes a moment.
+    let end = |p: &Project| render(&mix(p), 0.0, 1.5).last().unwrap()[0];
+    let with = end(&p);
+    p.film_mut().audio[1].sound.effects.clear();
+    let without = end(&p);
+    assert!(with < without - 0.05, "{with} {without}");
+}
+
+#[test]
+fn music_that_begins_during_speech_is_down_at_once() {
+    // Long after anything was heard on its track.
+    let mut p = film(&[(flat(0.3, 8.0), 0, 200), (flat(0.2, 2.0), 150, 48)]);
+    let c = p.film_mut();
+    let speech = c.audio[0].id;
+    c.audio[0].sound.to = Some(c.add_group("Speech"));
+    c.audio[1].sound.effects = vec![Effect { listens: Some(speech), ..Effect::new(Kind::Compressor) }];
+    let out = render(&mix(&p), 0.0, 7.5);
+    let music = |time: f64| out[(time * 48_000.0) as usize][0] - 0.3;
+    let (first, later) = (music(6.001), music(7.4));
+    assert!(later < 0.15 && (first - later).abs() < 0.01, "{first} {later}");
+}
+
+#[test]
+fn a_shot_is_heard_while_it_is_drawn() {
+    // Its sound has a clip of its own on a track that is turned down.
+    let mut p = film(&[]);
+    let sound = flat(0.4, 1.0);
+    p.shot_mut(0).sounds = vec![Sound::new(sound, 0)];
+    let id = p.shots[0].id;
+    let c = p.film_mut();
+    c.video[0].strips = vec![Arc::new(Strip { silent: true, link: Some(7), ..Strip::new(Source::Shot(id), 0, 24) })];
+    c.audio[0].strips = vec![Arc::new(Strip { link: Some(7), ..Strip::new(Source::Shot(id), 0, 24) })];
+    c.audio[0].sound.volume = 0.5;
+    let heard = |p: &Project| {
+        let f = p.film();
+        let m = Mix::shot(p, 0, f.first_of(id).map(|s| &**s));
+        m.prepare();
+        peak(&render(&m, 0.3, 0.1))
+    };
+    assert!((heard(&p) - 0.4).abs() < 0.01, "as always, as long as nothing is mixed: {}", heard(&p));
+    let group = p.film_mut().add_group("Effects");
+    p.film_mut().audio[0].sound.to = Some(group);
+    assert!((heard(&p) - 0.2).abs() < 0.01, "{}", heard(&p));
+    // One has to hear what one works on.
+    p.film_mut().groups[0].channel.mute = true;
+    assert!((heard(&p) - 0.4).abs() < 0.01, "{}", heard(&p));
+}
+
+#[test]
 fn the_sound_can_be_exported_on_its_own() {
     use crate::export::{export_groups, export_sound, Progress, Range};
     let dir = std::env::temp_dir().join(format!("anima-only-sound-{}", std::process::id()));
@@ -456,6 +615,11 @@ fn other_programs_get_the_mix_beside_the_clips() {
     assert_eq!(names_in(&folder).len(), 3);
     let whole = Clip::read(&folder.join("one - Mix.wav")).unwrap();
     assert_eq!(whole.audio().frames.len(), 96_000, "all of it, as the timeline");
+    // Nothing is left of what was cancelled.
+    let progress = crate::export::Progress::default();
+    progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(crate::film::xml::send(&p, &p.film(), &dir, "three", &progress).unwrap_err(), "Export cancelled");
+    assert_eq!(names_in(&dir), ["one"]);
     // Who has not used the mixer gets what they always got.
     let c = p.film_mut();
     (c.groups, c.master, c.audio[0].sound) = Default::default();

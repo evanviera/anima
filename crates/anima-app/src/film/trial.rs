@@ -731,6 +731,66 @@ fn effects_and_groups_can_be_clicked_together() {
 }
 
 #[test]
+fn numbers_can_be_typed() {
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let id = t.app.cut().audio[0].id;
+    t.click(t.of_mixer("mix-fader", id).center_bottom() + vec2(0.0, 9.0));
+    let sound = |t: &Trial| t.app.cut().audio[0].sound.clone();
+    let steps = |t: &Trial| t.app.history.last();
+    // Letter by letter, as somebody types.
+    "-12.5".chars().for_each(|c| t.step(vec![Event::Text(c.into())]));
+    t.key(Key::Enter);
+    t.wait();
+    assert!((20.0 * sound(&t).volume.log10() + 12.5).abs() < 0.01, "{}", sound(&t).volume);
+    assert!(t.app.film.mixer.open, "letters and digits were for the field");
+    // Clicking it and going on leaves it as exact as it was.
+    t.app.edit_cut("Volume", 0, |_, c| c.audio[0].sound.volume = 0.123);
+    t.wait();
+    let before = steps(&t);
+    t.click(t.of_mixer("mix-fader", id).center_bottom() + vec2(0.0, 9.0));
+    t.key(Key::Enter);
+    t.wait();
+    assert_eq!((sound(&t).volume, steps(&t)), (0.123, before));
+}
+
+#[test]
+fn a_new_group_for_a_track_is_one_step() {
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let id = t.app.cut().audio[0].id;
+    super::mixer::new_group(&mut t.app, None);
+    super::mixer::new_group(&mut t.app, Some(id));
+    let cut = t.app.cut();
+    assert_eq!(cut.audio[0].sound.to, Some(cut.groups[1].id));
+    // Its name is asked for, and that it is the second one is no trouble.
+    t.wait();
+    t.key(Key::Enter);
+    t.wait();
+    assert_eq!(t.app.cut().groups[1].name, "Group 2");
+    assert!(!t.says().iter().any(|s| s.contains("already")), "{:?}", t.says());
+    t.app.undo_step().expect("one step");
+    assert_eq!((t.app.cut().groups.len(), t.app.cut().audio[0].sound.to), (1, None));
+}
+
+#[test]
+fn files_dropped_on_the_mixer_only_go_into_the_bin() {
+    let dir = Folder::new("dropped-on-mixer");
+    let file = dir.0.join("door.wav");
+    std::fs::write(&file, wav(0.5)).unwrap();
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    let before = t.app.cut();
+    t.app.film.dropped(vec![file], t.time);
+    t.wait();
+    t.until("importing", |app| !app.files.is_busy());
+    assert!(t.app.film.drop.is_none() && *t.app.cut() == *before);
+    t.run(Do::Mixer);
+    t.wait();
+    assert!(*t.app.cut() == *before, "nothing comes afterwards");
+}
+
+#[test]
 fn a_film_can_be_measured() {
     let mut t = Trial::new(with_sounds());
     t.run(Do::Mixer);
@@ -740,6 +800,20 @@ fn a_film_can_be_measured() {
     assert!(!t.says().iter().any(|s| s.contains("measure")), "{:?}", t.says());
     let whole = t.app.film.mixer.whole().flatten().expect("a loudness");
     assert!((-12.0..0.0).contains(&whole), "{whole}");
+    assert!(t.app.is_measured());
+    // Other sounds in a shot, and it is not true any more.
+    let shot = t.app.project.shots[0].id;
+    t.app.edit("Sound", |p, _| {
+        let clip = Arc::new(Clip::new("more", wav(1.0)));
+        p.shot_mut(0).sounds.push(anima_core::sound::Sound::new(clip, 0));
+        assert_eq!(p.shots[0].id, shot);
+    });
+    assert!(!t.app.is_measured());
+    // And that of one film is not that of the next one.
+    t.app.measure();
+    t.app.show_project(with_sounds(), None);
+    t.until("measuring", |app| !app.files.is_busy());
+    assert_eq!(t.app.film.mixer.whole(), None);
 }
 
 /// Numbers that look random and are the same every time.

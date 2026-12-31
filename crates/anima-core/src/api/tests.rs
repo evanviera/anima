@@ -218,6 +218,27 @@ fn things_are_deleted() {
 }
 
 #[test]
+fn one_can_see_how_the_film_is_mixed() {
+    let mut p = sample();
+    let film = see(&p, "get_film", json!({}));
+    assert!(film["sound_groups"].is_null() && film["master"].is_null(), "nothing was mixed");
+    let c = p.film_mut();
+    c.set_up_groups();
+    c.audio[0].sound.pan = -0.25;
+    c.audio[0].sound.to = Some(c.groups[1].id);
+    c.audio[0].sound.send(c.groups[3].id, Some(0.5));
+    c.groups[1].channel.mute = true;
+    let film = see(&p, "get_film", json!({}));
+    let tracks = film["tracks"].as_array().unwrap();
+    let a1 = tracks.iter().find(|t| t["name"] == "A1").unwrap();
+    assert_eq!((&a1["pan"], &a1["goes_to_group"]), (&json!(-25.0), &json!("Music")));
+    assert_eq!(a1["also_sent_to"], json!(["Reverb"]));
+    assert_eq!(film["sound_groups"][1], json!({ "name": "Music", "muted": true }));
+    assert!(film["sound_groups"][3]["effects"][0].as_str().unwrap().starts_with("Reverb"));
+    assert_eq!(film["master"]["effects"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn an_animatic_is_laid_out() {
     let mut p = sample();
     // Before anybody edits it, the film has the shots in it.

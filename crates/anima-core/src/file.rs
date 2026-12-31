@@ -708,7 +708,7 @@ impl Read {
             out.video = video;
         }
         out.audio = audio;
-        let (groups, sounds): (Vec<_>, Vec<_>) = d.groups.into_iter().take(MAX_TRACKS).unzip();
+        let (groups, sounds): (Vec<_>, Vec<_>) = d.groups.into_iter().take(film::mixer::MAX_GROUPS).unzip();
         out.groups =
             groups.into_iter().map(|name| film::Group { id: new_id(), name, channel: Mixed::default() }).collect();
         let groups: Vec<u64> = out.groups.iter().map(|g| g.id).collect();
@@ -722,6 +722,13 @@ impl Read {
             out.channel_mut(*id).into_iter().for_each(|c| *c = sound.clone());
         }
         out.master = Mixed { to: None, sends: Vec::new(), ..channel_in(d.master, 1.0, &groups, &ids) };
+        let mut room = MAX_ALL_EFFECTS;
+        for id in ids.iter().copied().chain([film::MASTER]) {
+            if let Some(c) = out.channel_mut(id) {
+                c.effects.truncate(room);
+                room -= c.effects.len();
+            }
+        }
         // Sound that goes round in circles would never end.
         for id in ids {
             let sends = out.channel(id).map(|c| c.sends.clone()).unwrap_or_default();
@@ -780,6 +787,8 @@ fn or(v: f32, d: f32) -> f32 {
 
 const MAX_TRACKS: usize = 1000;
 const MAX_EFFECTS: usize = 64;
+/// Of all channels together.
+const MAX_ALL_EFFECTS: usize = 500;
 const MAX_STRIPS: usize = 1 << 18;
 
 fn look_out(l: &Look, p: &Project, pictures: &mut Vec<Arc<File>>) -> LookDto {
@@ -2470,12 +2479,33 @@ mod tests {
     }
 
     #[test]
-    fn damaged_films_never_break_the_rules() {
-        let whole = [bytes(&with_film(), "v4c"), bytes(&with_mixer(), "v15c")];
-        whole.iter().for_each(damage_film);
+    fn a_mixer_with_too_much_in_it_still_opens() {
+        let mut p = with_film();
+        let c = p.film_mut();
+        let groups: Vec<u64> = (0..300).map(|i| c.add_group(&format!("Group {i}"))).collect();
+        for id in &groups {
+            let channel = c.channel_mut(*id).unwrap();
+            groups.iter().for_each(|to| channel.send(*to, Some(1.0)));
+            channel.effects = (0..80).map(|_| Effect::new(effects::Kind::Delay)).collect();
+        }
+        let start = std::time::Instant::now();
+        let p = parse(&bytes(&p, "much")).unwrap();
+        let c = p.film();
+        assert_eq!(c.groups.len(), film::mixer::MAX_GROUPS);
+        assert_eq!(c.groups.iter().map(|g| g.channel.effects.len()).sum::<usize>(), MAX_ALL_EFFECTS);
+        let sends = |id: &u64| c.channel(*id).map_or(0, |c| c.sends.len());
+        assert!(c.groups.iter().all(|g| g.channel.sends.iter().all(|s| sends(&s.to) == 0)), "none goes on");
+        crate::sound::Mix::film(&p, &c);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
-    fn damage_film(good: &Vec<u8>) {
+    #[test]
+    fn damaged_films_never_break_the_rules() {
+        let whole = [bytes(&with_film(), "v4c"), bytes(&with_mixer(), "v15c")];
+        whole.iter().for_each(|good| damage_film(good));
+    }
+
+    fn damage_film(good: &[u8]) {
         let text = manifest(good);
         let mut opened = 0;
         for i in 0..6000usize {

@@ -150,11 +150,18 @@ impl<'a> Desk<'a> {
         m
     }
 
+    /// Whether anything gets from a node to the master.
+    fn is_open(&self, node: usize) -> bool {
+        let n = &self.mix.nodes[node];
+        let on = n.ways.iter().find(|w| w.main);
+        node == 0 || n.gain != [0.0; 2] && on.is_some_and(|w| w.is_open() && self.is_open(w.to))
+    }
+
     /// Sounds that are heard all the time, whatever is muted, as they are what
     /// one is working on. They go through the channel of a track if it is open.
     pub fn add_own(&mut self, track: Option<u64>, sounds: &[Sound], offset: i64, from: f64, to: f64) {
-        let open = |t: &u64| self.nodes.contains_key(t) && self.passes.is_heard(*t);
-        let node = track.filter(open).map_or(0, |t| self.nodes[&t]);
+        let node = track.filter(|t| self.passes.is_heard(*t)).and_then(|t| self.nodes.get(&t).copied());
+        let node = node.filter(|n| self.is_open(*n)).unwrap_or(0);
         self.mix.add(sounds, self.p.fps.max(1.0) as f64, offset, from..to, node);
     }
 

@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::camera::Pose;
-use crate::film::{Align, Edge, Marker, Place, Strip, Title, Track, Trim};
+use crate::film::{Align, Channel, Edge, Group, Marker, Place, Strip, Title, Track, Trim};
 use crate::keyed::{Ease, Key, Keyed};
+use crate::sound::effects::Effect;
 use std::sync::Arc;
 
 pub fn tools() -> Vec<Tool> {
@@ -60,7 +61,8 @@ pub fn tools() -> Vec<Tool> {
             title: "Look at the film",
             about: "The edit of the film: its tracks with all clips, where each begins, how long it is and what it \
                     shows, and the markers. Picture tracks are V1, V2 and so on, what is on a higher one covers those \
-                    below. Sound tracks are A1, A2 and so on.",
+                    below. Sound tracks are A1, A2 and so on. Volume and pan are in percent. How tracks are mixed is \
+                    only for looking at.",
             kind: Kind::Looks,
             takes: json!({
                 "from": { "type": "integer", "description": "Only clips that are seen from this frame on" },
@@ -216,9 +218,7 @@ pub fn get(p: &Project, a: GetFilm) -> Result<Value, String> {
                 v[name] = json!(true);
             }
         }
-        if t.sound.volume != 1.0 {
-            v["volume"] = json!(percent(t.sound.volume));
-        }
+        mixed(&mut v, &cut, &t.sound);
         tracks.push(v);
     }
     let mut out = json!({
@@ -228,6 +228,24 @@ pub fn get(p: &Project, a: GetFilm) -> Result<Value, String> {
         "tracks": tracks,
         "markers": cut.markers.iter().map(marker).collect::<Vec<_>>(),
     });
+    if !cut.groups.is_empty() {
+        let group = |g: &Group| {
+            let mut v = json!({ "name": g.name });
+            for (name, on) in [("muted", g.channel.mute), ("solo", g.channel.solo)] {
+                if on {
+                    v[name] = json!(true);
+                }
+            }
+            mixed(&mut v, &cut, &g.channel);
+            v
+        };
+        out["sound_groups"] = cut.groups.iter().map(group).collect();
+    }
+    let mut master = json!({});
+    mixed(&mut master, &cut, &cut.master);
+    if master != json!({}) {
+        out["master"] = master;
+    }
     if let Some((a, b)) = cut.marks {
         (out["plays_from"], out["plays_to"]) = (json!(a + 1), json!(b + 1));
     }
@@ -235,6 +253,31 @@ pub fn get(p: &Project, a: GetFilm) -> Result<Value, String> {
         out["left_out"] = json!(format!("{left} more clips. Ask for part of the frames"));
     }
     Ok(out)
+}
+
+/// What the mixer does with a track, a group or everything. Only what is not
+/// as usual.
+fn mixed(v: &mut Value, cut: &Cut, c: &Channel) {
+    let name = |id: u64| cut.group(id).map(|g| json!(g.name));
+    if c.volume != 1.0 {
+        v["volume"] = json!(percent(c.volume));
+    }
+    if c.pan != 0.0 {
+        v["pan"] = json!(percent(c.pan));
+    }
+    if let Some(to) = c.to.and_then(name) {
+        v["goes_to_group"] = to;
+    }
+    if !c.sends.is_empty() {
+        v["also_sent_to"] = c.sends.iter().filter_map(|s| name(s.to)).collect();
+    }
+    if !c.effects.is_empty() {
+        let effect = |e: &Effect| {
+            let more = e.preset().map_or(String::new(), |p| format!(", {}", p.name));
+            json!(format!("{}{more}{}", e.kind.label(), if e.on { "" } else { " (off)" }))
+        };
+        v["effects"] = c.effects.iter().map(effect).collect();
+    }
 }
 
 fn marker(m: &Marker) -> Value {

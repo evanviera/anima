@@ -314,6 +314,15 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
         folder = dir.join(format!("{name} {n}"));
     }
     let folder = std::path::absolute(&folder).map_err(|e| e.to_string())?;
+    let r = send_to(p, cut, &folder, &name, progress);
+    if r.is_err() {
+        // It was made just now, and is of no use without the rest.
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    r
+}
+
+fn send_to(p: &Project, cut: &Cut, folder: &Path, name: &str, progress: &Progress) -> Result<Sent, String> {
     let media = folder.join("Media");
     let mut s = Sender {
         p,
@@ -325,7 +334,7 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
         names: HashSet::new(),
         notes: Vec::new(),
     };
-    let text = s.sequence(cut, &name);
+    let text = s.sequence(cut, name);
     let frames = |j: &(usize, Job)| match &j.1 {
         Job::Movie { len, .. } => *len,
         _ => 1,
@@ -340,7 +349,7 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
         s.work(*m, job, progress)?;
     }
     if mixed {
-        export::write_groups(&mix, 0.0, seconds, &folder.join("Mix"), &name, Bits::TwentyFour, progress)?;
+        export::write_groups(&mix, 0.0, seconds, &folder.join("Mix"), name, Bits::TwentyFour, progress)?;
         s.notes.push(
             "What the mixer does is in the folder Mix: the finished sound, and every group on its own. \
              The clips go over as they were, without groups, pan and effects."

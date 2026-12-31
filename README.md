@@ -467,6 +467,7 @@ The tools and keys are those of Premiere, and all of them can be changed under `
 | Dissolve at the cut, title, marker | `Ctrl+D`, `Ctrl+T`, `M` |
 | New empty shot here | `Ctrl+Shift+N` |
 | Record your voice | `Shift+R` |
+| Mixer instead of the timeline, and back | `G` |
 
 Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt`, pressed on the way, a move makes a copy and a trim takes only one of two linked clips.
 
@@ -474,7 +475,34 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 **Movies, sounds and other projects** stay where they are on your disk. Movies need [ffmpeg](https://ffmpeg.org). Stills and voice recordings are stored in the project.
 
-**Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture.
+**Export** in this mode writes the film as it was cut. *Send to Premiere / Resolve* writes a folder with a movie for each shot, the sounds and an XML file that puts everything in place. Shots go over whole, so they can still be trimmed there. Cuts, tracks, dissolves, opacity, volume and markers stay what they are; fades, punch-ins, titles and other speeds become part of the picture. If you have used the mixer, the finished sound is in there as well, see below.
+
+### Mixing the sound
+
+![The mixer with five tracks in three groups, a reverb and the master](docs/mixer.png)
+
+`G`, or the button with the faders at the right of the timeline, shows the mixer in place of the timeline. Every track has a channel there, and so do tracks of pictures if something on them can be heard. Click a channel to see all of its settings on the right.
+
+- **Fader, pan, `M` and `S`:** on a sound track, mute and solo are the same as the buttons in the timeline. On a track of pictures they are only for its sound. A double click puts a fader back, `Shift` makes small steps, and you can type a number below it. A solo silences everything else, the sound of pictures too.
+- **Groups:** several tracks can go to one group, so all of the music has one fader, and one effect works on all voices. *Set up the usual groups* makes Dialogue, Music, Effects, a reverb and a limiter in one go. Which track goes where is up to you: click *Master* above its pan.
+- **Sends:** a track can go to a group *as well*, as loud as you like. This is how several tracks share one reverb, and sound as if they were in the same room.
+- **Master:** everything ends there. *Peaks* lights up if it was too loud somewhere; a click puts it out. Below its effects you see how loud the film is in LUFS, which is what broadcasters and video sites ask for, and *Measure the whole film* on the right does so without playing it. If there is an in and an out, it measures what is between them, as that is what gets exported.
+
+Each channel can have effects. All of them have presets, so you rarely need the knobs. `Alt`+click turns one off to compare, `Delete` takes away the chosen one, and a right click moves it or copies it to another channel.
+
+| | |
+|---|---|
+| EQ | Takes away or adds lows, mids and highs. Drag the points on the curve |
+| Compressor | Brings loud and quiet closer together. With *Reacts to* it turns down the music while somebody speaks |
+| Limiter | Nothing gets louder than you say, usually the last thing on the master |
+| Reverb | From a small room to a cathedral |
+| Delay | Echoes |
+
+**Export** sounds the same as playback. *Export…* also writes only the *Sound* as a WAV file, 16 or 24 bit, and on request every group in a file of its own. *Send to Premiere / Resolve* leaves the clips as they are, without pan, groups and effects, and puts the mix and the groups next to them in the folder *Mix*.
+
+**Scenes** of a film of many projects bring their mix along: a group of the scene goes into that of the film with the same name, with its effects. What has no match goes through the track that the clip is on. The master of a scene is only for the scene.
+
+A film sounds as it always did until you use its mixer. After that, Anima before version 0.16 cannot open the project any more, and says so.
 
 ### The final look while you edit
 

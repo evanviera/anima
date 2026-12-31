@@ -6,7 +6,7 @@ use super::dsp::{Frame, Heard, Unit};
 use super::effects::{Effect, Kind};
 use super::loudness::Loudness;
 use super::{Clip, Mix};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -98,6 +98,8 @@ pub(super) struct Plan {
     /// How many limiters there are from a node on. Each needs to know a little
     /// earlier what comes.
     ahead: Vec<usize>,
+    /// The same without its own.
+    after: Vec<usize>,
     /// Whether something listens to it.
     tapped: Vec<bool>,
 }
@@ -118,7 +120,8 @@ impl Plan {
             }
         }
         debug_assert_eq!(order.len(), nodes.len(), "sound goes round in circles");
-        let (mut ahead, mut tapped) = (vec![0; nodes.len()], vec![false; nodes.len()]);
+        let (mut ahead, mut after) = (vec![0; nodes.len()], vec![0; nodes.len()]);
+        let mut tapped = vec![false; nodes.len()];
         for n in nodes {
             for (_, l) in &n.effects {
                 if let Listen::To(i) = l {
@@ -128,11 +131,18 @@ impl Plan {
         }
         for &i in order.iter().rev() {
             let own = nodes[i].effects.iter().filter(|e| e.0.kind == Kind::Limiter).count();
-            let main = nodes[i].ways.iter().find(|w| w.main);
-            ahead[i] = own + main.map_or(0, |w| ahead[w.to]);
-            tapped[i] |= main.is_some_and(|w| tapped[w.to]);
+            let ways = &nodes[i].ways;
+            after[i] = ways.iter().map(|w| ahead[w.to]).max().unwrap_or(0);
+            ahead[i] = own + after[i];
+            tapped[i] |= ways.iter().any(|w| tapped[w.to]);
         }
-        Plan { order, ahead, tapped }
+        Plan { order, ahead, after, tapped }
+    }
+
+    /// How many limiters a way has less than the longest one from that node. The
+    /// sound waits for as long, so that all of it arrives together.
+    fn waits(&self, from: usize, way: &Way) -> usize {
+        self.after[from].saturating_sub(self.ahead[way.to])
     }
 
     /// Every node after all that go into it.
@@ -158,13 +168,20 @@ pub struct Meters {
     pub loudness: (Option<f32>, Option<f32>),
 }
 
+/// What is on its way from one node to another.
+#[derive(Clone, Default)]
+struct Flow {
+    gain: Frame,
+    waiting: VecDeque<Frame>,
+}
+
 /// How a node has been doing so far.
 #[derive(Default)]
 struct Past {
     effects: Vec<Unit>,
     /// They follow what is set, so that there is no crackle. Empty at first.
     gain: Option<[f32; 2]>,
-    ways: Vec<[f32; 2]>,
+    ways: Vec<Flow>,
     /// Samples since anything was heard.
     quiet: usize,
     level: Level,
@@ -196,9 +213,12 @@ pub struct Engine {
     past: Vec<Past>,
     /// What was heard before the mix was changed, and for how long both are.
     old: Option<(Vec<Part>, usize)>,
-    /// What comes into a node, and what another one may listen to.
+    /// What comes into a node, whether that is anything, and what another one may
+    /// listen to.
     into: Vec<Block>,
+    filled: Vec<bool>,
     raw: Vec<Block>,
+    spare: Block,
     loudness: Option<Loudness>,
     apart: Option<Apart>,
 }
@@ -303,7 +323,9 @@ impl Engine {
             past,
             old: None,
             into: Vec::new(),
+            filled: Vec::new(),
             raw: Vec::new(),
+            spare: block(),
             loudness: None,
             apart: None,
         }
@@ -320,14 +342,20 @@ impl Engine {
     }
 
     /// Whether a mix can take over without a gap. It cannot if there are other
-    /// limiters on the way, as each of them takes its time.
+    /// limiters on the way, as each of them takes its time, or if something is
+    /// gone that others went through.
     pub fn can_become(&self, mix: &Mix) -> bool {
         let ahead = |m: &Mix| -> HashMap<u64, (usize, Vec<u64>)> {
             let own = |n: &Node| n.effects.iter().filter(|e| e.0.kind == Kind::Limiter).map(|e| e.0.id).collect();
             m.nodes.iter().zip(&m.plan.ahead).map(|(n, ahead)| (n.key, (*ahead, own(n)))).collect()
         };
         let (a, b) = (ahead(&self.mix), ahead(mix));
-        a.is_empty() == b.is_empty() && a.iter().all(|(k, n)| b.get(k).is_none_or(|m| m == n))
+        let nodes = &self.mix.nodes;
+        let used = |i: usize| nodes.iter().flat_map(|n| &n.ways).any(|w| w.to == i);
+        let gone = |(i, n): (usize, &Node)| !b.contains_key(&n.key) && (!n.effects.is_empty() || used(i));
+        a.is_empty() == b.is_empty()
+            && a.iter().all(|(k, n)| b.get(k).is_none_or(|m| m == n))
+            && !nodes.iter().enumerate().any(gone)
     }
 
     /// Goes on with another mix. What is still there sounds on as it did.
@@ -350,26 +378,51 @@ impl Engine {
             }
             (0, gain)
         };
-        let old = was.parts.iter().map(|p| {
+        // The last change may still be under way. Then some of what was there
+        // before it is heard, and only a part of what came.
+        let (before, turn) = self.old.take().unwrap_or((Vec::new(), TURN));
+        let came = turn as f32 / TURN as f32;
+        let old = before.iter().map(|p| (p, 1.0 - came)).chain(was.parts.iter().map(|p| (p, came)));
+        let old = old.map(|(p, much)| {
             let (node, gain) = last(p.node);
-            Part { node, gain: [0, 1].map(|c| p.gain[c] * gain[c]), ..p.clone() }
+            Part { node, gain: [0, 1].map(|c| p.gain[c] * gain[c] * much), ..p.clone() }
         });
-        self.old = Some((old.collect(), 0));
+        self.old = Some((old.filter(|p| p.gain.iter().any(|g| *g > OVER)).collect(), 0));
         let mut past: HashMap<u64, (Past, usize)> =
             was.nodes.iter().zip(self.past.drain(..)).enumerate().map(|(i, (n, p))| (n.key, (p, i))).collect();
-        for n in &self.mix.nodes {
+        let mut turn = vec![0; self.mix.nodes.len()];
+        self.mix.plan.order.iter().enumerate().for_each(|(k, i)| turn[*i] = k);
+        for (at, n) in self.mix.nodes.iter_mut().enumerate() {
             let Some((mut p, i)) = past.remove(&n.key) else {
                 self.past.push(Past::default());
                 continue;
             };
             if p.gain.is_some() {
-                // The ways that are new begin with nothing.
-                let before = |w: &Way| {
-                    let same = |o: &Way| to(o.to) == Some(w.to) && o.main == w.main;
-                    let k = was.nodes[i].ways.iter().position(same)?;
-                    p.ways.get(k).copied()
-                };
-                p.ways = n.ways.iter().map(|w| before(w).unwrap_or_default()).collect();
+                let had = &was.nodes[i];
+                // The ways that are new begin with nothing, and those that are
+                // gone end with it.
+                let same = |o: &Way, w: &Way| to(o.to) == Some(w.to) && o.main == w.main;
+                let before = |w: &Way| p.ways.get(had.ways.iter().position(|o| same(o, w))?).cloned();
+                let mut ways: Vec<Flow> = n.ways.iter().map(|w| before(w).unwrap_or_default()).collect();
+                for (o, now) in had.ways.iter().zip(&p.ways).filter(|(_, now)| now.gain != [0.0; 2]) {
+                    let Some(to) = to(o.to).filter(|to| turn[at] < turn[*to]) else { continue };
+                    if !n.ways.iter().any(|w| same(o, w)) {
+                        n.ways.push(Way { to, gain: [0.0; 2], curve: o.curve.clone(), main: false });
+                        ways.push(now.clone());
+                    }
+                }
+                p.ways = ways;
+                // The same goes for effects.
+                let there = |l: &[(Effect, Listen)], id: u64| l.iter().any(|(e, _)| e.id == id);
+                for (e, _) in n.effects.iter().filter(|(e, _)| !there(&had.effects, e.id)) {
+                    p.effects.push(Unit::off(e, self.rate as f32));
+                }
+                for (k, (e, _)) in had.effects.iter().enumerate() {
+                    if !there(&n.effects, e.id) && p.effects.iter().any(|u| u.id == e.id && u.is_heard()) {
+                        let e = Effect { on: false, ..e.clone() };
+                        n.effects.insert(k.min(n.effects.len()), (e, Listen::Nothing));
+                    }
+                }
             }
             self.past.push(p);
         }
@@ -394,11 +447,11 @@ impl Engine {
         // A limiter only lets go of the beginning after a moment.
         let ahead = self.mix.plan.ahead.iter().max().map_or(0, |n| n * Unit::late(Kind::Limiter, self.rate as f32));
         if std::mem::take(&mut self.fresh) && ahead > 0 {
-            let measure = self.loudness.take();
+            let (measure, apart) = (self.loudness.take(), self.apart.take());
             let clock = Clock { time: time - ahead as f64 * step, step, round: None };
             let mut before = vec![[0.0; 2]; ahead];
             before.chunks_mut(BLOCK).enumerate().for_each(|(i, o)| self.block(clock.on(i * BLOCK), o));
-            self.loudness = measure;
+            (self.loudness, self.apart) = (measure, apart);
         }
         let clock = Clock { time, step, round };
         for (i, piece) in out.chunks_mut(BLOCK).enumerate() {
@@ -445,7 +498,9 @@ impl Engine {
         let late = Unit::late(Kind::Limiter, rate);
         let clock_of = |i: usize| clock.on(mix.plan.ahead[i] * late);
         self.into.resize_with(mix.nodes.len(), block);
-        let mut filled = vec![false; mix.nodes.len()];
+        let mut filled = std::mem::take(&mut self.filled);
+        filled.clear();
+        filled.resize(mix.nodes.len(), false);
         for (p, much) in parts {
             if !filled[p.node] {
                 self.into[p.node][..n].fill([0.0; 2]);
@@ -455,26 +510,34 @@ impl Engine {
         if mix.plan.tapped.contains(&true) {
             self.listen(mix, clock_of, &filled, n);
         }
-        let mut sound = block();
         for &i in &mix.plan.order {
             let (node, past) = (&mix.nodes[i], &mut self.past[i]);
             let fall = super::dsp::from_db(-FALL * n as f32 / rate);
             past.level.peak = past.level.peak.map(|v| if v < OVER { 0.0 } else { v * fall });
             if !filled[i] {
-                if past.effects.is_empty() || past.quiet > WAIT * self.rate as usize {
+                let longest = node.ways.iter().map(|w| mix.plan.waits(i, w)).max().unwrap_or(0) * late;
+                let rest = if past.effects.is_empty() { longest } else { WAIT * self.rate as usize };
+                // One that gives way to another has to be down before it begins.
+                let listens = node.effects.iter().any(|(_, l)| matches!(l, Listen::To(_)));
+                if past.quiet >= rest && !listens {
+                    // It begins with whatever is set by then.
                     past.effects.clear();
+                    past.ways.clear();
+                    past.gain = None;
                     continue;
                 }
                 self.into[i][..n].fill([0.0; 2]);
             }
-            let sound = &mut sound[..n];
+            let sound = &mut self.spare[..n];
             sound.copy_from_slice(&self.into[i][..n]);
             // Effects that came or went, and those that have moved.
             let units = &mut past.effects;
-            let mut had: Vec<Unit> = std::mem::take(units);
-            for (e, _) in &node.effects {
-                let at = had.iter().position(|u| u.id == e.id);
-                units.push(at.map_or_else(|| Unit::new(e, rate), |i| had.swap_remove(i)));
+            if !units.iter().map(|u| u.id).eq(node.effects.iter().map(|(e, _)| e.id)) {
+                let mut had: Vec<Unit> = std::mem::take(units);
+                for (e, _) in &node.effects {
+                    let at = had.iter().position(|u| u.id == e.id);
+                    units.push(at.map_or_else(|| Unit::new(e, rate), |i| had.swap_remove(i)));
+                }
             }
             let mut fader = |sound: &mut [Frame]| {
                 let now = past.gain.get_or_insert(node.gain);
@@ -508,10 +571,11 @@ impl Engine {
                 continue;
             }
             if past.ways.len() != node.ways.len() {
-                past.ways = node.ways.iter().map(|w| w.gain).collect();
+                past.ways = node.ways.iter().map(|w| Flow { gain: w.gain, ..Flow::default() }).collect();
             }
-            for (way, now) in node.ways.iter().zip(&mut past.ways) {
-                if !way.is_open() && *now == [0.0; 2] {
+            for (way, flow) in node.ways.iter().zip(&mut past.ways) {
+                if !way.is_open() && flow.gain == [0.0; 2] {
+                    flow.waiting.clear();
                     continue;
                 }
                 if !filled[way.to] {
@@ -523,8 +587,14 @@ impl Engine {
                 let clock = clock_of(way.to);
                 let louder = |k: usize| way.curve.as_ref().map_or(1.0, |c| c.at(clock.on(k).within().0));
                 let mut apart = apart;
+                let wait = mix.plan.waits(i, way) * late;
                 for (k, s) in sound.iter().enumerate() {
-                    let (g, l) = (follow(now, way.gain), louder(k));
+                    let mut s = *s;
+                    if wait > 0 {
+                        flow.waiting.push_back(s);
+                        s = if flow.waiting.len() > wait { flow.waiting.pop_front() } else { None }.unwrap_or_default();
+                    }
+                    let (g, l) = (follow(&mut flow.gain, way.gain), louder(k));
                     for c in 0..2 {
                         let v = s[c] * g[c] * l;
                         into[k][c] += v;
@@ -535,6 +605,7 @@ impl Engine {
                 }
             }
         }
+        self.filled = filled;
     }
 
     /// What is heard of the channels that others listen to, without any effects:
@@ -551,14 +622,15 @@ impl Engine {
         for &i in mix.plan.order.iter().filter(|i| tapped[**i]) {
             let node = &mix.nodes[i];
             self.raw[i][..n].iter_mut().for_each(|s| *s = [s[0] * node.gain[0], s[1] * node.gain[1]]);
-            for way in node.ways.iter().filter(|w| w.main && w.is_open() && tapped[w.to]) {
+            std::mem::swap(&mut self.raw[i], &mut self.spare);
+            for way in node.ways.iter().filter(|w| w.is_open() && tapped[w.to]) {
                 let clock = clock_of(way.to);
-                let own = self.raw[i].clone();
-                for (k, (into, s)) in self.raw[way.to][..n].iter_mut().zip(own.iter()).enumerate() {
+                for (k, (into, s)) in self.raw[way.to][..n].iter_mut().zip(self.spare.iter()).enumerate() {
                     let l = way.curve.as_ref().map_or(1.0, |c| c.at(clock.on(k).within().0));
                     *into = [into[0] + s[0] * way.gain[0] * l, into[1] + s[1] * way.gain[1] * l];
                 }
             }
+            std::mem::swap(&mut self.raw[i], &mut self.spare);
         }
     }
 

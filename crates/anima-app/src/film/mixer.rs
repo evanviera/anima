@@ -6,9 +6,11 @@ use super::Do;
 use crate::app::App;
 use crate::commands::{self, Cmd};
 use crate::theme::{self, Icon};
+use anima_core::film::mixer::MAX_GROUPS;
 use anima_core::film::{Cut, Group, Place, Track, MASTER};
 use anima_core::sound::effects::{Effect, Kind, Knob, Preset, DUCK};
 use anima_core::sound::{eq_at, Mix};
+use anima_core::Project;
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
@@ -21,8 +23,8 @@ const WIDE: f32 = 88.0;
 const MASTER_WIDE: f32 = 104.0;
 /// Below this a fader is all the way down.
 const SILENT: f32 = -60.0;
-/// What the meters show, in dB.
-const SCALE: RangeInclusive<f32> = -54.0..=6.0;
+/// Meters do not show what is quieter, in dB.
+const QUIET: f32 = -54.0;
 /// How fast they fall once nothing plays, in dB per second.
 const FALL: f32 = 26.0;
 /// How long they remember the loudest moment.
@@ -41,6 +43,8 @@ struct Shown {
 /// How loud a film was when it was measured.
 struct Measured {
     of: Arc<Cut>,
+    /// The sounds of the shots and scenes, as they were.
+    sounds: Vec<[u64; 4]>,
     whole: Option<f32>,
     peak: f32,
 }
@@ -63,7 +67,8 @@ pub struct Mixer {
     playing: bool,
     last: f64,
     measured: Option<Measured>,
-    measuring: bool,
+    /// Which measurement is under way.
+    measuring: Option<u64>,
 }
 
 impl Mixer {
@@ -76,7 +81,7 @@ impl Mixer {
 
     #[cfg(test)]
     pub fn is_measuring(&self) -> bool {
-        self.measuring
+        self.measuring.is_some()
     }
 
     /// How loud the film was, if it was measured.
@@ -133,26 +138,39 @@ impl App {
     pub fn measure(&mut self) {
         let app = self;
         let (p, cut, fps) = (app.project.clone(), app.cut(), app.project.fps.max(1.0) as f64);
-        app.film.mixer.measuring = true;
+        let turn = anima_core::doc::new_id();
+        app.film.mixer.measuring = Some(turn);
         app.files.task("Measuring how loud the film is".into(), None, move || {
             let r = cut.range();
             let (from, len) = (r.start as f64 / fps, r.len() as f64 / fps);
+            // As much of it as is exported.
             let l = Mix::film(&p, &cut).loudness(from, len, &mut |_| Ok(()));
+            let sounds = sounds_of(&p);
             Box::new(move |app| {
-                app.film.mixer.measuring = false;
+                // Another project may be open by now.
+                if app.film.mixer.measuring != Some(turn) {
+                    return;
+                }
+                app.film.mixer.measuring = None;
                 match l {
-                    Ok(l) => app.film.mixer.measured = Some(Measured { of: cut, whole: l.whole(), peak: l.peak() }),
+                    Ok(l) => {
+                        app.film.mixer.measured = Some(Measured { of: cut, sounds, whole: l.whole(), peak: l.peak() })
+                    }
                     Err(e) => app.error(format!("Could not measure the film: {e}")),
                 }
             })
         });
     }
 
+    /// Whether the number still says how loud the film is.
+    pub fn is_measured(&self) -> bool {
+        let same = |m: &Measured| Arc::ptr_eq(&m.of, &self.cut()) && m.sounds == sounds_of(&self.project);
+        self.film.mixer.measured.as_ref().is_some_and(same)
+    }
+
     /// A change to the mixer, which is heard at once.
     fn mix(&mut self, label: &str, key: u64, f: impl FnOnce(&mut Cut)) {
-        if self.try_cut(label, key, |_, c| f(c)) {
-            self.refresh_film_sound();
-        }
+        self.try_cut(label, key, |_, c| f(c));
     }
 
     /// Changes that come from the same drag are one step to undo.
@@ -190,9 +208,7 @@ impl App {
         self.set_preset(channel, &mut e, preset);
         let id = e.id;
         self.mix("Add effect", 0, |cut| {
-            let Some(c) = cut.channel_mut(channel) else { return };
-            let last = kind != Kind::Limiter && c.effects.last().is_some_and(|e| e.kind == Kind::Limiter);
-            c.effects.insert(c.effects.len() - last as usize, e);
+            cut.channel_mut(channel).into_iter().for_each(|c| c.insert(e.clone()));
         });
         self.film.mixer.pick(channel, Some(id));
     }
@@ -213,6 +229,14 @@ impl App {
             }
         }
     }
+}
+
+/// What shots and scenes bring along, to see whether it is still the same.
+fn sounds_of(p: &Project) -> Vec<[u64; 4]> {
+    let shots = p.shots.iter().flat_map(|s| s.sounds.iter().map(|o| (s.id, o)));
+    let shots =
+        shots.map(|(id, o)| [id, o.clip.id, o.start as u64, if o.muted { 0 } else { o.volume.to_bits() as u64 }]);
+    shots.chain(p.loaded_scenes().iter().map(|l| [Arc::as_ptr(&l.project) as u64, 0, 0, 0])).collect()
 }
 
 // ---- What is heard ---------------------------------------------------------------
@@ -248,7 +272,7 @@ fn follow(app: &mut App, ui: &Ui) {
             } else if now - s.at[c] > HOLD {
                 s.top[c] *= by;
             }
-            moves |= db(s.top[c]) > *SCALE.start();
+            moves |= db(s.top[c]) > QUIET;
         }
     }
     if moves {
@@ -258,9 +282,10 @@ fn follow(app: &mut App, ui: &Ui) {
     }
 }
 
-/// Where something of this many dB is on a meter, from 0 to 1.
+/// Where something of this many dB is on a meter, from 0 to 1. The numbers
+/// beside the fader are for both.
 fn on_scale(db: f32) -> f32 {
-    ((db - SCALE.start()) / (SCALE.end() - SCALE.start())).clamp(0.0, 1.0)
+    fader_at(gain(db))
 }
 
 fn paint_meter(p: &Painter, r: Rect, s: Shown, dim: bool) {
@@ -280,7 +305,7 @@ fn paint_meter(p: &Painter, r: Rect, s: Shown, dim: bool) {
             }
         }
         let top = db(s.top[c]);
-        if top > *SCALE.start() {
+        if top > QUIET {
             let color = if top > 0.0 { theme::DANGER } else { theme::TEXT };
             p.hline(left..=left + half, y(top), Stroke::new(1.0, color));
         }
@@ -369,7 +394,7 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
             }
             let tip = "Tracks that go to the same group are mixed there, and share its fader and its effects";
             if ui.button("New group").on_hover_text(tip).clicked() {
-                new_group(app);
+                new_group(app, None);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 commands::icon(app, ui, Cmd::Film(Do::Mixer), Icon::Mixer, 24.0);
@@ -380,13 +405,20 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn new_group(app: &mut App) -> u64 {
+/// A group for a track, or for whatever will be sent there.
+pub(super) fn new_group(app: &mut App, track: Option<u64>) {
+    if app.cut().groups.len() >= MAX_GROUPS {
+        return app.toast(format!("There are {MAX_GROUPS} groups already"));
+    }
     let mut id = 0;
-    app.mix("New group", 0, |c| id = c.add_group("Group"));
+    app.mix("New group", 0, |c| {
+        id = c.add_group("Group");
+        track.and_then(|t| c.channel_mut(t)).into_iter().for_each(|c| c.to = Some(id));
+    });
+    let name = app.cut().channel_name(id).unwrap_or_default().to_string();
     let m = &mut app.film.mixer;
     m.pick(id, None);
-    m.rename = Some((id, "Group".into(), true));
-    id
+    m.rename = Some((id, name, true));
 }
 
 /// How the height of a channel is shared out.
@@ -441,6 +473,13 @@ fn channels(app: &mut App, ui: &mut Ui) {
     let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("master").max_rect(right));
     inner.set_clip_rect(right);
     channel(app, &mut inner, right, &master, &h, &cut);
+}
+
+/// To the right. The font has none.
+fn arrow(ui: &Ui, at: Pos2, color: Color32) {
+    let (tip, stroke) = (at + vec2(8.0, 0.0), Stroke::new(1.0, color));
+    ui.painter().line_segment([at, tip], stroke);
+    ui.painter().line(vec![tip + vec2(-3.0, -3.0), tip, tip + vec2(-3.0, 3.0)], stroke);
 }
 
 fn text(ui: &Ui, at: Pos2, align: Align2, text: impl ToString, size: f32, color: Color32) -> Rect {
@@ -508,13 +547,17 @@ fn channel(app: &mut App, ui: &mut Ui, r: Rect, c: &Column, h: &Heights, cut: &C
             let mut ui = ui.new_child(egui::UiBuilder::new().id_salt(key("mix-to")).max_rect(to));
             ui.spacing_mut().button_padding = vec2(4.0, 0.0);
             ui.set_min_size(to.size());
-            let label = egui::RichText::new(format!("→ {now}")).size(11.0).color(c.color.unwrap_or(theme::DIM));
+            let color = c.color.unwrap_or(theme::DIM);
+            // Room for the arrow.
+            let label = egui::RichText::new(format!("    {now}")).size(11.0).color(color);
             let button = egui::Button::new(label).truncate().min_size(to.size()).fill(Color32::TRANSPARENT);
             let menu = egui::containers::menu::MenuButton::from_button(button);
+            arrow(&ui, to.left_center() + vec2(4.0, 0.0), color);
             menu.ui(&mut ui, |ui| goes_to(app, ui, c.id, cut)).0.on_hover_text("Where its sound goes");
         }
         Sort::Group => {
-            _ = text(ui, to.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, "→ Master", 11.0, theme::DIM)
+            arrow(ui, to.left_center() + vec2(4.0, 0.0), theme::DIM);
+            text(ui, to.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, "Master", 11.0, theme::DIM);
         }
         Sort::Master => {
             let now = app.film.mixer.loudness.0.filter(|_| app.film.play.is_some());
@@ -702,10 +745,10 @@ fn effect_menu(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect) {
         let others = cut.tracks().map(|(_, t)| t.id).chain(cut.groups.iter().map(|g| g.id)).chain([MASTER]);
         for id in others.filter(|id| *id != channel) {
             if ui.button(cut.channel_name(id).unwrap_or_default()).clicked() {
-                let copy = e.copy();
-                app.mix("Copy effect", 0, |cut| {
-                    cut.channel_mut(id).into_iter().for_each(|c| c.effects.push(copy.clone()))
-                });
+                let mut copy = e.copy();
+                // Nothing reacts to itself in this way.
+                copy.listens = copy.listens.filter(|to| *to != id);
+                app.mix("Copy effect", 0, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.insert(copy.clone())));
                 ui.close();
             }
         }
@@ -765,8 +808,7 @@ fn goes_to(app: &mut App, ui: &mut Ui, id: u64, cut: &Cut) {
     }
     ui.separator();
     if ui.button("New group").clicked() {
-        let to = Some(new_group(app));
-        app.mix("Send track to", 0, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.to = to));
+        new_group(app, Some(id));
         ui.close();
     }
 }
@@ -846,14 +888,21 @@ fn fader(app: &mut App, ui: &mut Ui, r: Rect, id: u64, volume: f32) {
 fn db_field(v: &mut f32, range: RangeInclusive<f32>) -> egui::DragValue<'_> {
     let field = egui::DragValue::new(v).range(range).speed(0.1);
     let read = |s: &str| if s.trim().to_lowercase().starts_with('s') { Some(SILENT as f64) } else { typed(s) };
-    field.custom_formatter(|v, _| db_text(v as f32)).custom_parser(read)
+    field.custom_formatter(|v, _| db_text(v as f32)).custom_parser(read).update_while_editing(false)
+}
+
+/// Whether a number was changed. One that was only clicked comes back as it is
+/// shown, which is not as exact as it was.
+fn is_new(field: &Response, was: &str, now: &str) -> bool {
+    field.changed() && (field.dragged() || was != now)
 }
 
 fn set_volume(app: &mut App, field: &Response, id: u64, v: f32) {
     if field.drag_started() {
         app.film.view.drags += 1;
     }
-    if field.changed() {
+    let was = app.cut().channel(id).map_or(1.0, |c| c.volume);
+    if is_new(field, &db_text(db(was).max(SILENT)), &db_text(v)) {
         app.mix("Volume", app.mix_key(id, 1), |cut| cut.channel_mut(id).into_iter().for_each(|c| c.volume = gain(v)));
     }
 }
@@ -922,7 +971,11 @@ fn slider(
     let a = ui.add(egui::Slider::new(v, range.0..=range.1).logarithmic(log).show_value(false));
     let speed = if log { (was * 0.01).max(0.01) } else { (range.1 - range.0) / 400.0 };
     let field = egui::DragValue::new(v).range(range.0..=range.1).speed(speed);
-    let b = ui.add(field.custom_formatter(|v, _| text(v as f32)).custom_parser(read));
+    let field = field.custom_formatter(|v, _| text(v as f32)).custom_parser(read).update_while_editing(false);
+    let b = ui.add(field);
+    if b.changed() && !is_new(&b, &text(was), &text(*v)) {
+        *v = was;
+    }
     if a.drag_started() || b.drag_started() {
         app.film.view.drags += 1;
     }
@@ -956,7 +1009,9 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     row(ui, "Pan", "", |ui| {
         let mut v = c.pan * 100.0;
         if slider(app, ui, &mut v, (-100.0, 100.0), false, |v| pan_text(v / 100.0), typed) {
-            let v = if v.abs() < 3.0 { 0.0 } else { v.round() / 100.0 };
+            // The middle is easy to find with the mouse.
+            let near = v.abs() < 3.0 && ui.ctx().dragged_id().is_some();
+            let v = if near { 0.0 } else { v.round() / 100.0 };
             app.mix("Pan", app.mix_key(id, 2), |cut| cut.channel_mut(id).into_iter().for_each(|c| c.pan = v));
         }
     });
@@ -1021,7 +1076,7 @@ fn sends(app: &mut App, ui: &mut Ui, id: u64, cut: &Cut) {
             if a.drag_started() || b.drag_started() {
                 app.film.view.drags += 1;
             }
-            if a.changed() || b.changed() {
+            if a.changed() || is_new(&b, &db_text(db(s.amount).max(SILENT)), &db_text(v)) {
                 let key = app.mix_key(id ^ s.to.rotate_left(7), 3);
                 app.mix("Send", key, |cut| cut.channel_mut(id).into_iter().for_each(|c| c.send(s.to, Some(gain(v)))));
             }
@@ -1038,7 +1093,10 @@ fn sends(app: &mut App, ui: &mut Ui, id: u64, cut: &Cut) {
                 to = Some(Some(g.id));
             }
         }
-        if ui.button("New reverb").on_hover_text("A room that several tracks can share").clicked() {
+        let there = cut.can_send_on(id) && cut.groups.len() < MAX_GROUPS;
+        let new = ui.add_enabled(there, egui::Button::new("New reverb"));
+        let new = new.on_disabled_hover_text("What a group gets from another one does not go any further");
+        if new.on_hover_text("A room that several tracks can share").clicked() {
             to = Some(None);
         }
         if let Some(to) = to {
@@ -1086,7 +1144,9 @@ fn effect(app: &mut App, ui: &mut Ui, channel: u64, e: &Effect, cut: &Cut) {
                 }
                 ui.menu_button("…", |ui| effect_menu(app, ui, channel, e));
                 let now = e.preset().map_or("Presets", |p| p.name);
-                ui.menu_button(egui::RichText::new(now).size(11.5), |ui| {
+                // The name of the effect is more important than all of this one.
+                let button = egui::Button::new(egui::RichText::new(now).size(11.5)).truncate();
+                egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
                     for p in e.kind.presets() {
                         if ui.selectable_label(now == p.name, p.name).clicked() {
                             let mut e = e.clone();
@@ -1267,12 +1327,13 @@ fn loudness(app: &mut App, ui: &mut Ui) {
         row(ui, "Since play", "Everything since it began to play", |ui| ui.label(number(m.loudness.1)));
     }
     if let Some(done) = &m.measured {
-        let old = !Arc::ptr_eq(&done.of, &app.cut());
+        let old = !app.is_measured();
         ui.scope(|ui| {
             if old {
                 ui.multiply_opacity(0.55);
             }
-            row(ui, "Whole film", "The number that broadcasters and streaming services ask for", |ui| {
+            let what = if done.of.marks.is_some() { "In to out" } else { "Whole film" };
+            row(ui, what, "The number that broadcasters and streaming services ask for", |ui| {
                 ui.strong(number(done.whole))
             });
             row(ui, "Loudest peak", "Should not be above -1 dB", |ui| {
@@ -1284,8 +1345,12 @@ fn loudness(app: &mut App, ui: &mut Ui) {
             ui.weak("Before the last change");
         }
     }
-    let busy = m.measuring;
-    let label = if busy { "Measuring…" } else { "Measure the whole film" };
+    let busy = m.measuring.is_some();
+    let label = match (busy, app.cut().marks) {
+        (true, _) => "Measuring…",
+        (_, Some(_)) => "Measure from in to out",
+        _ => "Measure the whole film",
+    };
     let there = !busy && !app.cut().is_empty();
     if ui.add_enabled(there, egui::Button::new(label)).clicked() {
         app.measure();

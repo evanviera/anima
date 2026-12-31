@@ -299,10 +299,18 @@ fn listening(progress: &Progress) -> impl FnMut(f64) -> std::io::Result<()> + '_
         let now = (seconds * STEPS) as u32;
         progress.done.fetch_add(now.saturating_sub(told), Ordering::Relaxed);
         told = now;
-        if progress.cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other("Export cancelled"));
+        match progress.cancel.load(Ordering::Relaxed) {
+            true => Err(std::io::Error::other("cancelled")),
+            false => Ok(()),
         }
-        Ok(())
+    }
+}
+
+/// What to say about something that did not work.
+fn trouble(path: &Path, progress: &Progress, e: std::io::Error) -> String {
+    match progress.cancel.load(Ordering::Relaxed) {
+        true => "Export cancelled".into(),
+        false => format!("{}: {e}", path.display()),
     }
 }
 
@@ -325,8 +333,11 @@ pub fn export_sound(
     no_sound(&mix)?;
     let seconds = frames(p, range).len() as f64 / p.fps as f64;
     progress.total.store((seconds * STEPS) as u32, Ordering::Relaxed);
-    let part = Temporary(path.with_extension("part.wav"));
-    let said = |e: std::io::Error| format!("{}: {e}", path.display());
+    // Somebody may have a file that is called like this.
+    let numbered = std::iter::once("part.wav".to_owned()).chain((2..).map(|n| format!("part {n}.wav")));
+    let part = numbered.map(|e| path.with_extension(e)).find(|p| !p.exists()).expect("one of them is free");
+    let part = Temporary(part);
+    let said = |e| trouble(path, progress, e);
     mix.write(&part.0, from, seconds, bits, &mut listening(progress)).map_err(said)?;
     std::fs::rename(&part.0, path).map_err(said)?;
     Ok(without(&mix))
@@ -373,7 +384,7 @@ pub(crate) fn write_groups(
     bits: Bits,
     progress: &Progress,
 ) -> Result<(), String> {
-    let said = |e: std::io::Error| format!("{}: {e}", folder.display());
+    let said = |e| trouble(folder, progress, e);
     std::fs::create_dir_all(folder).map_err(said)?;
     let mut taken = std::collections::HashSet::new();
     let mut place = |what: &str| {
