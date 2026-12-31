@@ -14,7 +14,7 @@ use crate::comp::Looks;
 use crate::doc::Project;
 use crate::export::{self, Codec, Movies, Progress, Range, Recording};
 use crate::keyed::Keyed;
-use crate::sound::Mix;
+use crate::sound::{Bits, Mix};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -85,7 +85,7 @@ struct Sender<'a> {
 }
 
 /// Letters that are fine in file names everywhere.
-pub(super) fn file_name(name: &str) -> String {
+pub(crate) fn file_name(name: &str) -> String {
     let ok = |c: char| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c };
     let name: String = name.trim().chars().map(ok).take(80).collect();
     let name = name.trim_matches(['.', ' ']);
@@ -226,7 +226,7 @@ impl Sender<'_> {
             return None;
         }
         let title = s.title(self.p).to_owned();
-        let level = t.volume * if s.volume.is_keyed() { 1.0 } else { s.volume.value };
+        let level = t.sound.volume * if s.volume.is_keyed() { 1.0 } else { s.volume.value };
         let plain = !s.volume.is_keyed() && s.fade == [0; 2] && s.speed == 1.0 && s.from.fract() == 0.0;
         let all = s.available(self.p).map_or(0, |a| a.end.ceil() as u32);
         let key = match &s.source {
@@ -314,6 +314,15 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
         folder = dir.join(format!("{name} {n}"));
     }
     let folder = std::path::absolute(&folder).map_err(|e| e.to_string())?;
+    let r = send_to(p, cut, &folder, &name, progress);
+    if r.is_err() {
+        // It was made just now, and is of no use without the rest.
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    r
+}
+
+fn send_to(p: &Project, cut: &Cut, folder: &Path, name: &str, progress: &Progress) -> Result<Sent, String> {
     let media = folder.join("Media");
     let mut s = Sender {
         p,
@@ -325,18 +334,29 @@ pub fn send(p: &Project, cut: &Cut, dir: &Path, name: &str, progress: &Progress)
         names: HashSet::new(),
         notes: Vec::new(),
     };
-    let text = s.sequence(cut, &name);
+    let text = s.sequence(cut, name);
     let frames = |j: &(usize, Job)| match &j.1 {
         Job::Movie { len, .. } => *len,
         _ => 1,
     };
-    progress.total.store(s.jobs.iter().map(frames).sum(), Ordering::Relaxed);
+    let (mix, seconds) = (Mix::film(p, cut), cut.len() as f64 / p.fps.max(1.0) as f64);
+    let mixed = cut.is_mixed() && !mix.is_empty();
+    let sound = if mixed { export::steps_of_groups(seconds) } else { 0 };
+    progress.total.store(s.jobs.iter().map(frames).sum::<u32>() + sound, Ordering::Relaxed);
     std::fs::create_dir_all(&media).map_err(|e| format!("{}: {e}", media.display()))?;
     let _movies = Movies(p);
     for (m, job) in &s.jobs {
         s.work(*m, job, progress)?;
     }
-    s.notes.extend(crate::export::without(&Mix::film(p, cut)));
+    if mixed {
+        export::write_groups(&mix, 0.0, seconds, &folder.join("Mix"), name, Bits::TwentyFour, progress)?;
+        s.notes.push(
+            "What the mixer does is in the folder Mix: the finished sound, and every group on its own. \
+             The clips go over as they were, without groups, pan and effects."
+                .into(),
+        );
+    }
+    s.notes.extend(crate::export::without(&mix));
     let file = folder.join(format!("{name}.xml"));
     std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(Sent { file, notes: s.notes })
@@ -539,7 +559,7 @@ impl Sender<'_> {
                 let _ = writeln!(
                     o,
                     "<enabled>{}</enabled><locked>{}</locked><outputchannelindex>{}</outputchannelindex>\n</track>",
-                    yes(t.on),
+                    yes(!cut.is_muted(t.id)),
                     yes(t.locked),
                     side + 1
                 );

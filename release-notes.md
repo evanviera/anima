@@ -1,5 +1,27 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
+**A mixer for the film.** `G` in *Edit*, or the button with the faders at the right of the timeline, shows it in place of the timeline.
+
+- **Every track has a channel** with fader, pan, mute, solo, a meter and its effects. So do tracks of pictures if something on them can be heard. Until now the sound of shots and movies had no volume of its own.
+- **Groups:** one fader and one set of effects for all of the music, or for all voices. *Set up the usual groups* makes Dialogue, Music, Effects, a reverb and a limiter in one go.
+- **Sends:** several tracks can share one reverb.
+- **Master:** everything ends there. It shows if something is too loud, and how loud the film is in LUFS, which is what broadcasters and video sites ask for.
+
+**Five effects, with presets:** EQ, compressor, limiter, reverb and delay. The compressor can also turn the music down while somebody speaks: take the preset *Music under speech*.
+
+**Only the sound:** *Export…* writes it as a WAV file, on request with every group in a file of its own. *Send to Premiere / Resolve* leaves your clips as they are and adds the finished mix and the groups in a folder.
+
+**In a film of many projects,** the groups of a scene go into those of the film with the same name, with their effects.
+
+**Also new**
+
+- A solo silences everything else now. Before, the sound of shots and movies could still be heard.
+- AI apps can see how the film is mixed.
+
+Films sound as before until you use the mixer. Once you do, older versions cannot open that project. For all others nothing changes.
+
+## If you come from 0.14
+
 **New shots for a scene, made in the film.** If the film needs a shot that no scene has, make it right there and send it to the scene.
 
 - *Film › New empty shot here* (`Ctrl+Shift+N`) next to a scene, or in the middle of one, makes a shot for that scene, with a number that fits between those around it. Double-click it to draw. *Belongs to* on the right says which scene gets it, or that it stays a shot of the film.

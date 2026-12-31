@@ -19,8 +19,9 @@
 use crate::blend::BlendMode;
 use crate::camera::{Camera, Pose, View};
 use crate::comp::{Backdrop, Dial, File, Kind, Look, Looks, Node, Source, Value, OLD_OUTLINE};
-use crate::doc::{Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
+use crate::doc::{new_id, Behavior, Coloring, Group, Instance, Layer, Mark, Project, Shot, MAX_FRAME};
 use crate::export::has_ffmpeg;
+use crate::film::Channel as Mixed;
 use crate::film::{
     self, key_of, Answer, Apart, Cut, Letter, Linked, Marker, Movie, Note, Part, Piece, Strip, Title, Track, Which,
 };
@@ -28,6 +29,7 @@ use crate::guide::{self, Guide};
 use crate::image::{Image, Shelf, Tile};
 use crate::keyed::{Between, Ease, Key, Keyed};
 use crate::motion::{self, Beyond, Channel, Curve, Grip, Motion};
+use crate::sound::effects::{self, Effect};
 use crate::sound::{Clip, Sound};
 use crate::timing::Timing;
 use rayon::prelude::*;
@@ -49,9 +51,11 @@ const HEADER: u64 = 24;
 /// a look for the whole film. 10: outlines that follow a shape. 11: everything is
 /// packed better, and sounds stay where they are. 12: films that are linked to
 /// other projects. 13: scenes that were broken up, and what is sent to them.
-/// 14: shots that were drawn for a scene.
-const VERSION: u32 = 14;
-/// What it is as long as there are none of those.
+/// 14: shots that were drawn for a scene. 15: a mixer with groups and effects.
+const VERSION: u32 = 15;
+/// What it is as long as nobody has touched the mixer.
+const UNMIXED: u32 = 14;
+/// What it is as long as there are no shots that were drawn for a scene.
 const APART: u32 = 13;
 /// What it is as long as its scenes are whole.
 const WHOLE: u32 = 12;
@@ -218,6 +222,45 @@ struct CutDto {
     /// What scenes are shown with.
     #[serde(default, skip_serializing_if = "is_default")]
     looks: Looks,
+    /// The groups of the mixer, and its master.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<(String, ChannelDto)>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    master: ChannelDto,
+}
+
+/// What the mixer does with a track or a group. Only what is not as usual.
+#[derive(Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+struct ChannelDto {
+    /// Tracks have theirs somewhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume: Option<f32>,
+    #[serde(skip_serializing_if = "is_default")]
+    pan: f32,
+    #[serde(skip_serializing_if = "is_default")]
+    mute: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    solo: bool,
+    /// The place of a group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sends: Vec<(u32, f32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<EffectDto>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct EffectDto {
+    kind: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    off: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    values: BTreeMap<String, f32>,
+    /// Counts the picture tracks, then the sound tracks, then the groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listens: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -229,6 +272,8 @@ struct TrackDto {
     #[serde(default, skip_serializing_if = "is_default")]
     solo: bool,
     volume: f32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    sound: ChannelDto,
     strips: Vec<StripDto>,
 }
 
@@ -524,7 +569,8 @@ impl<'a> Files<'a> {
             on: t.on,
             locked: t.locked,
             solo: t.solo,
-            volume: t.volume,
+            volume: t.sound.volume,
+            sound: ChannelDto { volume: None, ..channel_out(c, &t.sound) },
             strips: t.strips.iter().filter_map(|s| self.strip(p, s, &mut links)).collect(),
         };
         CutDto {
@@ -535,6 +581,8 @@ impl<'a> Files<'a> {
             marks: c.marks,
             apart: c.apart.iter().map(|a| (self.scene(&a.scene), a.known.clone())).collect(),
             looks: c.looks,
+            groups: c.groups.iter().map(|g| (g.name.clone(), channel_out(c, &g.channel))).collect(),
+            master: channel_out(c, &c.master),
         }
     }
 
@@ -564,6 +612,51 @@ impl<'a> Files<'a> {
     }
 }
 
+fn channel_out(c: &Cut, from: &Mixed) -> ChannelDto {
+    let group = |id: u64| c.groups.iter().position(|g| g.id == id).map(|i| i as u32);
+    let ids: Vec<u64> = c.tracks().map(|(_, t)| t.id).chain(c.groups.iter().map(|g| g.id)).collect();
+    let effect = |e: &Effect| EffectDto {
+        kind: e.kind.key().into(),
+        off: !e.on,
+        values: e.kind.knobs().iter().map(|k| (k.key.into(), e.value(k.key))).collect(),
+        listens: e.listens.and_then(|id| ids.iter().position(|o| *o == id)).map(|i| i as u32),
+    };
+    ChannelDto {
+        volume: (from.volume != 1.0).then_some(from.volume),
+        pan: from.pan,
+        mute: from.mute,
+        solo: from.solo,
+        to: from.to.and_then(group),
+        sends: from.sends.iter().filter_map(|s| Some((group(s.to)?, s.amount))).collect(),
+        effects: from.effects.iter().map(effect).collect(),
+    }
+}
+
+/// `groups` and `ids` are what the numbers in it stand for.
+fn channel_in(d: ChannelDto, volume: f32, groups: &[u64], ids: &[u64]) -> Mixed {
+    let group = |i: u32| groups.get(i as usize).copied();
+    let effect = |d: EffectDto| {
+        let mut e = Effect::new(effects::Kind::from_key(&d.kind)?);
+        d.values.iter().for_each(|(k, v)| e.set(k, *v));
+        e.on = !d.off;
+        let listens = d.listens.filter(|_| e.kind == effects::Kind::Compressor);
+        e.listens = listens.and_then(|i| ids.get(i as usize).copied());
+        Some(e)
+    };
+    let mut out = Mixed {
+        volume: or(d.volume.unwrap_or(volume), 1.0).clamp(0.0, Track::MAX_VOLUME),
+        pan: or(d.pan, 0.0).clamp(-1.0, 1.0),
+        mute: d.mute,
+        solo: d.solo,
+        to: d.to.and_then(group),
+        effects: d.effects.into_iter().take(MAX_EFFECTS).filter_map(effect).collect(),
+        ..Mixed::default()
+    };
+    let sends = d.sends.into_iter().filter_map(|(i, v)| Some((group(i)?, or(v, 1.0).clamp(0.0, Track::MAX_VOLUME))));
+    sends.for_each(|(to, v)| out.send(to, Some(v)));
+    out
+}
+
 /// The same files, when they are read again.
 struct Read {
     shots: Vec<u64>,
@@ -590,10 +683,12 @@ impl Read {
 
     fn cut(&self, d: CutDto) -> Cut {
         let mut links: HashMap<u32, u64> = HashMap::new();
+        // Channels stand for others by their number.
+        let mut channels = Vec::new();
         let mut track = |t: TrackDto| {
             let mut out = Track::new(t.name);
             (out.on, out.locked, out.solo) = (t.on, t.locked, t.solo);
-            out.volume = or(t.volume, 1.0).clamp(0.0, Track::MAX_VOLUME);
+            channels.push((out.id, t.volume, t.sound));
             // In a damaged file they might overlap.
             let mut end = 0;
             for s in t.strips.into_iter().take(MAX_STRIPS) {
@@ -613,6 +708,33 @@ impl Read {
             out.video = video;
         }
         out.audio = audio;
+        let (groups, sounds): (Vec<_>, Vec<_>) = d.groups.into_iter().take(film::mixer::MAX_GROUPS).unzip();
+        out.groups =
+            groups.into_iter().map(|name| film::Group { id: new_id(), name, channel: Mixed::default() }).collect();
+        let groups: Vec<u64> = out.groups.iter().map(|g| g.id).collect();
+        let ids: Vec<u64> = channels.iter().map(|c| c.0).chain(groups.iter().copied()).collect();
+        for (id, volume, sound) in channels {
+            let sound = channel_in(sound, volume, &groups, &ids);
+            out.channel_mut(id).into_iter().for_each(|c| *c = sound.clone());
+        }
+        for (id, sound) in groups.iter().zip(sounds) {
+            let sound = Mixed { to: None, ..channel_in(sound, 1.0, &groups, &ids) };
+            out.channel_mut(*id).into_iter().for_each(|c| *c = sound.clone());
+        }
+        out.master = Mixed { to: None, sends: Vec::new(), ..channel_in(d.master, 1.0, &groups, &ids) };
+        let mut room = MAX_ALL_EFFECTS;
+        for id in ids.iter().copied().chain([film::MASTER]) {
+            if let Some(c) = out.channel_mut(id) {
+                c.effects.truncate(room);
+                room -= c.effects.len();
+            }
+        }
+        // Sound that goes round in circles would never end.
+        for id in ids {
+            let sends = out.channel(id).map(|c| c.sends.clone()).unwrap_or_default();
+            let wrong: Vec<u64> = sends.iter().map(|s| s.to).filter(|to| !out.can_send(id, *to)).collect();
+            out.channel_mut(id).into_iter().for_each(|c| c.sends.retain(|s| !wrong.contains(&s.to)));
+        }
         let apart = |(i, known): (u32, Vec<Which>)| Some(Apart { scene: self.scenes.get(i as usize)?.clone(), known });
         out.apart = d.apart.into_iter().filter_map(apart).collect();
         out.looks = d.looks;
@@ -664,6 +786,9 @@ fn or(v: f32, d: f32) -> f32 {
 }
 
 const MAX_TRACKS: usize = 1000;
+const MAX_EFFECTS: usize = 64;
+/// Of all channels together.
+const MAX_ALL_EFFECTS: usize = 500;
 const MAX_STRIPS: usize = 1 << 18;
 
 fn look_out(l: &Look, p: &Project, pictures: &mut Vec<Arc<File>>) -> LookDto {
@@ -1172,7 +1297,8 @@ fn write(
         !c.apart.is_empty() || c.looks != Looks::All || strips.any(new)
     };
     let version = match () {
-        _ if shots.iter().any(|s| s.home.is_some()) => VERSION,
+        _ if project.cuts.iter().any(|c| c.is_mixed()) => VERSION,
+        _ if shots.iter().any(|s| s.home.is_some()) => UNMIXED,
         _ if cuts.iter().any(apart) || !notes.is_empty() || !project.answers.is_empty() => APART,
         _ if !scenes.is_empty() => WHOLE,
         _ => UNLINKED,
@@ -2218,7 +2344,7 @@ mod tests {
         let c = p.film_mut();
         c.name = "First".into();
         c.add_track(true);
-        c.audio[0].volume = 0.7;
+        c.audio[0].sound.volume = 0.7;
         c.audio[0].locked = true;
         c.markers =
             vec![Marker { frame: 3, name: "Beat".into(), tag: 2 }, Marker { frame: 9, name: String::new(), tag: 0 }];
@@ -2256,7 +2382,7 @@ mod tests {
         for (a, b) in p.cuts.iter().zip(&q.cuts) {
             assert_eq!((&a.name, &a.markers, a.marks), (&b.name, &b.markers, b.marks));
             for ((i, t), (j, u)) in a.tracks().zip(b.tracks()) {
-                assert_eq!((i, &t.name, t.on, t.locked, t.volume), (j, &u.name, u.on, u.locked, u.volume));
+                assert_eq!((i, &t.name, t.on, t.locked), (j, &u.name, u.on, u.locked));
                 assert_eq!(t.strips.len(), u.strips.len());
                 for (s, t) in t.strips.iter().zip(&u.strips) {
                     assert_eq!(s.title(&p), t.title(&q));
@@ -2296,16 +2422,97 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A film with something in every place that the mixer has.
+    fn with_mixer() -> Project {
+        use crate::film::{Channel, Feed};
+        let mut p = with_film();
+        p.cuts.truncate(1);
+        p.cut = 0;
+        let c = p.film_mut();
+        c.add_track(false);
+        let [speech, room] = [c.add_group("Dialogue"), c.add_reverb()];
+        let (voice, music) = (c.audio[0].id, c.audio[1].id);
+        c.audio[0].sound = Channel { volume: 0.7, to: Some(speech), ..Default::default() };
+        c.audio[0].sound.sends = vec![Feed { to: room, amount: 0.25 }];
+        let mut duck = Effect::new(effects::Kind::Compressor);
+        duck.set("amount", 14.0);
+        (duck.listens, duck.on) = (Some(speech), false);
+        let mut other = duck.copy();
+        other.listens = Some(voice);
+        c.channel_mut(music).unwrap().effects = vec![Effect::new(effects::Kind::Eq), duck, other];
+        c.video[0].sound = Channel { volume: 1.5, pan: -0.5, mute: true, solo: true, ..Default::default() };
+        c.channel_mut(speech).unwrap().sends = vec![Feed { to: room, amount: 1.0 }];
+        c.channel_mut(speech).unwrap().volume = 0.9;
+        c.master.volume = 0.8;
+        c.master.effects = vec![Effect::new(effects::Kind::Limiter)];
+        p
+    }
+
+    #[test]
+    fn the_mixer_is_kept() {
+        let p = with_mixer();
+        let file = bytes(&p, "mixer");
+        assert_eq!(start(&file).version, 15, "older versions would lose it");
+        let q = parse(&file).unwrap();
+        let (a, b) = (p.film(), q.film());
+        // Everything has other ids now.
+        let ids = |c: &Cut| -> Vec<u64> {
+            c.tracks().map(|(_, t)| t.id).chain(c.groups.iter().map(|g| g.id)).chain([film::MASTER]).collect()
+        };
+        let place = |c: &Cut, id: u64| ids(c).iter().position(|o| *o == id);
+        assert_eq!(ids(&a).len(), ids(&b).len());
+        for (i, j) in ids(&a).into_iter().zip(ids(&b)) {
+            let (x, y) = (a.channel(i).unwrap(), b.channel(j).unwrap());
+            assert_eq!(a.channel_name(i), b.channel_name(j));
+            assert_eq!((x.volume, x.pan, x.mute, x.solo), (y.volume, y.pan, y.mute, y.solo));
+            assert_eq!(x.to.map(|t| place(&a, t)), y.to.map(|t| place(&b, t)));
+            let sends = |c: &Cut, m: &Mixed| m.sends.iter().map(|s| (place(c, s.to), s.amount)).collect::<Vec<_>>();
+            assert_eq!(sends(&a, x), sends(&b, y));
+            assert_eq!(x.effects.len(), y.effects.len());
+            for (e, f) in x.effects.iter().zip(&y.effects) {
+                assert_eq!((e.kind, e.on, e.values), (f.kind, f.on, f.values));
+                assert_eq!(e.listens.map(|t| place(&a, t)), f.listens.map(|t| place(&b, t)));
+            }
+        }
+        // Who does not use it can go on with an older version.
+        assert_eq!(start(&bytes(&with_film(), "plain")).version, 11);
+    }
+
+    #[test]
+    fn a_mixer_with_too_much_in_it_still_opens() {
+        let mut p = with_film();
+        let c = p.film_mut();
+        let groups: Vec<u64> = (0..300).map(|i| c.add_group(&format!("Group {i}"))).collect();
+        for id in &groups {
+            let channel = c.channel_mut(*id).unwrap();
+            groups.iter().for_each(|to| channel.send(*to, Some(1.0)));
+            channel.effects = (0..80).map(|_| Effect::new(effects::Kind::Delay)).collect();
+        }
+        let start = std::time::Instant::now();
+        let p = parse(&bytes(&p, "much")).unwrap();
+        let c = p.film();
+        assert_eq!(c.groups.len(), film::mixer::MAX_GROUPS);
+        assert_eq!(c.groups.iter().map(|g| g.channel.effects.len()).sum::<usize>(), MAX_ALL_EFFECTS);
+        let sends = |id: &u64| c.channel(*id).map_or(0, |c| c.sends.len());
+        assert!(c.groups.iter().all(|g| g.channel.sends.iter().all(|s| sends(&s.to) == 0)), "none goes on");
+        crate::sound::Mix::film(&p, &c);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
     #[test]
     fn damaged_films_never_break_the_rules() {
-        let good = bytes(&with_film(), "v4c");
-        let text = manifest(&good);
+        let whole = [bytes(&with_film(), "v4c"), bytes(&with_mixer(), "v15c")];
+        whole.iter().for_each(|good| damage_film(good));
+    }
+
+    fn damage_film(good: &[u8]) {
+        let text = manifest(good);
         let mut opened = 0;
         for i in 0..6000usize {
             let mut bad = text.clone().into_bytes();
             let place = i.wrapping_mul(7919) % bad.len();
             bad[place] = b"0123456789-.e\",[]{}nul"[i % 22];
-            let bad = with_manifest(&good, &bad);
+            let bad = with_manifest(good, &bad);
             let Ok(p) = parse(&bad) else { continue };
             opened += 1;
             for c in &p.cuts {

@@ -12,6 +12,7 @@ mod edit;
 pub mod fonts;
 pub mod letter;
 pub mod linked;
+pub mod mixer;
 pub mod movie;
 pub mod note;
 pub mod parcel;
@@ -25,6 +26,7 @@ pub mod xml;
 pub use edit::{Edge, Trim};
 pub use letter::{Answer, Draft, Letter, Take};
 pub use linked::{Extent, Linked, Loaded};
+pub use mixer::{Channel, Feed, Group, MASTER};
 pub use movie::Movie;
 pub use note::{Note, Pin, Stroke};
 pub(crate) use part::key_of;
@@ -38,7 +40,7 @@ use crate::comp::{File, Looks};
 use crate::doc::{new_id, Project, MAX_FRAME};
 use crate::keyed::Keyed;
 use crate::sound;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -350,8 +352,8 @@ pub struct Track {
     pub on: bool,
     pub locked: bool,
     pub solo: bool,
-    /// Of a sound track.
-    pub volume: f32,
+    /// What the mixer does with its sound.
+    pub sound: Channel,
 }
 
 impl Track {
@@ -359,7 +361,15 @@ impl Track {
 
     pub fn new(name: impl Into<String>) -> Track {
         let name = name.into();
-        Track { id: new_id(), name, strips: Vec::new(), on: true, locked: false, solo: false, volume: 1.0 }
+        Track {
+            id: new_id(),
+            name,
+            strips: Vec::new(),
+            on: true,
+            locked: false,
+            solo: false,
+            sound: Channel::default(),
+        }
     }
 
     pub fn end(&self) -> u32 {
@@ -440,6 +450,10 @@ pub struct Cut {
     /// The looks that all shots and scenes are shown with at most. A clip can
     /// leave out more.
     pub looks: Looks,
+    /// Of the mixer, in the order in which it shows them.
+    pub groups: Vec<Group>,
+    /// Where all sound ends.
+    pub master: Channel,
 }
 
 /// What a clip shows of its shot, in frames of the shot.
@@ -463,6 +477,8 @@ impl Cut {
             marks: None,
             apart: Vec::new(),
             looks: Looks::All,
+            groups: Vec::new(),
+            master: Channel::default(),
         }
     }
 
@@ -496,10 +512,12 @@ impl Cut {
 
     pub fn duplicate(&self, name: impl Into<String>) -> Cut {
         let mut out = Cut { id: new_id(), name: name.into(), ..self.clone() };
+        let mut ids = HashMap::new();
         for t in out.video.iter_mut().chain(&mut out.audio) {
-            t.id = new_id();
+            ids.insert(std::mem::replace(&mut t.id, new_id()), t.id);
             t.strips.iter_mut().for_each(|s| Arc::make_mut(s).id = new_id());
         }
+        out.renew_mixer(ids);
         out
     }
 

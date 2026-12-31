@@ -637,6 +637,7 @@ pub const TABLE: &[Section] = &[
             (Film(Do::Version), "Duplicate this edit", &[]),
             (Film(Do::Linked), "Linked clips are selected together", &[]),
             (Film(Do::Snap), "Snap to cuts and markers", &[k(N, Key::S)]),
+            (Film(Do::Mixer), "Mixer", &[k(N, Key::G)]),
             (Film(Do::ZoomIn), "Zoom in", &[k(N, Key::Equals), k(N, Key::Plus)]),
             (Film(Do::ZoomOut), "Zoom out", &[k(N, Key::Minus)]),
             (Film(Do::ZoomFit), "Show the whole film", &[k(N, Key::Backslash)]),

@@ -223,6 +223,11 @@ impl Files {
         });
     }
 
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
     /// Dialogs for files are not shown.
     #[cfg(test)]
     pub fn no_picking(&mut self) {

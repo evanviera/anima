@@ -4,11 +4,27 @@
 //! The file stays where it is; the project remembers its path. Only sounds that
 //! have no file of their own, such as recordings, are part of the project.
 //! They are decoded when they are first needed.
+//!
+//! A [`Mix`] says what is heard when, and through which channels of the mixer it
+//! goes. An [`Engine`] plays it.
+
+mod desk;
+mod dsp;
+pub mod effects;
+mod engine;
+mod loudness;
+#[cfg(test)]
+#[path = "sound/tests.rs"]
+mod mixing;
 
 use crate::big::Big;
 use crate::doc::{Project, MAX_FRAME};
-use crate::film::{movie, Cut, Source, Strip, Track};
-use std::collections::HashMap;
+use crate::film::{movie, Cut, Place, Source, Strip, Track};
+use desk::{Desk, Scenes, Stretch};
+pub use dsp::eq_at;
+pub use engine::{Engine, Level, Meters};
+use engine::{Node, Part, Plan};
+pub use loudness::Loudness;
 use std::io::{Cursor, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -272,42 +288,6 @@ impl Sound {
     }
 }
 
-/// One clip in a [`Mix`]. All times are in seconds on the clock of the mix.
-#[derive(Clone)]
-struct Part {
-    clip: Arc<Clip>,
-    /// When its position in the file is `begin`.
-    at: f64,
-    begin: f64,
-    /// Below 0 it runs backwards. Never 0.
-    speed: f64,
-    /// It is only heard between these.
-    from: f64,
-    to: f64,
-    gain: f32,
-    /// Each makes it louder or quieter over time.
-    curves: Vec<Curve>,
-}
-
-/// How loud a part is over time.
-#[derive(Clone)]
-struct Curve {
-    /// When the first point is.
-    from: f64,
-    /// Points per second. Below 0 they go backwards.
-    rate: f64,
-    points: Arc<[f32]>,
-}
-
-impl Curve {
-    fn at(&self, time: f64) -> f32 {
-        let pos = ((time - self.from) * self.rate).clamp(0.0, (self.points.len() - 1) as f64);
-        let i = pos as usize;
-        let (a, b) = (self.points[i], self.points[(i + 1).min(self.points.len() - 1)]);
-        a + (b - a) * (pos - i as f64) as f32
-    }
-}
-
 /// How loud a strip is at the start of a frame of the film. `into` and `out`
 /// are the dissolves at its ends.
 fn level(s: &Strip, frame: u32, into: Option<(u32, u32)>, out: Option<(u32, u32)>) -> f32 {
@@ -332,131 +312,46 @@ fn level(s: &Strip, frame: u32, into: Option<(u32, u32)>, out: Option<(u32, u32)
 #[derive(Clone, Default)]
 pub struct Mix {
     parts: Vec<Part>,
+    /// The channels of the mixer. Without any, everything is only added up. The
+    /// first one is the master.
+    nodes: Vec<Node>,
+    plan: Plan,
 }
 
-/// How the film of a scene runs in ours: second `x` of ours is second
-/// `begin + (x - at) * speed` of the scene.
-struct Inner {
-    at: f64,
-    begin: f64,
-    speed: f64,
+/// A sound that is written to a file, on its own or with others. Its name is
+/// that of the group, or nothing for all that is in none.
+pub struct Stem {
+    pub name: Option<String>,
+    pub path: PathBuf,
 }
 
-impl Inner {
-    fn when(&self, t: f64) -> f64 {
-        self.at + (t - self.begin) / self.speed
-    }
-}
-
-/// What is heard in the films of scenes. A scene that was broken up has many
-/// clips, and all of them are parts of the same film.
-#[derive(Default)]
-struct Scenes(HashMap<*const Cut, (Arc<Cut>, Mix)>);
-
-impl Scenes {
-    fn heard(&mut self, p: &Project, cut: &Arc<Cut>) -> &Mix {
-        let key = Arc::as_ptr(cut);
-        if !self.0.contains_key(&key) {
-            let mix = Mix::film_with(p, cut, self);
-            self.0.insert(key, (cut.clone(), mix));
-        }
-        &self.0[&key].1
-    }
+/// How a wave file is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bits {
+    Sixteen,
+    TwentyFour,
 }
 
 impl Mix {
-    /// Adds what is heard in a scene during some seconds of our film.
-    fn add_inner(&mut self, scene: &Mix, inner: &Inner, seconds: Range<f64>, gain: f32, curve: &Option<Curve>) {
-        let (when, speed) = (|t| inner.when(t), inner.speed);
-        for part in &scene.parts {
-            let ends = [when(part.from), when(part.to)];
-            let (from, to) = (ends[0].min(ends[1]).max(seconds.start), ends[0].max(ends[1]).min(seconds.end));
-            let gain = part.gain * gain;
-            if gain <= 0.0 || from >= to {
-                continue;
-            }
-            let turned = |c: &Curve| Curve { from: when(c.from), rate: c.rate * speed, points: c.points.clone() };
-            self.parts.push(Part {
-                at: inner.at,
-                begin: part.begin + (inner.begin - part.at) * part.speed,
-                speed: part.speed * speed,
-                from,
-                to,
-                gain,
-                curves: part.curves.iter().map(turned).chain(curve.clone()).collect(),
-                clip: part.clip.clone(),
-            });
-        }
-    }
-
-    fn add(&mut self, sounds: &[Sound], fps: f64, offset: i64, from: f64, to: f64) {
+    /// Sounds from `offset` frames on, as far as they are heard `within`.
+    fn add(&mut self, sounds: &[Sound], fps: f64, offset: i64, within: Range<f64>, node: usize) {
         for s in sounds.iter().filter(|s| !s.muted && s.volume > 0.0) {
-            let at = (s.start + offset) as f64 / fps;
-            let clip = s.clip.clone();
-            self.parts.push(Part { clip, at, begin: 0.0, speed: 1.0, from, to, gain: s.volume, curves: Vec::new() });
+            let (at, clip) = ((s.start + offset) as f64 / fps, s.clip.clone());
+            let (from, to, gain) = (within.start, within.end, [s.volume; 2]);
+            self.parts.push(Part { clip, at, begin: 0.0, speed: 1.0, from, to, gain, curves: Vec::new(), node });
         }
     }
 
-    /// A strip of the film: the `i`th of a track.
-    fn add_strip(&mut self, p: &Project, t: &Track, i: usize, gain: f32, scenes: &mut Scenes) {
-        let (s, fps) = (&t.strips[i], p.fps.max(1.0) as f64);
-        if !s.on || s.speed == 0.0 {
-            return;
+    /// What becomes of a sound on its way through the channels, without their
+    /// effects: how loud it is before it gets to the master, and which group it
+    /// comes out of.
+    fn out_of(&self, mut node: usize) -> (Option<&str>, [f32; 2]) {
+        let (mut group, mut gain) = (None, [1.0; 2]);
+        while let Some((n, way)) = self.nodes.get(node).and_then(|n| Some((n, n.ways.iter().find(|w| w.main)?))) {
+            gain = [0, 1].map(|c| gain[c] * n.gain[c] * way.gain[c]);
+            (group, node) = (n.group.as_deref(), way.to);
         }
-        // Dissolves begin before the strip and end after it.
-        let (into, out) = (t.dissolve(i), (i + 1 < t.strips.len()).then(|| t.dissolve(i + 1)).flatten());
-        let from = into.map_or(s.start, |d| d.0);
-        let to = out.map_or(s.end(), |d| d.0 + d.1);
-        let curve = (s.volume.is_keyed() || s.fade != [0; 2] || into.is_some() || out.is_some()).then(|| {
-            // From the last key on it stays as loud as it is, however long.
-            let last = s.volume.keys().last().map_or(0, |k| k.frame.max(0) as u32 + 1);
-            let still = (s.fade[1] == 0 && out.is_none()).then(|| s.start + last.max(s.fade[0]));
-            let end = still.map_or(to, |f| f.max(into.map_or(0, |d| d.0 + d.1)).clamp(from, to));
-            let points = (from..=end).map(|f| level(s, f, into, out)).collect();
-            Curve { from: from as f64 / fps, rate: fps, points }
-        });
-        let gain = gain * if curve.is_some() { 1.0 } else { s.volume.value };
-        let mut add = |clip: &Arc<Clip>, begin: f64, gain: f32| {
-            let (at, from, to) = (s.start as f64 / fps, from as f64 / fps, to as f64 / fps);
-            let curves = curve.iter().cloned().collect();
-            let part = Part { clip: clip.clone(), at, begin, speed: s.speed, from, to, gain, curves };
-            if gain > 0.0 {
-                self.parts.push(part);
-            }
-        };
-        match &s.source {
-            Source::Sound(c) => add(c, s.from / fps, gain),
-            Source::Movie(m) => m.sound.iter().for_each(|c| add(c, s.from / fps, gain)),
-            Source::Shot(id) => {
-                let sounds = p.shot_by_id(*id).map(|s| &s.sounds[..]).unwrap_or(&[]);
-                for o in sounds.iter().filter(|o| !o.muted) {
-                    add(&o.clip, (s.from - o.start as f64) / fps, gain * o.volume);
-                }
-            }
-            Source::Linked(l) => {
-                let Some(l) = l.loaded() else { return };
-                let inner = Inner { at: s.start as f64 / fps, begin: s.from / fps, speed: s.speed };
-                let mix = scenes.heard(&l.project, &l.cut);
-                self.add_inner(mix, &inner, from as f64 / fps..to as f64 / fps, gain, &curve);
-            }
-            Source::Part(o) => {
-                let Some(l) = o.scene.loaded() else { return };
-                let (at, seconds) = (s.start as f64 / fps, from as f64 / fps..to as f64 / fps);
-                // The film of the scene as long as it shows this clip, and only
-                // the clip where the scene leaves out what is seen here.
-                let own = s.from * l.project.fps.max(1.0) as f64 / fps;
-                for r in o.heard(&l, own, s.speed) {
-                    let inner = Inner { at, begin: r.begin, speed: r.speed };
-                    let ends = [inner.when(r.heard.start), inner.when(r.heard.end)];
-                    let start = ends[0].min(ends[1]).max(seconds.start);
-                    let end = ends[0].max(ends[1]).min(seconds.end);
-                    if start < end {
-                        self.add_inner(scenes.heard(&l.project, &r.cut), &inner, start..end, gain, &curve);
-                    }
-                }
-            }
-            Source::Picture(_) | Source::Title(_) => {}
-        }
+        (group, gain)
     }
 
     /// Lowest and highest value (-1..=1) between two times, as far as it can be
@@ -468,7 +363,9 @@ impl Mix {
             let at = |t: f64| p.begin + (t - p.at) * p.speed;
             let (start, end) = (at(a).min(at(b)), at(a).max(at(b)));
             let (low, high) = p.clip.ready().filter(|_| end > 0.0)?.peak(start.max(0.0), end)?;
-            let gain = p.curves.iter().fold(p.gain, |g, c| g * c.at((a + b) / 2.0));
+            let way = self.out_of(p.node).1;
+            let gain = (p.gain[0] * way[0]).max(p.gain[1] * way[1]);
+            let gain = p.curves.iter().fold(gain, |g, c| g * c.at((a + b) / 2.0));
             Some((low * gain, high * gain))
         };
         heard.filter_map(of).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
@@ -476,68 +373,31 @@ impl Mix {
 
     /// The film. Its frame 0 is at 0 seconds.
     pub fn film(p: &Project, cut: &Cut) -> Mix {
-        Mix::film_with(p, cut, &mut Scenes::default())
-    }
-
-    fn film_with(p: &Project, cut: &Cut, scenes: &mut Scenes) -> Mix {
-        let mut m = Mix::default();
-        for t in cut.active(true) {
-            (0..t.strips.len()).filter(|i| !t.strips[*i].silent).for_each(|i| m.add_strip(p, t, i, 1.0, scenes));
-        }
-        for t in cut.active(false) {
-            (0..t.strips.len()).for_each(|i| m.add_strip(p, t, i, t.volume, scenes));
-        }
-        m
+        Desk::film(p, cut, &mut Scenes::default())
     }
 
     /// One strip on its own, as it is in the film, for looking at its sound.
     pub fn source(p: &Project, source: &Source) -> Mix {
-        let mut t = Track::new("");
-        t.strips.push(Arc::new(Strip::new(source.clone(), 0, MAX_FRAME)));
-        let mut m = Mix::default();
-        m.add_strip(p, &t, 0, 1.0, &mut Scenes::default());
-        m
-    }
-
-    /// What the sound tracks of the film have to say while a shot is drawn
-    /// that `place` shows. The frame 0 of that shot is at `zero` seconds, and
-    /// only what is within `heard` counts.
-    fn add_film(&mut self, p: &Project, cut: &Cut, place: &Strip, zero: f64, heard: Range<f64>) {
-        let Some(shift) = place.shift() else { return };
-        let (mut m, mut scenes, fps) = (Mix::default(), Scenes::default(), p.fps.max(1.0) as f64);
-        let shift = shift / fps + zero;
-        // Frames of the film that are heard. A dissolve may reach as far as its
-        // neighbours do.
-        let (from, to) = ((heard.start - shift) * fps, (heard.end - shift) * fps);
-        for t in cut.active(false) {
-            let first = t.strips.partition_point(|s| (s.end() as f64) < from).saturating_sub(1);
-            let last = (t.strips.partition_point(|s| (s.start as f64) <= to) + 1).min(t.strips.len());
-            // The sounds of the shot itself are there already.
-            let own = |i: &usize| t.strips[*i].source == place.source;
-            (first..last).filter(|i| !own(i)).for_each(|i| m.add_strip(p, t, i, t.volume, &mut scenes));
-        }
-        for mut part in m.parts {
-            part.at += shift;
-            part.from = (part.from + shift).max(heard.start);
-            part.to = (part.to + shift).min(heard.end);
-            part.curves.iter_mut().for_each(|c| c.from += shift);
-            if part.from < part.to {
-                self.parts.push(part);
-            }
-        }
+        let mut cut = Cut::new("");
+        cut.audio[0].strips.push(Arc::new(Strip::new(source.clone(), 0, MAX_FRAME)));
+        Mix::film(p, &cut)
     }
 
     /// What is heard in one shot. Its frame 0 is at 0 seconds. With a strip of
     /// the film that shows it, the sound tracks are heard as well.
     pub fn shot(p: &Project, shot: usize, place: Option<&Strip>) -> Mix {
-        let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
         let s = &p.shots[shot];
-        m.add(&s.sounds, fps, 0, f64::MIN, f64::MAX);
         let offset = s.range().start as i64 - p.shot_start(shot) as i64;
-        m.add(&p.sounds, fps, offset, f64::MIN, f64::MAX);
+        let all = f64::MIN..f64::MAX;
         if let (Some(cut), Some(place)) = (p.cut(), place) {
-            m.add_film(p, cut, place, 0.0, f64::MIN..f64::MAX);
+            let mut d = Desk::new(p, cut);
+            d.mix.add(&p.sounds, d.fps(), offset, all.clone(), 0);
+            d.add_shot(s, place, 0, all);
+            return d.finish();
         }
+        let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
+        m.add(&s.sounds, fps, 0, all.clone(), 0);
+        m.add(&p.sounds, fps, offset, all, 0);
         m
     }
 
@@ -552,25 +412,31 @@ impl Mix {
     /// the film have there: where `seen` shows it, or else where it comes first.
     pub fn pieces(p: &Project, pieces: &[(usize, Range<u32>)], film: bool, seen: Option<&Strip>) -> Mix {
         let (mut m, fps) = (Mix::default(), p.fps.max(1.0) as f64);
+        let mut desk = p.cut().filter(|_| film).map(|cut| Desk::new(p, cut));
         let mut start = 0;
         for (shot, r) in pieces {
             let s = &p.shots[*shot];
             let end = start + r.len() as i64;
-            let (from, to) = (start as f64 / fps, end as f64 / fps);
-            m.add(&s.sounds, fps, start - r.start as i64, from, to);
-            if let Some(cut) = p.cut().filter(|_| film) {
-                let seen = seen.filter(|o| o.source == Source::Shot(s.id));
-                let there = cut.strip_with(s.id, r, seen.map(|s| s.id)).map(|s| &**s);
-                if let Some(place) = there.or(seen).or_else(|| cut.first_of(s.id).map(|s| &**s)) {
-                    m.add_film(p, cut, place, from - r.start as f64 / fps, from..to);
-                }
-            }
+            let within = start as f64 / fps..end as f64 / fps;
+            let zero = start - r.start as i64;
             // Where this is while all of the project plays.
             let usual = p.shot_start(*shot) as i64 + r.start as i64 - s.range().start as i64;
-            m.add(&p.sounds, fps, start - usual, from, to);
+            if let Some(d) = &mut desk {
+                d.mix.add(&p.sounds, fps, start - usual, within.clone(), 0);
+                let cut = d.cut();
+                let seen = seen.filter(|o| o.source == Source::Shot(s.id));
+                let there = cut.strip_with(s.id, r, seen.map(|s| s.id)).map(|s| &**s);
+                match there.or(seen).or_else(|| cut.first_of(s.id).map(|s| &**s)) {
+                    Some(place) => d.add_shot(s, place, zero, within),
+                    None => d.mix.add(&s.sounds, fps, zero, within, 0),
+                }
+            } else {
+                m.add(&s.sounds, fps, zero, within.clone(), 0);
+                m.add(&p.sounds, fps, start - usual, within, 0);
+            }
             start = end;
         }
-        m
+        desk.map_or(m, Desk::finish)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -587,71 +453,201 @@ impl Mix {
         names
     }
 
-    /// Decodes everything, so that [`Mix::render`] never has to wait.
+    /// Decodes everything, so that an [`Engine`] never has to wait.
     pub fn prepare(&self) {
         self.parts.iter().for_each(|p| {
             p.clip.audio();
         });
     }
 
-    /// Fills `out` with what is heard from `time` on. Clips that are not
-    /// decoded yet are left out.
+    /// Fills `out` with what is heard from `time` on, as if it began there.
     pub fn render(&self, time: f64, rate: u32, out: &mut [[f32; 2]]) {
-        out.fill([0.0; 2]);
-        let step = 1.0 / rate.max(1) as f64;
-        for p in &self.parts {
-            let Some(audio) = p.clip.ready() else { continue };
-            let n = audio.frames.len() as i64;
-            // The samples during which this part is heard.
-            let ends = [0.0, audio.seconds()].map(|s| p.at + (s - p.begin) / p.speed);
-            let (start, end) = (ends[0].min(ends[1]).max(p.from), ends[0].max(ends[1]).min(p.to));
-            let first = (((start - time) / step).ceil().max(0.0) as usize).min(out.len());
-            let last = (((end - time) / step).ceil().max(0.0) as usize).min(out.len());
-            let at = |i: i64| audio.frames[i.clamp(0, n - 1) as usize];
-            let gain = p.gain / 32768.0;
-            for i in first..last {
-                let now = time + i as f64 * step;
-                let pos = (p.begin + (now - p.at) * p.speed) * audio.rate as f64;
-                let gain = p.curves.iter().fold(gain, |g, c| g * c.at(now));
-                let base = pos.floor();
-                let (t, i0) = ((pos - base) as f32, base as i64);
-                let near = [at(i0 - 1), at(i0), at(i0 + 1), at(i0 + 2)];
-                for c in 0..2 {
-                    let [a, b, d, e] = near.map(|f| f[c] as f32);
-                    // Catmull-Rom.
-                    let v = b + 0.5 * t * (d - a + t * (2.0 * a - 5.0 * b + 4.0 * d - e + t * (3.0 * (b - d) + e - a)));
-                    out[i][c] += v * gain;
-                }
-            }
-        }
+        Engine::new(self.clone()).render(time, 1.0 / rate.max(1) as f64, rate, None, out);
         out.iter_mut().flatten().for_each(|v| *v = v.clamp(-1.0, 1.0));
     }
 
     /// Writes `seconds` of sound from `time` on as a 16 bit wave file.
     pub fn write_wav(&self, path: &Path, time: f64, seconds: f64) -> std::io::Result<()> {
-        const RATE: u32 = 48_000;
+        self.write(path, time, seconds, Bits::Sixteen, &mut |_| Ok(()))
+    }
+
+    /// The same in as many bits as one likes. `step` is told how many seconds
+    /// are done, and stops it with an error.
+    pub fn write(
+        &self,
+        path: &Path,
+        time: f64,
+        seconds: f64,
+        bits: Bits,
+        step: &mut dyn FnMut(f64) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         self.prepare();
         let total = (seconds * RATE as f64).round() as usize;
+        let mut f = Wave::new(path, total, bits)?;
+        let mut engine = Engine::new(self.clone());
+        let mut buffer = vec![[0f32; 2]; 1 << 14];
+        let mut done = 0;
+        while done < total {
+            let n = buffer.len().min(total - done);
+            engine.render(time + done as f64 / RATE as f64, 1.0 / RATE as f64, RATE, None, &mut buffer[..n]);
+            f.write(&buffer[..n])?;
+            done += n;
+            step(done as f64 / RATE as f64)?;
+        }
+        f.finish()
+    }
+
+    /// The names of the groups that anything goes into, and nothing if there is
+    /// more than that.
+    pub fn stems(&self) -> Vec<Option<String>> {
+        // Whether anything is heard of a node, not only of what it holds.
+        let mut filled = vec![false; self.nodes.len()];
+        self.parts.iter().for_each(|p| filled[p.node] = true);
+        for i in self.plan.order().filter(|_| !self.parts.is_empty()) {
+            for w in self.nodes[i].ways.iter().filter(|w| w.is_open()) {
+                filled[w.to] |= filled[i];
+            }
+        }
+        let last = |n: &Node| n.ways.iter().any(|w| w.to == 0 && w.is_open());
+        let all = self.nodes.iter().zip(filled).filter(|(n, f)| *f && last(n)).map(|(n, _)| n.group.clone());
+        let (groups, rest): (Vec<_>, Vec<_>) = all.partition(|n| n.is_some());
+        groups.into_iter().chain((!rest.is_empty()).then_some(None)).collect()
+    }
+
+    /// Writes groups to files of their own, as they are before the effects of the
+    /// master. Together they are what goes into those.
+    pub fn write_stems(
+        &self,
+        stems: &[Stem],
+        time: f64,
+        seconds: f64,
+        bits: Bits,
+        step: &mut dyn FnMut(f64) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.prepare();
+        let mut mix = self.clone();
+        let Some(master) = mix.nodes.first_mut() else { return Ok(()) };
+        master.effects.clear();
+        let gain = std::mem::replace(&mut master.gain, [1.0; 2]);
+        for w in mix.nodes.iter_mut().flat_map(|n| &mut n.ways).filter(|w| w.to == 0) {
+            w.gain = [w.gain[0] * gain[0], w.gain[1] * gain[1]];
+        }
+        mix.plan = Plan::new(&mix.nodes);
+        // Sounds that nobody asked for go into one more, which is thrown away.
+        let place = |n: &Node| stems.iter().position(|s| s.name == n.group).unwrap_or(stems.len());
+        let of: Vec<usize> = mix.nodes.iter().map(place).collect();
+        let total = (seconds * RATE as f64).round() as usize;
+        let files = stems.iter().map(|s| Wave::new(&s.path, total, bits)).collect::<std::io::Result<Vec<_>>>();
+        let (mut files, mut engine) = (files?, Engine::new(mix));
+        let mut done = 0;
+        while done < total {
+            let n = (1 << 14).min(total - done);
+            let mut out = vec![vec![[0f32; 2]; n]; stems.len() + 1];
+            engine.render_apart(&of, time + done as f64 / RATE as f64, RATE, &mut out);
+            files.iter_mut().zip(&out).try_for_each(|(f, o)| f.write(o))?;
+            done += n;
+            step(done as f64 / RATE as f64)?;
+        }
+        files.into_iter().try_for_each(Wave::finish)
+    }
+
+    /// How loud all of it is, from `time` on. Slow.
+    pub fn loudness(
+        &self,
+        time: f64,
+        seconds: f64,
+        step: &mut dyn FnMut(f64) -> std::io::Result<()>,
+    ) -> std::io::Result<Loudness> {
+        self.prepare();
+        let mut engine = Engine::new(self.clone());
+        let mut all = Loudness::new(RATE);
+        let total = (seconds * RATE as f64).round() as usize;
+        let mut buffer = vec![[0f32; 2]; 1 << 14];
+        let mut done = 0;
+        while done < total {
+            let n = buffer.len().min(total - done);
+            engine.render(time + done as f64 / RATE as f64, 1.0 / RATE as f64, RATE, None, &mut buffer[..n]);
+            all.add(&buffer[..n]);
+            done += n;
+            step(done as f64 / RATE as f64)?;
+        }
+        Ok(all)
+    }
+}
+
+/// Of the files that are written.
+const RATE: u32 = 48_000;
+
+/// A wave file while it is written.
+struct Wave {
+    file: std::io::BufWriter<std::fs::File>,
+    bits: Bits,
+}
+
+impl Wave {
+    fn new(path: &Path, samples: usize, bits: Bits) -> std::io::Result<Wave> {
+        let size: u32 = if bits == Bits::Sixteen { 2 } else { 3 };
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let bytes = u32::try_from(total * 4).map_err(std::io::Error::other)?;
+        let too_long = || std::io::Error::other("this is too long for a wave file");
+        let bytes = u32::try_from(samples * 2 * size as usize).ok().filter(|b| *b < u32::MAX - 64);
+        let bytes = bytes.ok_or_else(too_long)?;
         f.write_all(b"RIFF")?;
+        // An odd number of bytes would have to be filled up, but there are always
+        // two sides.
         f.write_all(&(36 + bytes).to_le_bytes())?;
         f.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x02\0")?;
         f.write_all(&RATE.to_le_bytes())?;
-        f.write_all(&(RATE * 4).to_le_bytes())?;
-        f.write_all(b"\x04\0\x10\0data")?;
+        f.write_all(&(RATE * 2 * size).to_le_bytes())?;
+        f.write_all(&(2 * size as u16).to_le_bytes())?;
+        f.write_all(&(8 * size as u16).to_le_bytes())?;
+        f.write_all(b"data")?;
         f.write_all(&bytes.to_le_bytes())?;
-        let mut done = 0;
-        let mut buffer = vec![[0f32; 2]; 1 << 14];
-        while done < total {
-            let n = buffer.len().min(total - done);
-            self.render(time + done as f64 / RATE as f64, RATE, &mut buffer[..n]);
-            for v in buffer[..n].iter().flatten() {
-                f.write_all(&((v * 32767.0).round() as i16).to_le_bytes())?;
+        Ok(Wave { file: f, bits })
+    }
+
+    fn write(&mut self, sound: &[[f32; 2]]) -> std::io::Result<()> {
+        for v in sound.iter().flatten().map(|v| v.clamp(-1.0, 1.0)) {
+            match self.bits {
+                Bits::Sixteen => self.file.write_all(&((v * 32767.0).round() as i16).to_le_bytes())?,
+                Bits::TwentyFour => {
+                    self.file.write_all(&((v as f64 * 8_388_607.0).round() as i32).to_le_bytes()[..3])?
+                }
             }
-            done += n;
         }
-        f.flush()
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Desk<'_> {
+    /// Adds what is heard while a shot is drawn that `place` shows: its own
+    /// sounds, and what the sound tracks of the film have to say. The frame 0 of
+    /// the shot is at frame `zero`, and only what is `heard` counts.
+    fn add_shot(&mut self, shot: &crate::Shot, place: &Strip, zero: i64, heard: Range<f64>) {
+        let cut = self.cut();
+        // The film may have given the sound a clip of its own.
+        let apart = |s: &Strip| s.source == place.source && s.link.is_some() && s.link == place.link;
+        let apart = cut.audio.iter().find(|t| place.silent && t.strips.iter().any(|s| apart(s)));
+        let track = apart.map(|t| t.id).or_else(|| Some(cut.track(cut.find(place.id)?.0).id));
+        // Without a mixer they are always as loud as they are.
+        let track = track.filter(|_| cut.is_mixed());
+        self.add_own(track, &shot.sounds, zero, heard.start, heard.end);
+        let (Some(shift), fps) = (place.shift(), self.fps()) else { return };
+        let stretch = Stretch { zero: (shift + zero as f64) / fps, heard };
+        // Frames of the film that are heard. A dissolve may reach as far as its
+        // neighbours do.
+        let (from, to) = ((stretch.heard.start - stretch.zero) * fps, (stretch.heard.end - stretch.zero) * fps);
+        let mut scenes = Scenes::default();
+        for (n, t) in cut.audio.iter().enumerate() {
+            let first = t.strips.partition_point(|s| (s.end() as f64) < from).saturating_sub(1);
+            let last = (t.strips.partition_point(|s| (s.start as f64) <= to) + 1).min(t.strips.len());
+            // The sounds of the shot itself are there already.
+            let own = |i: &usize| t.strips[*i].source == place.source;
+            (first..last).filter(|i| !own(i)).for_each(|i| self.add_strip(Place::audio(n), i, &stretch, &mut scenes));
+        }
     }
 }
 
@@ -668,6 +664,12 @@ mod tests {
         clip.audio.set(Ok(Audio::new(rate, (0..n).map(|i| [v(i), -v(i)]).collect()))).unwrap();
         Arc::new(clip)
     }
+    /// A mix of nothing but this.
+    fn only(clip: Arc<Clip>, at: f64, gain: f32) -> Mix {
+        let (gain, curves) = ([gain; 2], Vec::new());
+        let part = Part { clip, at, begin: 0.0, speed: 1.0, from: 0.0, to: 9.0, gain, curves, node: 0 };
+        Mix { parts: vec![part], ..Mix::default() }
+    }
     fn loud(m: &Mix, time: f64) -> bool {
         let mut out = [[0f32; 2]; 480];
         m.render(time, 48_000, &mut out);
@@ -676,18 +678,7 @@ mod tests {
 
     #[test]
     fn resampling_keeps_the_pitch_and_level() {
-        let m = Mix {
-            parts: vec![Part {
-                clip: tone(22_050, 1.0, 440.0),
-                at: 0.0,
-                begin: 0.0,
-                speed: 1.0,
-                from: 0.0,
-                to: 9.0,
-                gain: 1.0,
-                curves: Vec::new(),
-            }],
-        };
+        let m = only(tone(22_050, 1.0, 440.0), 0.0, 1.0);
         let mut out = vec![[0f32; 2]; 48_000];
         m.render(0.0, 48_000, &mut out);
         for (i, v) in out.iter().enumerate().take(47_000) {
@@ -756,9 +747,9 @@ mod tests {
         let id = s.id;
         cut.place(vec![(crate::film::Place::audio(0), s)], false);
         assert!(near(at(&cut, 1.4), 0.0) && near(at(&cut, 1.6), full) && near(at(&cut, 2.6), 0.0));
-        cut.audio[0].volume = 0.5;
+        cut.audio[0].sound.volume = 0.5;
         assert!(near(at(&cut, 1.6), full * 0.5));
-        cut.audio[0].volume = 1.0;
+        cut.audio[0].sound.volume = 1.0;
         // Louder and quieter over time.
         let s = cut.strip_mut(id).unwrap();
         s.volume.add_key(12, 1.0);
@@ -884,18 +875,7 @@ mod tests {
 
     #[test]
     fn wave_files_round_trip() {
-        let m = Mix {
-            parts: vec![Part {
-                clip: tone(48_000, 1.0, 440.0),
-                at: 0.5,
-                begin: 0.0,
-                speed: 1.0,
-                from: 0.0,
-                to: 9.0,
-                gain: 0.5,
-                curves: Vec::new(),
-            }],
-        };
+        let m = only(tone(48_000, 1.0, 440.0), 0.5, 0.5);
         let path = std::env::temp_dir().join(format!("anima-sound-{}.wav", std::process::id()));
         m.write_wav(&path, 0.25, 1.0).unwrap();
         let clip = Clip::read(&path).unwrap();
