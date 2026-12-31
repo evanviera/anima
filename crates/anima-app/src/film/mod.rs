@@ -8,6 +8,7 @@ mod commands;
 mod drag;
 mod inspector;
 mod letters;
+mod mixer;
 mod monitor;
 pub mod notes;
 mod record;
@@ -188,6 +189,7 @@ pub struct Film {
     pub on_source: bool,
     pub bin: bin::Bin,
     pub view: timeline::View,
+    pub mixer: mixer::Mixer,
     pub monitor: monitor::Monitor,
     pub stills: stills::Stills,
     pub watch: scenes::Watch,
@@ -227,6 +229,7 @@ impl Default for Film {
             on_source: false,
             bin: Default::default(),
             view: Default::default(),
+            mixer: Default::default(),
             monitor: Default::default(),
             stills: Default::default(),
             watch: Default::default(),
@@ -377,6 +380,7 @@ impl App {
         let cut = self.cut();
         let f = &mut self.film;
         let there = |id: &u64| cut.find(*id).is_some();
+        f.mixer.tidy(&cut);
         f.selected.retain(there);
         f.edge = f.edge.filter(|e| there(&e.0));
         f.joint = f.joint.filter(|id| cut.strip(*id).is_some_and(|s| s.dissolve > 0));
@@ -778,7 +782,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> egui::Rect {
         app.drop_drag();
     } else {
         panels::menu_bar(app, ui);
-        timeline::show(app, ui);
+        if app.film.mixer.open {
+            mixer::show(app, ui);
+        } else {
+            timeline::show(app, ui);
+        }
         bin::show(app, ui);
         inspector::show(app, ui);
     }

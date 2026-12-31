@@ -745,6 +745,7 @@ pub const EDIT: &[Menu] = &[
             Do(FrameAll),
             Do(FrameSelected),
             Line,
+            Do(Film(Do::Mixer)),
             Do(Film(Do::Looks)),
             Do(Film(Do::Snap)),
         ],

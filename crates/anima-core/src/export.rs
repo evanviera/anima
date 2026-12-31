@@ -6,7 +6,7 @@ use crate::doc::{Instance, Layer, Project};
 use crate::film;
 use crate::geom::IRect;
 use crate::image::{Image, Px};
-use crate::sound::Mix;
+use crate::sound::{Bits, Mix, Stem};
 use image::ImageEncoder;
 use rayon::prelude::*;
 use std::io::Write;
@@ -275,6 +275,119 @@ pub(crate) fn without(mix: &Mix) -> Vec<String> {
         .collect()
 }
 
+/// What is heard in a range, and at how many seconds of it that begins.
+fn sound_of(p: &Project, range: Range) -> (Mix, f64) {
+    let when = |frame: u32| frame as f64 / p.fps as f64;
+    match range {
+        Range::Shot(i) => {
+            let film = p.film();
+            let place = film.first_of(p.shots[i].id).map(|s| &**s);
+            (Mix::shot(p, i, place), when(p.shots[i].range().start))
+        }
+        Range::Project => (Mix::project(p, true, None), 0.0),
+        Range::Film => (Mix::film(p, &p.film()), when(p.film().range().start)),
+    }
+}
+
+/// Steps of the progress for a second of sound.
+const STEPS: f64 = 10.0;
+
+/// Counts the seconds that are done, on top of what was done before.
+fn listening(progress: &Progress) -> impl FnMut(f64) -> std::io::Result<()> + '_ {
+    let mut told = 0;
+    move |seconds| {
+        let now = (seconds * STEPS) as u32;
+        progress.done.fetch_add(now.saturating_sub(told), Ordering::Relaxed);
+        told = now;
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("Export cancelled"));
+        }
+        Ok(())
+    }
+}
+
+fn no_sound(mix: &Mix) -> Result<(), String> {
+    if mix.is_empty() {
+        return Err("There is no sound in it".into());
+    }
+    Ok(())
+}
+
+/// Only the sound, as a wave file.
+pub fn export_sound(
+    p: &Project,
+    range: Range,
+    path: &Path,
+    bits: Bits,
+    progress: &Progress,
+) -> Result<Vec<String>, String> {
+    let (mix, from) = sound_of(p, range);
+    no_sound(&mix)?;
+    let seconds = frames(p, range).len() as f64 / p.fps as f64;
+    progress.total.store((seconds * STEPS) as u32, Ordering::Relaxed);
+    let part = Temporary(path.with_extension("part.wav"));
+    let said = |e: std::io::Error| format!("{}: {e}", path.display());
+    mix.write(&part.0, from, seconds, bits, &mut listening(progress)).map_err(said)?;
+    std::fs::rename(&part.0, path).map_err(said)?;
+    Ok(without(&mix))
+}
+
+/// The sound in a new folder within `dir`: the mix, and every group on its own.
+/// Returns where that is, and what somebody has to know about it.
+pub fn export_groups(
+    p: &Project,
+    range: Range,
+    dir: &Path,
+    name: &str,
+    bits: Bits,
+    progress: &Progress,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let (mix, from) = sound_of(p, range);
+    no_sound(&mix)?;
+    let seconds = frames(p, range).len() as f64 / p.fps as f64;
+    progress.total.store(steps_of_groups(seconds), Ordering::Relaxed);
+    // Never into something that is there already.
+    let numbered = (2..).map(|n| dir.join(format!("{name} sound {n}")));
+    let folder = std::iter::once(dir.join(format!("{name} sound"))).chain(numbered).find(|f| !f.exists());
+    let folder = folder.expect("one of them is free");
+    let r = write_groups(&mix, from, seconds, &folder, name, bits, progress);
+    if r.is_err() {
+        // It was made just now, and nothing in it is whole.
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    r.map(|()| (folder, without(&mix)))
+}
+
+/// How much [`write_groups`] adds to the progress.
+pub(crate) fn steps_of_groups(seconds: f64) -> u32 {
+    2 * (seconds * STEPS) as u32
+}
+
+/// Writes the mix and every group into a folder, which is made if necessary.
+pub(crate) fn write_groups(
+    mix: &Mix,
+    from: f64,
+    seconds: f64,
+    folder: &Path,
+    name: &str,
+    bits: Bits,
+    progress: &Progress,
+) -> Result<(), String> {
+    let said = |e: std::io::Error| format!("{}: {e}", folder.display());
+    std::fs::create_dir_all(folder).map_err(said)?;
+    let mut taken = std::collections::HashSet::new();
+    let mut place = |what: &str| {
+        let what = film::xml::file_name(what);
+        let numbered = (2..).map(|n| format!("{what} {n}"));
+        let free = std::iter::once(what.clone()).chain(numbered).find(|n| taken.insert(n.to_lowercase()));
+        folder.join(format!("{name} - {}.wav", free.expect("one of them is free")))
+    };
+    mix.write(&place("Mix"), from, seconds, bits, &mut listening(progress)).map_err(said)?;
+    let stem = |name: Option<String>| Stem { path: place(name.as_deref().unwrap_or("Everything else")), name };
+    let stems: Vec<Stem> = mix.stems().into_iter().map(stem).collect();
+    mix.write_stems(&stems, from, seconds, bits, &mut listening(progress)).map_err(said)
+}
+
 /// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension. Returns
 /// what somebody has to know about it.
 pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<Vec<String>, String> {
@@ -282,15 +395,7 @@ pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress)
     progress.total.store(list.len() as u32, Ordering::Relaxed);
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
     // The sound goes through a temporary file next to the movie.
-    let (mix, from) = match range {
-        Range::Shot(i) => {
-            let film = p.film();
-            let place = film.first_of(p.shots[i].id).map(|s| &**s);
-            (Mix::shot(p, i, place), p.shots[i].range().start as f64 / p.fps as f64)
-        }
-        Range::Project => (Mix::project(p, true, None), 0.0),
-        Range::Film => (Mix::film(p, &p.film()), p.film().range().start as f64 / p.fps as f64),
-    };
+    let (mix, from) = sound_of(p, range);
     let sound = (!mix.is_empty()).then(|| Temporary(path.with_extension("sound.tmp.wav")));
     if let Some(wav) = &sound {
         mix.write_wav(&wav.0, from, list.len() as f64 / p.fps as f64).map_err(|e| format!("Sound: {e}"))?;

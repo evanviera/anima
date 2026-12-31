@@ -7,6 +7,7 @@ use crate::prefs::NewProject;
 use crate::{ai, motion_tool, presets, resizing, shortcuts, theme, timing, update};
 use anima_core::comp::Looks;
 use anima_core::export::{self, Progress, Range, Still};
+use anima_core::sound::Bits;
 use anima_core::Project;
 use egui::{Id, Modal, RichText, Ui};
 use std::path::PathBuf;
@@ -29,6 +30,8 @@ pub enum Format {
     Mp4,
     Mov,
     Gif,
+    /// Only the sound.
+    Wav,
     Frame,
 }
 
@@ -44,6 +47,9 @@ pub struct Export {
     format: Format,
     what: What,
     background: bool,
+    /// Of the sound: every group in a file of its own, and how fine it is.
+    groups: bool,
+    bits: Bits,
     ffmpeg: bool,
 }
 
@@ -58,6 +64,8 @@ impl Export {
                 _ => What::Shots,
             },
             background: true,
+            groups: false,
+            bits: Bits::TwentyFour,
             ffmpeg,
         }
     }
@@ -292,6 +300,7 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
         (Format::Mp4, "MP4 movie", "H.264, plays everywhere"),
         (Format::Mov, "QuickTime movie", "ProRes 4444, for editing and compositing"),
         (Format::Gif, "Animated GIF", "For previews"),
+        (Format::Wav, "Sound", "Only the sound, as WAV"),
         (Format::Frame, "This frame", "A single PNG"),
     ] {
         ui.horizontal(|ui| {
@@ -321,6 +330,20 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
     if matches!(e.format, Format::Png | Format::Frame) {
         ui.checkbox(&mut e.background, "Include the paper colour").on_hover_text("Off keeps the picture transparent");
     }
+    if e.format == Format::Wav {
+        // Groups belong to the film.
+        if e.what == What::Film && !app.cut().groups.is_empty() {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut e.groups, false, "The mix");
+                ui.radio_value(&mut e.groups, true, "The mix, and every group on its own")
+                    .on_hover_text("Into a new folder. Groups are as they are before the effects of the master");
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut e.bits, Bits::TwentyFour, "24 bit");
+            ui.radio_value(&mut e.bits, Bits::Sixteen, "16 bit");
+        });
+    }
     if movie && !e.ffmpeg {
         ui.colored_label(theme::DANGER, "Movies need the free program ffmpeg, which was not found on this computer.");
         ui.hyperlink("https://ffmpeg.org/download.html");
@@ -328,14 +351,17 @@ fn export_dialog(ui: &mut Ui, e: &mut Export, app: &App) -> Outcome {
     match buttons(ui, "Export…", !movie || e.ffmpeg) {
         Some(true) => {
             let (format, what, background) = (e.format, e.what, e.background);
-            Outcome::Do(Box::new(move |app| start_export(app, format, what, background)))
+            let groups = e.groups && what == What::Film && !app.cut().groups.is_empty();
+            let sound = (e.bits, groups);
+            Outcome::Do(Box::new(move |app| start_export(app, format, what, background, sound)))
         }
         Some(false) => Outcome::Close,
         None => Outcome::Stay,
     }
 }
 
-fn start_export(app: &mut App, format: Format, what: What, background: bool) {
+/// `bits` and `groups` are for the sound only.
+fn start_export(app: &mut App, format: Format, what: What, background: bool, (bits, groups): (Bits, bool)) {
     let base = app.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
     let base = base.unwrap_or_else(|| app.project.name.clone());
     let shot = app.shot().name.clone();
@@ -355,6 +381,8 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
         Format::Mp4 => (PickKind::Save(format!("{name}.mp4")), Some(("MP4 movie", vec!["mp4"]))),
         Format::Mov => (PickKind::Save(format!("{name}.mov")), Some(("QuickTime movie", vec!["mov"]))),
         Format::Gif => (PickKind::Save(format!("{name}.gif")), Some(("GIF", vec!["gif"]))),
+        Format::Wav if groups => (PickKind::Folder, None),
+        Format::Wav => (PickKind::Save(format!("{name}.wav")), Some(("Wave file", vec!["wav"]))),
         Format::Frame => {
             let f = if film { app.film.frame } else { app.cursor.frame } + 1;
             (PickKind::Save(format!("{name} {f:04}.png")), Some(("PNG", vec!["png"])))
@@ -362,13 +390,19 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
     };
     app.commit_float();
     app.pick(Pick {
-        title: if format == Format::Png { "Folder for the pictures".into() } else { "Export".into() },
+        title: match format {
+            Format::Png => "Folder for the pictures".into(),
+            Format::Wav if groups => "Folder for the sounds".into(),
+            _ => "Export".into(),
+        },
         kind,
         filters: filter.into_iter().collect(),
         then: Box::new(move |app, mut paths| {
             let mut path = paths.remove(0);
             let ext = match format {
                 Format::Png => "",
+                Format::Wav if groups => "",
+                Format::Wav => "wav",
                 Format::Mp4 => "mp4",
                 Format::Mov => "mov",
                 Format::Gif => "gif",
@@ -392,7 +426,16 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
             let shown = (format != Format::Frame).then(|| progress.clone());
             app.files.task("Exporting".into(), shown, move || {
                 let none = |()| Vec::new();
-                let write = |project: &Project| match format {
+                let mut to = path.clone();
+                let mut write = |project: &Project| match format {
+                    Format::Wav if groups => {
+                        let r = export::export_groups(project, range, &path, &name, bits, &progress);
+                        r.map(|(folder, notes)| {
+                            to = folder;
+                            notes
+                        })
+                    }
+                    Format::Wav => export::export_sound(project, range, &path, bits, &progress),
                     Format::Mp4 | Format::Mov => export::export_movie(project, range, &path, &progress),
                     Format::Png => {
                         export::export_sequence(project, range, background, &path, &name, &progress).map(none)
@@ -407,7 +450,7 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool) {
                 };
                 Box::new(move |app| match r {
                     Ok(notes) => {
-                        app.toast(format!("Exported to {}", path.display()));
+                        app.toast(format!("Exported to {}", to.display()));
                         if !notes.is_empty() {
                             app.dialog =
                                 Some(Dialog::Notes { title: "Something is missing or old".into(), lines: notes });

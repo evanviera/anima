@@ -8,7 +8,7 @@ pub mod microphone;
 mod output;
 
 use crate::app::App;
-use anima_core::sound::{Clip, Mix};
+use anima_core::sound::{Clip, Engine, Meters, Mix};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -23,7 +23,9 @@ const FADE: f32 = 256.0;
 const UNKNOWN: f64 = f64::NEG_INFINITY;
 
 struct Playing {
-    mix: Mix,
+    engine: Engine,
+    /// What it goes on with once it is silent, as it cannot do so at once.
+    next: Option<Mix>,
     /// Time in the mix that is heard at `began`.
     from: f64,
     part: Range<f64>,
@@ -36,6 +38,13 @@ struct Playing {
     clock: f64,
     gain: f32,
     ending: bool,
+}
+
+impl Playing {
+    fn new(mix: Mix, from: f64, part: Range<f64>, looped: bool, speed: f64, began: Instant) -> Playing {
+        let (engine, clock) = (Engine::new(mix).measure(), UNKNOWN);
+        Playing { engine, next: None, from, part, looped, speed, began, clock, gain: 0.0, ending: false }
+    }
 }
 
 struct State {
@@ -68,7 +77,7 @@ impl State {
             p.clock = want;
             p.gain = 0.0;
         }
-        let stopped = p.ending;
+        let stopped = p.ending || p.next.is_some();
         let (step, len) = (1.0 / rate as f64, (p.part.end - p.part.start).max(1e-3));
         let (fast, back) = (p.speed.abs().max(0.05), p.speed < 0.0);
         // Where in the part it starts, counted in the direction it plays.
@@ -91,20 +100,19 @@ impl State {
                 break;
             }
             let n = (left.max(1.0) as usize).min(out.len() - done);
-            let (piece, slow) = (&mut out[done..done + n], (rate as f64 / fast).round() as u32);
-            if back {
-                p.mix.render(p.part.end - t - (n - 1) as f64 / slow as f64, slow, piece);
-                piece.reverse();
-            } else {
-                p.mix.render(p.part.start + t, slow, piece);
-            }
+            let (time, step) = if back { (p.part.end - t, -step * fast) } else { (p.part.start + t, step * fast) };
+            let round = p.looped.then_some(&p.part);
+            p.engine.render(time, step, rate, round, &mut out[done..done + n]);
             p.clock += n as f64 * step;
             done += n;
         }
         for (i, s) in out[..done].iter_mut().enumerate() {
             let falls = stopped || i.saturating_add(FADE as usize) >= end;
             p.gain = (p.gain + if falls { -1.0 } else { 1.0 } / FADE).clamp(0.0, 1.0);
-            *s = s.map(|v| v * p.gain);
+            *s = s.map(|v| (v * p.gain).clamp(-1.0, 1.0));
+        }
+        if let Some(mix) = p.next.take_if(|_| p.gain == 0.0) {
+            p.engine = Engine::new(mix).measure();
         }
         if p.ending && (p.gain == 0.0 || done < out.len()) {
             self.playing = None;
@@ -190,7 +198,7 @@ impl Speaker {
         // is open; nothing of the beginning should be lost until then.
         let delay = if s.open { (s.delay + 0.02).min(0.25) } else { 0.15 };
         let began = Instant::now() + Duration::from_secs_f64(delay);
-        s.playing = Some(Playing { mix, from, part, looped, speed, began, clock: UNKNOWN, gain: 0.0, ending: false });
+        s.playing = Some(Playing::new(mix, from, part, looped, speed, began));
         s.error = None;
         drop(s);
         self.warm_up();
@@ -200,8 +208,18 @@ impl Speaker {
     /// Other sounds, at the same time.
     pub fn change(&self, mix: Mix) {
         if let Some(p) = &mut self.shared.lock().playing {
-            p.mix = mix;
+            p.next = None;
+            if p.engine.can_become(&mix) {
+                p.engine.change(mix);
+            } else {
+                p.next = Some(mix);
+            }
         }
+    }
+
+    /// How loud everything is right now, if something plays.
+    pub fn meters(&self) -> Option<Meters> {
+        self.shared.lock().playing.as_ref().map(|p| p.engine.meters())
     }
 
     pub fn stop(&self) {
@@ -293,18 +311,23 @@ mod tests {
     use anima_core::sound::Sound;
     use anima_core::{Instance, Layer, Project};
 
-    /// A second of sound that gets louder and louder.
-    fn ramp() -> Mix {
-        let mut wav = Vec::new();
-        let n = 48_000u32;
+    /// A wave file with these samples.
+    fn wav(n: u32, sample: impl Fn(u32) -> i16) -> Vec<u8> {
+        let (mut wav, rate) = (Vec::new(), 48_000u32);
         wav.extend(b"RIFF");
         wav.extend((36 + n * 2).to_le_bytes());
         wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        wav.extend(n.to_le_bytes());
-        wav.extend((n * 2).to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
         wav.extend(b"\x02\0\x10\0data");
         wav.extend((n * 2).to_le_bytes());
-        wav.extend((0..n).flat_map(|i| ((i / 2) as i16).to_le_bytes()));
+        wav.extend((0..n).flat_map(|i| sample(i).to_le_bytes()));
+        wav
+    }
+
+    /// A second of sound that gets louder and louder.
+    fn ramp() -> Mix {
+        let wav = wav(48_000, |i| (i / 2) as i16);
         let mut p = Project::new("p", 8, 8, 24.0);
         p.shot_mut(0).layers = vec![Arc::new(Layer::with_instances("a", 0, vec![Instance::blank(24)]))];
         p.sounds.push(Sound::new(Arc::new(Clip::new("ramp", wav)), 0));
@@ -322,17 +345,7 @@ mod tests {
     fn sound_follows_the_clock() {
         let began = Instant::now();
         let at = |ms: u64| began + Duration::from_millis(ms);
-        let playing = Playing {
-            mix: ramp(),
-            from: 0.25,
-            part: 0.2..0.8,
-            looped: true,
-            speed: 1.0,
-            began,
-            clock: UNKNOWN,
-            gain: 0.0,
-            ending: false,
-        };
+        let playing = Playing::new(ramp(), 0.25, 0.2..0.8, true, 1.0, began);
         let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut out = vec![[0.0; 2]; 480];
         let mut last = |s: &mut State, ms: u64, delay: f64| {
@@ -358,10 +371,8 @@ mod tests {
     #[test]
     fn pieces_fade_out_across_buffers() {
         let began = Instant::now();
-        let part = 0.5..0.52; // two buffers exactly
-        let (clock, gain) = (UNKNOWN, 0.0);
-        let playing =
-            Playing { mix: ramp(), from: 0.5, part, looped: false, speed: 1.0, began, clock, gain, ending: false };
+        // Two buffers exactly.
+        let playing = Playing::new(ramp(), 0.5, 0.5..0.52, false, 1.0, began);
         let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut heard = Vec::new();
         for ms in [0, 10, 20] {
@@ -378,17 +389,7 @@ mod tests {
     #[test]
     fn a_short_piece_ends_by_itself() {
         let began = Instant::now() + Duration::from_millis(5);
-        let playing = Playing {
-            mix: ramp(),
-            from: 0.5,
-            part: 0.5..0.52,
-            looped: false,
-            speed: 1.0,
-            began,
-            clock: UNKNOWN,
-            gain: 1.0,
-            ending: false,
-        };
+        let playing = Playing { gain: 1.0, ..Playing::new(ramp(), 0.5, 0.5..0.52, false, 1.0, began) };
         let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
         let mut out = vec![[0.0; 2]; 1440];
         s.fill(began - Duration::from_millis(5), 0.0, 48_000, &mut out);
@@ -403,8 +404,7 @@ mod tests {
     fn faster_and_backwards() {
         let play = |speed: f64, looped: bool, ms: u64| {
             let began = Instant::now();
-            let (clock, gain, part) = (UNKNOWN, 0.0, 0.2..0.8);
-            let playing = Playing { mix: ramp(), from: 0.5, part, looped, speed, began, clock, gain, ending: false };
+            let playing = Playing::new(ramp(), 0.5, 0.2..0.8, looped, speed, began);
             let mut s =
                 State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
             let mut out = vec![[0.0; 2]; 480];
@@ -418,5 +418,46 @@ mod tests {
         close(play(-1.0, true, 390), 0.7);
         assert_eq!(play(-4.0, false, 100), (0.0, false), "it is over");
         close(play(4.0, true, 100), 0.34);
+    }
+
+    #[test]
+    fn other_sounds_come_without_a_click() {
+        use anima_core::sound::effects::{Effect, Kind};
+        let with = |volume: f32, limited: bool| {
+            let mut p = Project::new("p", 8, 8, 24.0);
+            p.shot_mut(0).layers = vec![Arc::new(Layer::with_instances("a", 0, vec![Instance::blank(48)]))];
+            let tone = wav(96_000, |i| ((i as f64 * 0.02).sin() * 9000.0) as i16);
+            p.sounds.push(Sound::new(Arc::new(Clip::new("tone", tone)), 0));
+            let master = &mut p.film_mut().master;
+            master.volume = volume;
+            master.effects.extend(limited.then(|| Effect::new(Kind::Limiter)));
+            let mix = Mix::film(&p, &p.film());
+            mix.prepare();
+            mix
+        };
+        let began = Instant::now();
+        let playing = Playing::new(with(1.0, false), 0.0, 0.0..2.0, false, 1.0, began);
+        let state = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+        let speaker =
+            Speaker { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new() }), started: true };
+        let mut heard = Vec::new();
+        for i in 0..40 {
+            match i {
+                10 => speaker.change(with(0.5, false)),
+                20 => speaker.change(with(0.5, true)),
+                30 => speaker.change(with(1.0, true)),
+                _ => {}
+            }
+            let mut out = vec![[0.0; 2]; 480];
+            speaker.shared.lock().fill(began + Duration::from_millis(i * 10), 0.0, 48_000, &mut out);
+            heard.extend(out);
+        }
+        let jump = heard.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.012, "a click: {jump}");
+        let loud = |i: usize| heard[i * 480..(i + 1) * 480].iter().fold(0.0, |m: f32, s| m.max(s[0]));
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(close(loud(8), 0.275) && close(loud(18), 0.137) && close(loud(28), 0.137) && close(loud(38), 0.275));
+        let m = speaker.meters().unwrap();
+        assert!(m.channels[&anima_core::film::MASTER].peak[0] > 0.26);
     }
 }

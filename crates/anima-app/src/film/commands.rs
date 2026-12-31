@@ -92,6 +92,8 @@ pub enum Do {
     Looks,
     Snap,
     Linked,
+    /// The mixer in the place of the timeline.
+    Mixer,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -125,7 +127,21 @@ impl Do {
     fn goes_on(self) -> bool {
         use Do::*;
         let film = matches!(self, Play | Back | Halt | Forward | Loop | MarkIn | MarkOut | Marker | Record);
-        film || matches!(self, Use(_) | Louder | Quieter | Snap | Linked | ZoomIn | ZoomOut | ZoomFit)
+        film || matches!(self, Mixer | Use(_) | Louder | Quieter | Snap | Linked | ZoomIn | ZoomOut | ZoomFit)
+    }
+}
+
+/// Commands that are of use without seeing the tracks.
+fn is_for_mixer(cmd: Cmd) -> bool {
+    use Do::*;
+    match cmd {
+        Cmd::Film(d) => match d {
+            Play | Back | Halt | Forward | Loop | PrevFrame | NextFrame | Back5 | Forward5 | PrevCut | NextCut => true,
+            Start | End | MarkIn | MarkOut | ClearMarks | GoToIn | GoToOut | Marker | PrevMarker | NextMarker => true,
+            Draw | Import | AddVideo | AddAudio | Version | Send | Note | Tell | Looks | AddNew | Mixer => true,
+            _ => false,
+        },
+        _ => !matches!(cmd, Cmd::Copy | Cmd::Cut | Cmd::Paste | Cmd::SelectAll),
     }
 }
 
@@ -196,6 +212,7 @@ impl App {
         let cut = self.cut();
         let some = || !self.subjects().is_empty();
         match d {
+            Do::Delete | Do::RippleDelete if self.film.mixer.open => self.film.mixer.effect.is_some(),
             Do::Delete | Do::RippleDelete => {
                 !self.film.selected.is_empty() || self.film.gap.is_some() || self.film.joint.is_some()
             }
@@ -263,6 +280,7 @@ impl App {
             Do::Snap => self.prefs.film.snap,
             Do::Linked => self.prefs.film.linked,
             Do::Record => self.film.recording(),
+            Do::Mixer => self.film.mixer.open,
             Do::Looks => self.cut().looks != Looks::None,
             _ => false,
         }
@@ -286,6 +304,21 @@ impl App {
         let looks = matches!(cmd, Cmd::Deselect | Cmd::Cancel | Cmd::Film(Do::ZoomIn | Do::ZoomOut | Do::ZoomFit));
         if !looks {
             self.end_drag();
+        }
+        if self.film.mixer.open {
+            match cmd {
+                Cmd::Film(Do::Delete | Do::RippleDelete) => {
+                    self.delete_effect();
+                    return true;
+                }
+                Cmd::Deselect | Cmd::Cancel if self.film.mixer.picked.is_some() => {
+                    (self.film.mixer.picked, self.film.mixer.effect) = (None, None);
+                    return true;
+                }
+                // One should see what is changed.
+                _ if !is_for_mixer(cmd) => self.toggle_mixer(),
+                _ => {}
+            }
         }
         match cmd {
             Cmd::Film(d) => self.run_film(d, ctx),
@@ -651,6 +684,7 @@ impl App {
             Do::ZoomIn => self.film.view.zoom_by(1.4, self.film.frame),
             Do::ZoomOut => self.film.view.zoom_by(1.0 / 1.4, self.film.frame),
             Do::ZoomFit => self.film.view.fit = true,
+            Do::Mixer => self.toggle_mixer(),
         }
         ctx.request_repaint();
     }

@@ -598,6 +598,150 @@ fn a_film_is_not_saved_over_its_scenes() {
     t.until("saving", |app| app.path.as_ref() == Some(&film));
 }
 
+/// Two shots, and two sound tracks with a clip each.
+fn with_sounds() -> Project {
+    let mut p = shots(2, 24);
+    let c = p.film_mut();
+    c.add_track(false);
+    for (i, t) in c.audio.iter_mut().enumerate() {
+        let clip = Arc::new(Clip::new(format!("sound {i}"), wav(1.0)));
+        t.strips = vec![Arc::new(Strip::new(Source::Sound(clip), 0, 24))];
+    }
+    p
+}
+
+impl Trial {
+    /// Where something of the mixer is on the screen.
+    fn of_mixer(&self, what: &'static str, id: u64) -> Rect {
+        self.ctx.read_response(egui::Id::unique((what, id))).expect("it is on the screen").rect
+    }
+
+    fn drag(&mut self, from: Pos2, by: egui::Vec2) {
+        self.to(from);
+        self.button(from, LEFT, true);
+        (1..=8).for_each(|i| self.to(from + by * (i as f32 / 8.0)));
+        self.button(from + by, LEFT, false);
+        self.wait();
+    }
+
+    fn click(&mut self, p: Pos2) {
+        self.to(p);
+        self.button(p, LEFT, true);
+        self.button(p, LEFT, false);
+        self.wait();
+        // The next one is no double click.
+        self.time += 1.0;
+    }
+}
+
+#[test]
+fn faders_move_and_are_one_step_to_undo() {
+    let mut t = Trial::new(with_sounds());
+    t.key(Key::G);
+    assert!(t.app.film.mixer.open);
+    t.wait();
+    let ids: Vec<u64> = t.app.cut().audio.iter().map(|a| a.id).collect();
+    let r = t.of_mixer("mix-fader", ids[1]);
+    let clean = t.app.project.clone();
+    t.drag(r.center(), vec2(0.0, -30.0));
+    let louder = t.app.cut().audio[1].sound.volume;
+    assert!(louder > 1.2 && t.app.cut().audio[0].sound.volume == 1.0, "{louder}");
+    assert_eq!(t.app.film.mixer.picked, None, "a drag is no click");
+    t.app.undo_step().expect("one step");
+    assert_eq!(t.app.cut().audio[1].sound.volume, 1.0);
+    assert!(t.app.project.film() == clean.film());
+    // Mute and solo, and left and right.
+    t.click(t.of_mixer("mix-mute", ids[0]).center());
+    assert!(!t.app.cut().audio[0].on, "as with the button on the track");
+    t.click(t.of_mixer("mix-solo", ids[1]).center());
+    assert!(t.app.cut().audio[1].solo);
+    t.drag(t.of_mixer("mix-pan", ids[1]).center(), vec2(-20.0, 0.0));
+    assert!(t.app.cut().audio[1].sound.pan < -0.2);
+    let pan = t.of_mixer("mix-pan", ids[1]).center();
+    for _ in 0..2 {
+        t.button(pan, LEFT, true);
+        t.button(pan, LEFT, false);
+    }
+    t.wait();
+    assert_eq!(t.app.cut().audio[1].sound.pan, 0.0);
+    // The first track of pictures is silent, so it has no fader.
+    let video = t.app.cut().video[0].id;
+    assert!(t.ctx.read_response(egui::Id::unique(("mix-fader", video))).is_none());
+}
+
+#[test]
+fn nothing_happens_to_clips_that_are_not_seen() {
+    let mut t = Trial::new(with_sounds());
+    t.app.film.selected = vec![t.app.cut().audio[0].strips[0].id];
+    t.run(Do::Mixer);
+    let before = t.app.cut();
+    assert!(t.app.film.selected.is_empty());
+    for k in [Key::Delete, Key::Backspace] {
+        t.key(k);
+    }
+    assert!(*t.app.cut() == *before && t.app.film.mixer.open);
+    // Playing and moving about do not need the tracks, all else shows them.
+    t.key(Key::End);
+    assert!(t.app.film.mixer.open && t.app.film.frame > 0);
+    t.key(Key::V);
+    assert!(!t.app.film.mixer.open && t.app.film.tool == Tool::Select);
+    t.run(Do::Mixer);
+    t.keys = Modifiers::COMMAND;
+    t.key(Key::A);
+    t.keys = Modifiers::NONE;
+    assert!(!t.app.film.mixer.open && t.app.film.selected.len() == 4);
+}
+
+#[test]
+fn effects_and_groups_can_be_clicked_together() {
+    use anima_core::film::MASTER;
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    t.app.edit_cut("Set up groups", 0, |_, c| c.set_up_groups());
+    (0..3).for_each(|_| t.wait());
+    let cut = t.app.cut();
+    let limiter = cut.master.effects[0].id;
+    // A click on an effect shows its settings, and Delete takes it away.
+    t.click(t.of_mixer("mix-chip", limiter).center());
+    assert_eq!((t.app.film.mixer.picked, t.app.film.mixer.effect), (Some(MASTER), Some(limiter)));
+    t.keys = Modifiers::ALT;
+    t.click(t.of_mixer("mix-chip", limiter).center());
+    t.keys = Modifiers::NONE;
+    assert!(!t.app.cut().master.effects[0].on);
+    t.key(Key::Delete);
+    assert!(t.app.cut().master.effects.is_empty() && t.app.film.mixer.effect.is_none());
+    // The points of an EQ can be dragged.
+    let music = t.app.cut().group_called("Music").unwrap().id;
+    let eq = anima_core::sound::effects::Effect::new(anima_core::sound::effects::Kind::Eq);
+    let id = eq.id;
+    t.app.edit_cut("Add effect", 0, |_, c| c.channel_mut(music).unwrap().effects.push(eq));
+    t.wait();
+    t.click(t.of_mixer("mix-chip", id).center());
+    let mid = t.ctx.read_response(egui::Id::unique(("eq", id, "mid_at"))).expect("it is shown").rect.center();
+    t.drag(mid, vec2(30.0, 20.0));
+    let e = t.app.cut().channel(music).unwrap().effects[0].clone();
+    assert!(e.value("mid") < -3.0 && e.value("mid_at") > 1800.0, "{} {}", e.value("mid"), e.value("mid_at"));
+    // What was undone is not shown any more.
+    while t.app.cut().group(music).is_some() {
+        t.app.undo_step().expect("there is more");
+    }
+    (0..3).for_each(|_| t.wait());
+    assert_eq!(t.app.film.mixer.picked, None);
+    assert!(t.app.cut().groups.is_empty());
+}
+
+#[test]
+fn a_film_can_be_measured() {
+    let mut t = Trial::new(with_sounds());
+    t.run(Do::Mixer);
+    t.app.measure();
+    t.until("measuring", |app| !app.film.mixer.is_measuring());
+    t.wait();
+    assert!(!t.says().iter().any(|s| s.contains("measure")), "{:?}", t.says());
+    let whole = t.app.film.mixer.whole().flatten().expect("a loudness");
+    assert!((-12.0..0.0).contains(&whole), "{whole}");
+}
+
 /// Numbers that look random and are the same every time.
 struct Dice(u64);
 
@@ -621,7 +765,9 @@ fn play_around(t: &mut Trial, dir: &Folder, seed: u64, steps: usize) {
     let ctx = t.ctx.clone();
     let mut last = String::new();
     for i in 0..steps {
-        let body = t.app.film.view.body;
+        // In the mixer there are none, and it is as wide as the window.
+        let mixer = Rect::from_min_max(pos2(0.0, 640.0), pos2(1600.0, 1000.0));
+        let body = if t.app.film.mixer.open { mixer } else { t.app.film.view.body };
         // Mostly where the clips are.
         let area = if dice.next(4) > 0 { body } else { Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)) };
         let part = |dice: &mut Dice| dice.next(1000) as f32 / 1000.0;

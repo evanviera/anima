@@ -38,6 +38,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
+                if app.film.mixer.open {
+                    return super::mixer::settings(app, ui);
+                }
                 let cut = app.cut();
                 let list: Vec<Arc<Strip>> = app.film.selected.iter().filter_map(|id| cut.strip(*id).cloned()).collect();
                 match app.film.joint.and_then(|id| cut.strip(id)) {
@@ -430,7 +433,7 @@ fn belongs(app: &mut App, ui: &mut Ui, shots: &[u64]) {
     }
 }
 
-fn section(ui: &mut Ui, name: &str) {
+pub(super) fn section(ui: &mut Ui, name: &str) {
     ui.add_space(6.0);
     ui.separator();
     theme::title(ui, name);

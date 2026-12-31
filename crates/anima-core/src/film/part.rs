@@ -324,7 +324,13 @@ impl Cut {
                 _ => (before, 1.0, None),
             };
             let piece = Piece { which, at: r.start, len: r.end - r.start, from, speed, all };
-            (piece, Alone::new(p, s.map(|s| &**s)))
+            let mut alone = Alone::new(p, s.map(|s| &**s));
+            if let Some((at, _)) = s.and_then(|s| self.find(s.id)).filter(|_| self.is_mixed()) {
+                // It sounds as it does in the film.
+                let cut = Arc::make_mut(&mut alone.cut);
+                (cut.groups, cut.video[0].sound) = (self.groups.clone(), self.track(at).sound.clone());
+            }
+            (piece, alone)
         };
         runs.into_iter().map(piece).collect()
     }

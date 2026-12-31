@@ -481,7 +481,7 @@ pub fn paint_film(app: &App, ui: &Ui, g: &Grid) {
             let loud = |a: f64, b: f64| {
                 film::peak(&app.project, &s.source, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0)
             };
-            let gain = |x: f32| s.volume.at((x / g.cell()) as i32) * track.volume;
+            let gain = |x: f32| s.volume.at((x / g.cell()) as i32) * track.sound.volume;
             film::wave_of(&p, r, g.rect, &time, &loud, &gain, film::WAVE.gamma_multiply(dim));
         }
     }

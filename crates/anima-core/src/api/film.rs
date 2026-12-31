@@ -216,8 +216,8 @@ pub fn get(p: &Project, a: GetFilm) -> Result<Value, String> {
                 v[name] = json!(true);
             }
         }
-        if t.volume != 1.0 {
-            v["volume"] = json!(percent(t.volume));
+        if t.sound.volume != 1.0 {
+            v["volume"] = json!(percent(t.sound.volume));
         }
         tracks.push(v);
     }

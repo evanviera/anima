@@ -195,6 +195,8 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                commands::icon(app, ui, Cmd::Film(Do::Mixer), Icon::Mixer, 24.0);
+                separator(ui);
                 commands::icon(app, ui, Cmd::Film(Do::ZoomFit), Icon::Fit, 24.0);
                 commands::icon(app, ui, Cmd::Film(Do::ZoomIn), Icon::Plus, 24.0);
                 commands::icon(app, ui, Cmd::Film(Do::ZoomOut), Icon::Minus, 24.0);
@@ -206,7 +208,7 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
 }
 
 /// The versions of the film.
-fn versions(app: &mut App, ui: &mut Ui) {
+pub(super) fn versions(app: &mut App, ui: &mut Ui) {
     if let Some((Rename::Version, ..)) = app.film.view.rename {
         let (r, _) = ui.allocate_exact_size(vec2(130.0, 22.0), Sense::hover());
         if let Some(name) = rename_field(app, ui, r) {
@@ -263,13 +265,13 @@ fn rename_field(app: &mut App, ui: &mut Ui, rect: Rect) -> Option<String> {
     None
 }
 
-enum Typed {
+pub(super) enum Typed {
     Still,
     Done,
     Dropped,
 }
 
-fn name_field(ui: &mut Ui, rect: Rect, text: &mut String, fresh: &mut bool) -> Typed {
+pub(super) fn name_field(ui: &mut Ui, rect: Rect, text: &mut String, fresh: &mut bool) -> Typed {
     let field = egui::TextEdit::singleline(text).font(FontId::proportional(12.0)).margin(vec2(4.0, 2.0));
     let r = ui.put(rect, field);
     if std::mem::take(fresh) {
@@ -653,12 +655,12 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<S
         if picture.height() > 24.0 && !s.silent && app.has_sound(s) {
             let area = picture.with_min_y(picture.bottom() - 13.0);
             p.rect_filled(area, 0.0, Color32::from_black_alpha(140));
-            let gain = |x: f32| s.volume.at((x / g.cell) as i32) * track.volume;
+            let gain = |x: f32| s.volume.at((x / g.cell) as i32) * track.sound.volume;
             wave_of(&p, area, g.rect, &time, &loud, &gain, WAVE.gamma_multiply(dim));
         }
     } else {
         let area = wave_rect(r);
-        let gain = |x: f32| s.volume.at((x / g.cell) as i32) * track.volume;
+        let gain = |x: f32| s.volume.at((x / g.cell) as i32) * track.sound.volume;
         wave_of(&p, area, g.rect, &time, &loud, &gain, WAVE.gamma_multiply(dim * 0.9));
         if area.height() > 22.0 && r.width() > 24.0 {
             let line = Color32::from_rgb(240, 214, 120).gamma_multiply(dim);
@@ -1099,11 +1101,11 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, cut: &Cut) {
             app.refresh_film_sound();
         }
         if !at.video && row.height >= 40.0 {
-            let mut v = (t.volume * 100.0).round();
+            let mut v = (t.sound.volume * 100.0).round();
             let field = egui::DragValue::new(&mut v).range(0.0..=Track::MAX_VOLUME * 100.0).suffix(" %").speed(0.8);
             let place = Rect::from_min_size(pos2(r.right() - 66.0, r.top() + 24.0), vec2(60.0, 15.0));
             if ui.put(place, field.max_decimals(0)).on_hover_text("Volume of the track").changed() {
-                app.edit_cut("Track volume", 0x62_0000_0000 ^ t.id, |_, c| c.track_mut(at).volume = v / 100.0);
+                app.edit_cut("Track volume", 0x62_0000_0000 ^ t.id, |_, c| c.track_mut(at).sound.volume = v / 100.0);
                 app.refresh_film_sound();
             }
         }
@@ -1119,9 +1121,7 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, cut: &Cut) {
             commands::item(app, ui, Cmd::Film(Do::AddAudio));
             let several = if at.video { cut.video.len() } else { cut.audio.len() } > 1;
             if ui.add_enabled(several, egui::Button::new("Delete track")).clicked() {
-                app.edit_cut("Delete track", 0, |_, c| {
-                    (if at.video { &mut c.video } else { &mut c.audio }).remove(at.track);
-                });
+                app.edit_cut("Delete track", 0, |_, c| c.remove_track(at));
                 ui.close();
             }
         });
