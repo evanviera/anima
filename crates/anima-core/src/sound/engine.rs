@@ -385,7 +385,8 @@ impl Engine {
     /// Goes on with another mix. What is still there sounds on as it did.
     pub fn change(&mut self, mix: Mix) {
         let keys: HashMap<u64, usize> = mix.nodes.iter().enumerate().map(|(i, n)| (n.key, i)).collect();
-        let was = std::mem::replace(&mut self.mix, mix);
+        let mut was = std::mem::replace(&mut self.mix, mix);
+        let parts = std::mem::take(&mut was.parts);
         let to = |i: usize| keys.get(&was.nodes.get(i)?.key).copied();
         // What was in a channel that is gone fades out where that went.
         let last = |mut i: usize| {
@@ -406,10 +407,10 @@ impl Engine {
         // before it is heard, and only a part of what came.
         let (before, turn) = self.old.take().unwrap_or((Vec::new(), TURN));
         let came = turn as f32 / TURN as f32;
-        let old = before.iter().map(|p| (p, 1.0 - came)).chain(was.parts.iter().map(|p| (p, came)));
+        let old = before.into_iter().map(|p| (p, 1.0 - came)).chain(parts.into_iter().map(|p| (p, came)));
         let old = old.map(|(p, much)| {
             let (node, gain) = last(p.node);
-            Part { node, gain: [0, 1].map(|c| p.gain[c] * gain[c] * much), ..p.clone() }
+            Part { node, gain: [0, 1].map(|c| p.gain[c] * gain[c] * much), ..p }
         });
         self.old = Some((old.filter(|p| p.gain.iter().any(|g| *g > OVER)).collect(), 0));
         let mut past: HashMap<u64, (Past, usize)> =

@@ -399,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn there_is_never_more_than_can_be_kept() {
+        let mut c = Cut::new("a");
+        while c.groups.len() < MAX_GROUPS - 1 {
+            c.add_group("x");
+        }
+        c.set_up_groups();
+        assert_eq!(c.groups.len(), MAX_GROUPS);
+        // Up to so many effects in one place, and in all of them together.
+        let many = |n: usize| vec![Effect::new(Kind::Limiter); n];
+        c.master.effects = many(MAX_EFFECTS - 1);
+        assert!(c.has_room(MASTER));
+        c.master.effects = many(MAX_EFFECTS);
+        assert!(!c.has_room(MASTER) && c.has_room(c.audio[0].id));
+        let left = MAX_ALL_EFFECTS - MAX_EFFECTS;
+        c.groups.iter_mut().for_each(|g| g.channel.effects.clear());
+        for i in 0..left {
+            assert!(c.has_room(c.audio[0].id), "{i}");
+            c.groups[i / MAX_EFFECTS].channel.effects.extend(many(1));
+        }
+        assert!(!c.has_room(c.audio[0].id));
+    }
+
+    #[test]
     fn nothing_goes_round_in_circles() {
         let mut c = Cut::new("a");
         let [a, b, d] = ["a", "b", "d"].map(|n| c.add_group(n));

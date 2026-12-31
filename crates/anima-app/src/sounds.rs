@@ -484,8 +484,10 @@ pub fn paint_film(app: &App, ui: &Ui, g: &Grid) {
             let r = Rect::from_x_y_ranges(x, top + 3.0..=top + ROW - 3.0);
             p.rect_filled(r, 3.0, film::SOUND.gamma_multiply(dim));
             let time = |x: f32| s.position((x / g.cell()) as f64) / fps;
+            let shot = if let Source::Shot(id) = &s.source { app.shot_of(*id) } else { None };
+            let shot = shot.map(|s| &**s);
             let loud = |a: f64, b: f64| {
-                film::peak(&app.project, &s.source, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0)
+                film::peak(&s.source, shot, fps, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0)
             };
             let gain = |x: f32| s.volume.at((x / g.cell()) as i32) * track.sound.volume;
             film::wave_of(&p, r, g.rect, &time, &loud, &gain, film::WAVE.gamma_multiply(dim));

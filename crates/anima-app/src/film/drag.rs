@@ -294,6 +294,17 @@ impl App {
 
     /// Everything is as it was before the drag.
     pub fn drop_drag(&mut self) -> bool {
+        if self.film.bin.carried.take().is_some() {
+            return true;
+        }
+        if let Some(back) = self.film.view.ruler.take() {
+            let key = self.film.view.drag_key();
+            if self.history.is_open(key) {
+                self.edit_cut("", key, |_, c| *c = (*back).clone());
+                self.history.discard_last();
+            }
+            return true;
+        }
         let Some(live) = self.film.view.live.take() else { return false };
         if live.applied {
             let key = self.film.view.drag_key();

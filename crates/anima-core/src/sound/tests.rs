@@ -411,6 +411,20 @@ fn effects_of_a_scene_come_along_and_a_cut_is_not_heard() {
     let got = power(&sound[half - 2400..half + 2400]) - power(&alone[half - 2400..half + 2400]);
     assert!((got - db(0.5)).abs() < 0.2, "{got}");
     assert_eq!(mix(&p).stems(), [Some("Dialogue".into()), None]);
+    // A clip that uses only the end of the scene, where one of the tracks has
+    // nothing: what that would go through is not there, and sounds no different.
+    let all = mix(&p).nodes.len();
+    let c = p.film_mut();
+    let end = Strip { from: 76.0, ..Strip::new(Source::Linked(l.clone()), 76, 24) };
+    c.video[0].strips = vec![Arc::new(end)];
+    c.master.effects.clear();
+    let m = mix(&p);
+    assert!(m.nodes.len() < all && m.parts.len() == 1, "{} {all}", m.nodes.len());
+    // The compressor has long let go of it by then.
+    let sound = render(&m, 3.7, 0.25);
+    let want = &alone[(3.7 * 48_000.0) as usize..][..sound.len()];
+    let (got, want) = (power(&sound[2400..]), power(&want[2400..]));
+    assert!((got - want).abs() < 0.2, "{got} {want}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

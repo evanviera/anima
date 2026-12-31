@@ -17,7 +17,7 @@ mod loudness;
 #[path = "sound/tests.rs"]
 mod mixing;
 
-use crate::big::Big;
+use crate::big::{Big, Growing};
 use crate::doc::{Project, MAX_FRAME};
 use crate::film::{movie, Cut, Place, Source, Strip, Track};
 use desk::{Desk, Scenes, Stretch};
@@ -25,6 +25,7 @@ pub use dsp::eq_at;
 pub use engine::{Engine, Level, Meters};
 use engine::{Node, Part, Plan};
 pub use loudness::Loudness;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::ops::Range;
@@ -48,8 +49,10 @@ pub const EXTENSIONS: [&str; 12] =
 pub struct Audio {
     pub rate: u32,
     pub frames: Big<[i16; 2]>,
-    /// Lowest and highest value of every [`PEAK`] frames, for drawing.
+    /// Lowest and highest value of every [`PEAK`] frames, for drawing, and of
+    /// every [`PEAK`] of those, for hours of it.
     peaks: Vec<(i16, i16)>,
+    wide: Vec<(i16, i16)>,
 }
 
 const PEAK: usize = 256;
@@ -58,11 +61,16 @@ pub(crate) const MAX_FRAMES: usize = 4 * 3600 * 48_000;
 
 impl Audio {
     pub fn new(rate: u32, frames: Vec<[i16; 2]>) -> Audio {
+        Audio::of(rate, Big::new(frames))
+    }
+
+    pub fn of(rate: u32, frames: Big<[i16; 2]>) -> Audio {
         let peaks = frames
             .chunks(PEAK)
             .map(|c| c.iter().flatten().fold((i16::MAX, i16::MIN), |r, v| (r.0.min(*v), r.1.max(*v))))
-            .collect();
-        Audio { rate: rate.max(1), frames: Big::new(frames), peaks }
+            .collect::<Vec<_>>();
+        let wide = peaks.chunks(PEAK).map(|c| c.iter().copied().fold((i16::MAX, i16::MIN), widest)).collect();
+        Audio { rate: rate.max(1), frames, peaks, wide }
     }
 
     pub fn seconds(&self) -> f64 {
@@ -74,15 +82,24 @@ impl Audio {
         let at = |t: f64| (t * self.rate as f64).max(0.0) as usize;
         let (a, b) = (at(from), at(to).max(at(from) + 1));
         let range = |v: (i16, i16)| (v.0 as f32 / 32768.0, v.1 as f32 / 32768.0);
-        let widest = |r: (i16, i16), v: (i16, i16)| (r.0.min(v.0), r.1.max(v.1));
         if b <= a + 2 * PEAK {
             let part = self.frames.get(a..b.min(self.frames.len()))?;
             let part = part.iter().map(|f| (f[0].min(f[1]), f[0].max(f[1])));
             return part.reduce(widest).map(range);
         }
-        let part = self.peaks.get(a / PEAK..(b / PEAK).min(self.peaks.len()))?;
-        part.iter().copied().reduce(widest).map(range)
+        let (a, b) = (a / PEAK, (b / PEAK).min(self.peaks.len()));
+        let (first, last) = (a.div_ceil(PEAK), b / PEAK);
+        let of = |list: &[(i16, i16)]| list.iter().copied().reduce(widest);
+        if first >= last {
+            return of(self.peaks.get(a..b)?).map(range);
+        }
+        let parts = [&self.peaks[a..first * PEAK], &self.wide[first..last], &self.peaks[last * PEAK..b]];
+        parts.into_iter().filter_map(of).reduce(widest).map(range)
     }
+}
+
+fn widest(r: (i16, i16), v: (i16, i16)) -> (i16, i16) {
+    (r.0.min(v.0), r.1.max(v.1))
 }
 
 /// Where the file of a sound is.
@@ -295,7 +312,10 @@ fn decode_inner(mut file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(unknown)?;
-    let (mut rate, mut out, mut part) = (0, Vec::new(), Vec::<i16>::new());
+    let (mut rate, mut out, mut part) = (0, Growing::<[i16; 2]>::default(), Vec::<i16>::new());
+    let mut stereo = Vec::new();
+    // What is before the beginning.
+    let mut before = None;
     // What was read before an error is still good.
     while let Ok(Some(packet)) = format.next_packet() {
         if packet.track_id != id {
@@ -306,13 +326,18 @@ fn decode_inner(mut file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<
                 rate = buffer.spec().rate();
                 let n = buffer.num_planes().max(1);
                 buffer.copy_to_vec_interleaved(&mut part);
+                stereo.clear();
                 if n <= 2 {
-                    out.extend(part.chunks_exact(n).map(|f| [f[0], f[n - 1]]));
-                    continue;
+                    stereo.extend(part.chunks_exact(n).map(|f| [f[0], f[n - 1]]));
+                } else {
+                    let sides = two_sides(buffer.spec().channels(), n);
+                    let sum = |f: &[i16], c: usize| f.iter().zip(&sides).map(|(v, s)| *v as f32 * s[c]).sum::<f32>();
+                    stereo.extend(part.chunks_exact(n).map(|f| [0, 1].map(|c| sum(f, c).round() as i16)));
                 }
-                let sides = two_sides(buffer.spec().channels(), n);
-                let sum = |f: &[i16], c: usize| f.iter().zip(&sides).map(|(v, s)| *v as f32 * s[c]).sum::<f32>();
-                out.extend(part.chunks_exact(n).map(|f| [0, 1].map(|c| sum(f, c).round() as i16)));
+                let before = before.get_or_insert_with(|| (begins * rate as f64).round() as usize);
+                let skip = stereo.len().min(*before);
+                *before -= skip;
+                out.add(&stereo[skip..]);
             }
             Err(Error::DecodeError(_)) => {}
             Err(_) => break,
@@ -321,12 +346,10 @@ fn decode_inner(mut file: Box<dyn MediaSource>, ending: Option<&str>) -> Result<
             break;
         }
     }
-    let before = (begins * rate as f64).round() as usize;
-    out.drain(..before.min(out.len()));
-    if rate == 0 || out.is_empty() {
+    if rate == 0 || out.len() == 0 {
         return Err("there is no sound in this file".into());
     }
-    Ok(Audio::new(rate, out))
+    Ok(Audio::of(rate, out.end()))
 }
 
 /// A clip on the timeline.
@@ -387,6 +410,40 @@ pub struct Mix {
     plan: Plan,
 }
 
+/// How far a mix goes up and down, as far as it can be told without mixing.
+pub struct Peaks<'a> {
+    /// Everything that is heard, and how loud.
+    all: Vec<(&'a Part, f32)>,
+    /// Some seconds, and what is heard in them. The next pixel is mostly there as
+    /// well, and a scene may have hundreds of sounds.
+    near: RefCell<(Range<f64>, Vec<(&'a Part, f32)>)>,
+}
+
+impl Peaks<'_> {
+    /// Lowest and highest value (-1..=1) between two times: the widest of all
+    /// that is heard there.
+    pub fn between(&self, from: f64, to: f64) -> Option<(f32, f32)> {
+        let mut near = self.near.borrow_mut();
+        if from < near.0.start || to > near.0.end {
+            let more = (to - from) * 30.0;
+            let r = from - more..to + more;
+            near.1.clear();
+            near.1.extend(self.all.iter().filter(|(p, _)| p.from < r.end && p.to > r.start));
+            near.0 = r;
+        }
+        let heard = near.1.iter().filter(|(p, _)| p.from < to && p.to > from);
+        let of = |(p, gain): &(&Part, f32)| {
+            let (a, b) = (from.max(p.from), to.min(p.to));
+            let at = |t: f64| p.begin + (t - p.at) * p.speed;
+            let (start, end) = (at(a).min(at(b)), at(a).max(at(b)));
+            let (low, high) = p.clip.ready().filter(|_| end > 0.0)?.peak(start.max(0.0), end)?;
+            let gain = p.curves.iter().fold(*gain, |g, c| g * c.at((a + b) / 2.0));
+            Some((low * gain, high * gain))
+        };
+        heard.filter_map(of).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+}
+
 /// A sound that is written to a file, on its own or with others. Its name is
 /// that of the group, or nothing for all that is in none.
 pub struct Stem {
@@ -423,21 +480,13 @@ impl Mix {
         (group, gain)
     }
 
-    /// Lowest and highest value (-1..=1) between two times, as far as it can be
-    /// told without mixing: the widest of all that is heard there.
-    pub fn peak(&self, from: f64, to: f64) -> Option<(f32, f32)> {
-        let heard = self.parts.iter().filter(|p| p.from < to && p.to > from);
-        let of = |p: &Part| {
-            let (a, b) = (from.max(p.from), to.min(p.to));
-            let at = |t: f64| p.begin + (t - p.at) * p.speed;
-            let (start, end) = (at(a).min(at(b)), at(a).max(at(b)));
-            let (low, high) = p.clip.ready().filter(|_| end > 0.0)?.peak(start.max(0.0), end)?;
+    /// For drawing what is heard, one pixel after the other.
+    pub fn peaks(&self) -> Peaks<'_> {
+        let gain = |p: &Part| {
             let way = self.out_of(p.node).1;
-            let gain = (p.gain[0] * way[0]).max(p.gain[1] * way[1]);
-            let gain = p.curves.iter().fold(gain, |g, c| g * c.at((a + b) / 2.0));
-            Some((low * gain, high * gain))
+            (p.gain[0] * way[0]).max(p.gain[1] * way[1])
         };
-        heard.filter_map(of).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        Peaks { all: self.parts.iter().map(|p| (p, gain(p))).collect(), near: RefCell::new((0.0..0.0, Vec::new())) }
     }
 
     /// The film. Its frame 0 is at 0 seconds.
@@ -970,6 +1019,16 @@ mod tests {
         let (low, high) = a.peak(0.3, 0.9).unwrap();
         assert!((high - 0.244).abs() < 0.01 && (low + 0.244).abs() < 0.01, "{low} {high}");
         assert_eq!(a.peak(2.0, 2.1), None);
+        // The same for a long stretch, however it is worked out.
+        let v = |i: i64| ((i * 7919) % 20_011) as i16 - 9000;
+        let a = Audio::new(48_000, (0..400_000).map(|i| [v(i), 0]).collect());
+        for (from, to) in [(0, 400_000), (70_000, 330_000), (65_536, 131_072), (100, 66_000), (300_000, 999_999)] {
+            let (first, last) = (from / PEAK * PEAK, (to / PEAK * PEAK).min(400_000));
+            let all = (first..last).map(|i| v(i as i64)).chain([0]);
+            let want = (all.clone().min().unwrap() as f32 / 32768.0, all.max().unwrap() as f32 / 32768.0);
+            // To the middle of a sample, so that nothing depends on how it is rounded.
+            assert_eq!(a.peak((from as f64 + 0.5) / 48_000.0, (to as f64 + 0.5) / 48_000.0), Some(want), "{from}");
+        }
         // Whatever happens to a file, it is refused or cut short, not crashed on.
         assert!(Clip::read(Path::new("/nowhere.wav")).is_err());
         let decode = |file: &[u8]| super::decode(Box::new(Cursor::new(file.to_vec())), Some("wav"));

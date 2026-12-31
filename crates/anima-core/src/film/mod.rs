@@ -278,6 +278,13 @@ impl Strip {
         }
     }
 
+    /// The frames of the source that are seen from the `a`th to before the `b`th.
+    fn frames_between(&self, a: i64, b: i64) -> Range<u32> {
+        let (x, y) = (self.source_frame(a), self.source_frame(b - 1));
+        let start = x.min(y).max(0) as u32;
+        start..(x.max(y).max(0) as u32).max(start) + 1
+    }
+
     /// Frames of the source minus frames of the film, if it plays as it is.
     pub fn shift(&self) -> Option<f64> {
         (self.speed == 1.0).then_some(self.from - self.start as f64)
@@ -661,11 +668,7 @@ impl Cut {
         let mut out = Vec::new();
         for t in self.active(true) {
             for (i, s) in t.strips.iter().enumerate().filter(|(_, s)| s.on && s.source == Source::Shot(shot)) {
-                let frames = |a: i64, b: i64| {
-                    let (x, y) = (s.source_frame(a), s.source_frame(b - 1));
-                    let start = x.min(y).max(0) as u32;
-                    start..(x.max(y).max(0) as u32).max(start) + 1
-                };
+                let frames = |a: i64, b: i64| s.frames_between(a, b);
                 let (start, len) = (s.start as i64, s.len as i64);
                 let before = t.dissolve(i).map_or(0, |(f, _)| f as i64 - start);
                 let next = Some(i + 1).filter(|n| *n < t.strips.len()).and_then(|n| t.dissolve(n));
@@ -679,13 +682,23 @@ impl Cut {
     /// The frames of a shot that are used, from the ins to the outs of its
     /// clips. In order, and each frame only once.
     pub fn parts_of(&self, shot: &crate::Shot) -> Vec<Range<u32>> {
-        let len = shot.len();
-        let mut all: Vec<Range<u32>> = self
-            .uses(shot.id)
-            .into_iter()
-            .map(|u| u.range.start..u.range.end.min(len))
-            .filter(|r| !r.is_empty())
-            .collect();
+        Cut::joined(self.uses(shot.id).into_iter().map(|u| u.range), shot.len())
+    }
+
+    /// The same for every shot that is used, all in one go.
+    pub fn parts(&self, p: &Project) -> HashMap<u64, Vec<Range<u32>>> {
+        let mut all: HashMap<u64, Vec<Range<u32>>> = HashMap::new();
+        for s in self.active(true).flat_map(|t| &t.strips).filter(|s| s.on) {
+            if let Source::Shot(id) = s.source {
+                all.entry(id).or_default().push(s.frames_between(0, s.len as i64));
+            }
+        }
+        let shots = p.shots.iter().filter_map(|s| Some((s.id, Cut::joined(all.remove(&s.id)?.into_iter(), s.len()))));
+        shots.collect()
+    }
+
+    fn joined(uses: impl Iterator<Item = Range<u32>>, len: u32) -> Vec<Range<u32>> {
+        let mut all: Vec<Range<u32>> = uses.map(|r| r.start..r.end.min(len)).filter(|r| !r.is_empty()).collect();
         all.sort_by_key(|r| r.start);
         let mut out: Vec<Range<u32>> = Vec::new();
         for r in all {

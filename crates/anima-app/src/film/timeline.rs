@@ -9,10 +9,10 @@ use crate::theme::{self, Icon};
 use anima_core::camera::untouched;
 use anima_core::film::{Cut, Edge, Place, Source, Strip, Track, Trim};
 use anima_core::sound::Audio;
-use anima_core::Project;
+use anima_core::Shot;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
 use egui::{Ui, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const HEAD: f32 = 168.0;
@@ -22,7 +22,7 @@ const SPLIT: f32 = 5.0;
 const NAME: f32 = 15.0;
 /// Clips that are not even this wide are only a bit of colour.
 const TINY: f32 = 7.0;
-const CELL: std::ops::RangeInclusive<f32> = 0.02..=60.0;
+const CELL: std::ops::RangeInclusive<f32> = 0.002..=60.0;
 const HEIGHT: std::ops::RangeInclusive<f32> = 26.0..=160.0;
 
 const SHOT: Color32 = Color32::from_rgb(70, 84, 122);
@@ -51,6 +51,8 @@ pub struct View {
     /// Bring the playhead into view.
     pub reveal: bool,
     pub live: Option<Live>,
+    /// The film as it was when somebody took hold of the ruler.
+    pub ruler: Option<Arc<Cut>>,
     /// What the menu that is open is about.
     pub under: Option<drag::Hit>,
     pub drags: u64,
@@ -70,6 +72,7 @@ impl Default for View {
             fit_to: None,
             reveal: false,
             live: None,
+            ruler: None,
             under: None,
             drags: 0,
             naming: None,
@@ -449,19 +452,20 @@ fn color_of(s: &Strip, video: bool) -> Color32 {
     }
 }
 
-/// The loudest and the quietest of a source between two moments, in seconds.
-pub fn peak(p: &Project, s: &Source, a: f64, b: f64) -> Option<(f32, f32)> {
+/// The loudest and the quietest of a source between two moments, in seconds. If
+/// it is a shot, that is given as well.
+pub fn peak(s: &Source, shot: Option<&Shot>, fps: f64, a: f64, b: f64) -> Option<(f32, f32)> {
     let widest = |x: (f32, f32), y: (f32, f32)| (x.0.min(y.0), x.1.max(y.1));
     match s {
         Source::Sound(c) => c.ready()?.peak(a, b),
         Source::Movie(m) => m.sound.as_ref()?.ready()?.peak(a, b),
-        Source::Shot(id) => {
+        Source::Shot(_) => {
             let of = |s: &anima_core::sound::Sound| {
-                let from = s.start as f64 / p.fps as f64;
+                let from = s.start as f64 / fps;
                 let (low, high) = s.clip.ready().filter(|_| !s.muted)?.peak((a - from).max(0.0), b - from)?;
                 (b > from).then_some((low * s.volume, high * s.volume))
             };
-            p.shot_by_id(*id)?.sounds.iter().filter_map(of).reduce(widest)
+            shot?.sounds.iter().filter_map(of).reduce(widest)
         }
         _ => None,
     }
@@ -525,6 +529,7 @@ pub fn wave_rect(r: Rect) -> Rect {
 fn paint_strips(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut) {
     let mut flags: HashMap<u64, Vec<u32>> = HashMap::new();
     app.talks().flags.iter().for_each(|f| flags.entry(f.strip).or_default().push(f.frame));
+    let selected: HashSet<u64> = app.film.selected.iter().copied().collect();
     for row in &g.rows {
         if row.top > g.rect.bottom() || row.top + row.height < g.rect.top() {
             continue;
@@ -535,7 +540,7 @@ fn paint_strips(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut) {
             if (s.end() as f64) < a || s.start as f64 > b {
                 continue;
             }
-            paint_strip(app, ui, g, cut, row.at, s);
+            paint_strip(app, ui, g, cut, row.at, s, selected.contains(&s.id));
             for f in flags.get(&s.id).into_iter().flatten() {
                 let at = pos2(g.x(*f as f64) + (g.cell / 2.0).min(5.0), row.top + 1.0 + NAME);
                 super::notes::flag(&ui.painter_at(g.rect), at, (row.height - 2.0 - NAME).min(18.0));
@@ -578,10 +583,9 @@ pub fn dissolve_rect(row: &Row, x: std::ops::RangeInclusive<f32>) -> Rect {
     Rect::from_x_y_ranges(x, row.top + row.height - 2.0 - h..=row.top + row.height - 2.0)
 }
 
-fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<Strip>) {
+fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<Strip>, selected: bool) {
     let (track, project) = (cut.track(at), &app.project.clone());
     let Some(r) = g.strip(at, s) else { return };
-    let selected = app.film.selected.contains(&s.id);
     let seen = r.intersect(g.rect);
     let p = ui.painter_at(seen.expand(0.5));
     let dim = if s.on && track.on { 1.0 } else { 0.4 };
@@ -600,16 +604,18 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<S
     let bar = r.height() >= 34.0;
     let picture = if bar { r.with_min_y(r.top() + NAME) } else { r };
     let fps = project.fps as f64;
-    let have = s.available(project);
+    let shot = if let Source::Shot(id) = &s.source { app.shot_of(*id).cloned() } else { None };
+    let have = shot.as_ref().map(|s| 0.0..s.len() as f64).or_else(|| s.available(project));
 
     let time = |x: f32| s.position((x / g.cell) as f64) / fps;
     let mix = app.scene_mix(&s.source);
+    let mix = mix.as_ref().map(|m| m.peaks());
     let loud = |a: f64, b: f64| {
         let (a, b) = (a.min(b).max(0.0), a.max(b));
         match &mix {
             _ if b <= 0.0 => None,
-            Some(m) => m.peak(a, b),
-            None => peak(project, &s.source, a, b),
+            Some(m) => m.between(a, b),
+            None => peak(&s.source, shot.as_deref(), fps, a, b),
         }
     };
     let title = match &s.source {
@@ -733,14 +739,18 @@ fn paint_strip(app: &mut App, ui: &Ui, g: &Grid, cut: &Cut, at: Place, s: &Arc<S
             let r = p.text(pos2(x, strip.center().y), Align2::LEFT_CENTER, t, FontId::proportional(10.5), color);
             x = r.right() + 7.0;
         };
-        say(if title.is_some() { "Title" } else { s.title(project) }, theme::TEXT);
+        let name = match &shot {
+            _ if title.is_some() => "Title",
+            Some(shot) if s.name.is_empty() => &shot.name,
+            _ => s.title(project),
+        };
+        say(name, theme::TEXT);
         if let Some(why) = crate::sounds::trouble(&s.source) {
             say(why, theme::DANGER);
         }
         if r.width() > 60.0 {
             let small = Color32::from_rgb(244, 208, 140);
-            let shot = if let Source::Shot(id) = &s.source { project.shot_by_id(*id) } else { None };
-            if let Some(l) = shot.and_then(|s| project.home_of(s)) {
+            if let Some(l) = shot.as_ref().and_then(|s| project.home_of(s)) {
                 say(&format!("new for {}", l.name), small);
             }
             match s.speed {
@@ -823,10 +833,12 @@ fn ruler_input(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
     if pressed {
         app.stop_film();
         app.film.view.drags += 1;
+        app.film.view.ruler = Some(app.cut());
         let on = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos()).map_or(OnRuler::Head, hit);
         ui.data_mut(|d| d.insert_temp(r.id, on));
     }
-    let pointer = r.interact_pointer_pos().filter(|_| pressed || ui.input(|i| i.pointer.primary_down()));
+    let down = ui.input(|i| i.pointer.primary_down());
+    let pointer = r.interact_pointer_pos().filter(|_| (pressed || down) && app.film.view.ruler.is_some());
     if let (Some(pos), Some(on)) = (pointer, ui.data(|d| d.get_temp::<OnRuler>(r.id))) {
         let f = g.frame(pos.x).max(0.0);
         let key = app.film.view.drag_key();
@@ -861,6 +873,9 @@ fn ruler_input(app: &mut App, ui: &mut Ui, g: &Grid, rect: Rect) {
             app.film.view.scroll.x = (app.film.view.scroll.x + over * 0.2).max(0.0);
             ui.ctx().request_repaint();
         }
+    }
+    if !down {
+        app.film.view.ruler = None;
     }
     let on = ui.data(|d| d.get_temp::<OnRuler>(r.id));
     if let (true, Some(OnRuler::Marker(f))) = (r.double_clicked(), on) {
@@ -1098,7 +1113,6 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, cut: &Cut) {
                 let v = [&mut t.solo, &mut t.locked, &mut t.on].into_iter().nth(what).expect("one of three");
                 *v = !*v;
             });
-            app.refresh_film_sound();
         }
         if !at.video && row.height >= 40.0 {
             let mut v = (t.sound.volume * 100.0).round();
@@ -1106,7 +1120,6 @@ fn headers(app: &mut App, ui: &mut Ui, g: &Grid, area: Rect, cut: &Cut) {
             let place = Rect::from_min_size(pos2(r.right() - 66.0, r.top() + 24.0), vec2(60.0, 15.0));
             if ui.put(place, field.max_decimals(0)).on_hover_text("Volume of the track").changed() {
                 app.edit_cut("Track volume", 0x62_0000_0000 ^ t.id, |_, c| c.track_mut(at).sound.volume = v / 100.0);
-                app.refresh_film_sound();
             }
         }
         if whole.double_clicked() {

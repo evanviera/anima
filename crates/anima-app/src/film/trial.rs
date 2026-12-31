@@ -1403,3 +1403,118 @@ fn what_is_not_in_the_project_any_more_cannot_be_inserted() {
     t.app.undo_step().expect("the import");
     assert!(t.app.film.bin.picked.is_empty() && !t.app.can_film(Do::Insert));
 }
+
+#[test]
+fn escape_puts_a_marker_back() {
+    let mut p = shots(2, 48);
+    p.film_mut().markers.push(anima_core::film::Marker { frame: 20, name: String::new(), tag: 0 });
+    let id = p.film().video[0].strips[0].id;
+    let mut t = Trial::new(p);
+    t.app.film.select(vec![id]);
+    let steps = t.app.history.last();
+    let frame = |t: &Trial| t.app.cut().markers[0].frame;
+    // On the ruler, right above the tracks.
+    let (at, body) = (t.at(Place::video(0), 20.0), t.app.film.view.body);
+    let from = pos2(at.x, body.top() - 18.0);
+    for escape in [true, false] {
+        t.to(from);
+        t.button(from, LEFT, true);
+        (1..=5).for_each(|i| t.to(from + vec2(i as f32 * 20.0, 0.0)));
+        assert!(frame(&t) > 20, "it is dragged");
+        if escape {
+            t.key(Key::Escape);
+            t.to(from + vec2(200.0, 0.0));
+        }
+        t.button(from + vec2(100.0, 0.0), LEFT, false);
+        if escape {
+            assert_eq!((frame(&t), t.app.history.last(), &t.app.film.selected), (20, steps, &vec![id]));
+        }
+        t.time += 1.0;
+    }
+    assert!(frame(&t) > 20);
+    t.app.undo_step().expect("one step");
+    assert_eq!((frame(&t), t.app.history.last()), (20, steps));
+}
+
+#[test]
+fn what_is_added_while_it_plays_is_played_too() {
+    let mut p = shots(3, 48);
+    let last = p.film_mut().video[0].strips.pop().unwrap();
+    let mut t = Trial::new(p);
+    t.app.play_film(1.0);
+    for _ in 0..30 {
+        t.wait();
+    }
+    assert!((1..40).contains(&t.app.film.frame));
+    t.app.edit_cut("Add", 0, |_, c| c.place(vec![(Place::video(0), (*last).clone())], false));
+    t.wait();
+    let mut seen = 0;
+    while t.app.film.play.is_some() {
+        t.wait();
+        assert!(t.app.film.frame >= seen, "it goes on from there");
+        seen = t.app.film.frame;
+    }
+    assert_eq!(seen, 143);
+    // It is over at once if nothing is left where it is.
+    t.app.go_to(100);
+    t.app.play_film(1.0);
+    t.wait();
+    t.app.edit_cut("Remove", 0, |_, c| _ = c.remove(&[last.id], false));
+    t.wait();
+    assert!(t.app.film.play.is_none());
+}
+
+#[test]
+fn a_film_that_begins_muted_is_heard_once_it_is_not() {
+    let mut t = Trial::new(with_sounds());
+    let tracks: Vec<u64> = t.app.cut().audio.iter().map(|t| t.id).collect();
+    t.app.edit_cut("Mute", 0, |_, c| tracks.iter().for_each(|id| c.set_muted(*id, true)));
+    t.app.play_film(1.0);
+    t.wait();
+    assert!(t.app.film.play.is_some() && t.app.speaker.listen() == 0.0);
+    t.app.edit_cut("Hear", 0, |_, c| c.set_muted(tracks[0], false));
+    t.wait();
+    assert!(t.app.film.play.is_some() && t.app.speaker.listen() > 0.1);
+}
+
+#[test]
+fn what_was_copied_goes_along_to_another_file() {
+    let mut t = Trial::new(with_sounds());
+    let old = t.app.cut().audio[0].strips[0].clone();
+    let ctx = t.ctx.clone();
+    t.app.film.select(vec![old.id]);
+    t.app.run(Cmd::Copy, &ctx);
+    // Its sound was moved out of the project.
+    let new = Source::Sound(Arc::new(Clip::new("outside.wav", wav(3.0))));
+    t.app.edit("Move sound out", |p, _| p.replace_media(&old.source, &new));
+    t.app.film.replace_copied(&[(old.source.clone(), new.clone())]);
+    t.app.go_to(500);
+    t.app.run(Cmd::Paste, &ctx);
+    t.wait();
+    let cut = t.app.cut();
+    let pasted = cut.audio.iter().flat_map(|t| &t.strips).find(|s| s.start == 500).expect("it is pasted");
+    assert!(pasted.source == new && cut.strips().all(|(_, s)| s.source != old.source));
+}
+
+#[test]
+fn a_range_in_the_bin_begins_at_something_that_is_seen() {
+    let mut p = shots(1, 48);
+    let add = |p: &mut Project, n: &str| p.add_media(Source::Sound(Arc::new(Clip::new(n, wav(0.2)))));
+    let [a, b, c] = ["alpha.wav", "beta.wav", "blue.wav"].map(|n| add(&mut p, n));
+    let mut t = Trial::new(p);
+    let click = |t: &mut Trial, name: &str| {
+        let r = t.texts.iter().find(|x| x.0 == name && x.1.left() < 500.0).unwrap_or_else(|| panic!("{name}")).1;
+        t.click(r.center());
+        t.time += 1.0;
+    };
+    click(&mut t, "alpha.wav");
+    assert_eq!(t.app.film.bin.picked, std::slice::from_ref(&a));
+    // The search hides where it would begin.
+    t.app.film.bin.search = "b".into();
+    t.wait();
+    t.keys = Modifiers::SHIFT;
+    click(&mut t, "beta.wav");
+    assert_eq!(t.app.film.bin.picked, std::slice::from_ref(&b));
+    click(&mut t, "blue.wav");
+    assert_eq!(t.app.film.bin.picked, [b, c]);
+}

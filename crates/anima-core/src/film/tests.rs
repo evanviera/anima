@@ -427,6 +427,32 @@ fn clips_do_not_get_onto_locked_tracks() {
     assert_eq!(show(&p, &c), "a0-10 b10-20");
 }
 
+#[test]
+fn copies_go_to_the_tracks_of_the_first_ones() {
+    let (p, mut c, ids) = film(&[10, 10]);
+    let m = music(&mut c, 0, 10);
+    [true, false].into_iter().for_each(|v| c.add_track(v));
+    let copies = |c: &Cut, ids: &[u64]| -> Vec<(Place, Strip)> {
+        let of = |id: &u64| {
+            c.find(*id).map(|(at, i)| (at, Strip { id: crate::doc::new_id(), ..(*c.track(at).strips[i]).clone() }))
+        };
+        ids.iter().filter_map(of).collect()
+    };
+    // Up by one track there, and further on.
+    let list = copies(&c, &[ids[0], m]);
+    c.put_copies(list, 25, (1, 1), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20 | a25-35 | s0-10 | s25-35");
+    // Not more than one new track is made, and nothing gets before the start.
+    let list = copies(&c, &[c.video[1].strips[0].id]);
+    c.put_copies(list, -90, (5, 0), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20 | a25-35 | a0-10 | s0-10 | s25-35");
+    // They stay on their own track if the other one is locked.
+    c.audio[1].locked = true;
+    let list = copies(&c, &[m]);
+    c.put_copies(list, 12, (0, 1), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20 | a25-35 | a0-10 | s0-10 s12-22 | s25-35");
+}
+
 /// A shot whose every frame is filled with a colour of its own: the red goes up
 /// by 10 per frame.
 fn painted(name: &str, len: u32, colour: [u8; 3]) -> Arc<Shot> {
@@ -653,7 +679,7 @@ fn what_the_film_uses_of_a_shot() {
     assert_eq!(uses(&c), [(4..5, 4..5)]);
     // Nobody sees it.
     c.strip_mut(ids[0]).unwrap().on = false;
-    assert!(uses(&c).is_empty() && c.parts_of(&p.shots[0]).is_empty());
+    assert!(uses(&c).is_empty() && c.parts_of(&p.shots[0]).is_empty() && !c.parts(&p).contains_key(&shot));
     // Several clips: every frame once, and in order.
     let s = c.strip_mut(ids[0]).unwrap();
     (s.on, s.from, s.speed, s.len) = (true, 12.0, 1.0, 30);
@@ -662,6 +688,7 @@ fn what_the_film_uses_of_a_shot() {
     let (late, early) = (more[0].id, more[1].id);
     c.place(more.into_iter().map(|s| (Place::video(0), s)).collect(), false);
     assert_eq!(c.parts_of(&p.shots[0]), [1..7, 12..20], "no more than there is of the shot");
+    assert_eq!(c.parts(&p)[&shot], [1..7, 12..20]);
     let with = |r: std::ops::Range<u32>, wanted| c.strip_with(shot, &r, wanted).map(|s| s.id);
     assert_eq!((with(1..7, None), with(1..7, Some(late)), with(8..11, None)), (Some(early), Some(late), None));
 }

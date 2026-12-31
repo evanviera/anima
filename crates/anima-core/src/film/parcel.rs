@@ -471,6 +471,8 @@ mod tests {
         p.shots.clear();
         break_up(&mut p, 0);
         add(&mut p, &l, shot("new", 40, 4), 6);
+        // A locked track is no reason to go on showing the old one.
+        p.film_mut().video[0].locked = true;
         let before = p.clone();
         let d = p.film().draft(&p, &l);
         assert_eq!(d.changes(), ["“new” is new, after “a” (4 frames)."]);
@@ -484,6 +486,7 @@ mod tests {
         assert_eq!(shown, ["a", "new", "b"].map(|n| (format!("SC010 · {n}"), true)));
         assert!(p.is_given(&p.shots[0]) && p.film().new_parts(&l).is_empty());
         assert!(!p.film().draft(&p, &l).is_news() && !p.follow_shots());
+        assert!(p.film().video[0].locked, "it is still locked");
         // From now on it changes with the scene, and has the length it has there.
         s.shot_mut(1).layers = shot("", 80, 5).layers.clone();
         s.follow_shots();

@@ -25,7 +25,7 @@ pub struct Carried {
 
 #[derive(Default)]
 pub struct Bin {
-    search: String,
+    pub search: String,
     pub picked: Vec<Source>,
     /// Where a range begins.
     anchor: Option<Source>,

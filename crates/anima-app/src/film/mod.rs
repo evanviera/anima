@@ -44,6 +44,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 pub enum Tool {
@@ -137,6 +138,8 @@ pub struct Play {
     /// Below 0 for backwards.
     pub speed: f64,
     range: Range<u32>,
+    /// It is all there is, and not the part between the marks.
+    whole: bool,
 }
 
 impl Play {
@@ -604,10 +607,11 @@ impl App {
         self.start_film(speed, None, true);
     }
 
-    /// Returns how long it takes, in seconds, until it really begins.
-    fn start_film(&mut self, speed: f64, range: Option<Range<u32>>, sound: bool) -> f64 {
+    /// Returns when it really begins.
+    fn start_film(&mut self, speed: f64, range: Option<Range<u32>>, sound: bool) -> Instant {
         let (cut, all) = self.reel();
         let looped = self.prefs.film.looped && range.is_none();
+        let whole = range.is_none() && all == (0..cut.len().max(1));
         let range = range.unwrap_or(all);
         let mut at = self.film_head();
         // From the end, start over.
@@ -620,18 +624,18 @@ impl App {
         let from = if speed < 0.0 { at as f64 + 0.999 } else { at as f64 };
         let fps = self.project.fps.max(1.0) as f64;
         let part = range.start as f64 / fps..range.end as f64 / fps;
-        let mut play = Play { source: self.film.on_source, from, started: now, speed, range };
-        let mix = Mix::film(&self.project, &cut);
-        let mut delay = 0.0;
-        if !sound || mix.is_empty() {
-            self.speaker.stop();
+        let mut play = Play { source: self.film.on_source, from, started: now, speed, range, whole };
+        let mut began = self.frame_began;
+        if sound {
+            // Also if there is none, as somebody may turn it on.
+            began = self.speaker.play(Mix::film(&self.project, &cut), from / fps, part, looped, speed);
         } else {
-            delay = self.speaker.play(mix, from / fps, part, looped, speed);
+            self.speaker.stop();
         }
-        play.started += delay;
+        play.started += self.until(began);
         self.film.play = Some(play);
         self.files.ctx.request_repaint();
-        delay
+        began
     }
 
     pub fn stop_film(&mut self) {
@@ -655,6 +659,16 @@ impl App {
     }
 
     fn advance_film(&mut self, ctx: &egui::Context) {
+        // The film may have got longer or shorter meanwhile.
+        if let Some(p) = self.film.play.as_ref().filter(|p| p.whole && !p.source) {
+            let (speed, end) = (p.speed, self.cut().len().max(1));
+            if end != p.range.end {
+                if self.film.frame >= end && !self.prefs.film.looped {
+                    return self.stop_film();
+                }
+                self.start_film(speed, None, true);
+            }
+        }
         let Some(p) = &self.film.play else { return };
         let now = ctx.input(|i| i.time);
         let (source, forward, last) = (p.source, p.speed > 0.0, p.range.end - 1);
@@ -917,7 +931,8 @@ mod tests {
 
     #[test]
     fn playing_ends_or_goes_round() {
-        let play = |from: f64, speed: f64| Play { source: false, from, started: 10.0, speed, range: 5..15 };
+        let play =
+            |from: f64, speed: f64| Play { source: false, from, started: 10.0, speed, range: 5..15, whole: false };
         let p = play(5.0, 1.0);
         assert_eq!((p.at(9.0, 10.0, false), p.at(10.25, 10.0, false)), (Some(5), Some(7)));
         assert_eq!((p.at(11.5, 10.0, false), p.at(11.25, 10.0, true)), (None, Some(7)));

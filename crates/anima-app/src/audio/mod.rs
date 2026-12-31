@@ -25,7 +25,7 @@ const UNKNOWN: f64 = f64::NEG_INFINITY;
 struct Playing {
     engine: Engine,
     /// What it goes on with once it is silent, as it cannot do so at once.
-    next: Option<Mix>,
+    next: Option<Box<Engine>>,
     /// Time in the mix that is heard at `began`.
     from: f64,
     part: Range<f64>,
@@ -45,29 +45,10 @@ impl Playing {
         let (engine, clock) = (Engine::new(mix).measure(), UNKNOWN);
         Playing { engine, next: None, from, part, looped, speed, began, clock, gain: 0.0, ending: false }
     }
-}
 
-struct State {
-    playing: Option<Playing>,
-    /// Somebody wants the device to be open.
-    wanted: bool,
-    used: Instant,
-    /// The device asks for samples.
-    open: bool,
-    /// Time between handing over a sample and hearing it.
-    delay: f64,
-    error: Option<String>,
-}
-
-impl State {
-    /// The next samples for the device. The first one is heard in `delay`
-    /// seconds from `now`.
-    fn fill(&mut self, now: Instant, delay: f64, rate: u32, out: &mut [[f32; 2]]) {
-        out.fill([0.0; 2]);
-        self.open = true;
-        self.delay += (delay.clamp(0.0, 0.5) - self.delay) * 0.2;
-        let Some(p) = &mut self.playing else { return };
-        self.used = now;
+    /// The next samples, see [`State::fill`]. Returns false when it is over.
+    fn fill(&mut self, now: Instant, delay: f64, rate: u32, out: &mut [[f32; 2]], done_with: &mut Vec<Engine>) -> bool {
+        let p = self;
         let since = match now.checked_duration_since(p.began) {
             Some(d) => d.as_secs_f64(),
             None => -(p.began - now).as_secs_f64(),
@@ -84,6 +65,7 @@ impl State {
         let first = if back { p.part.end - p.from } else { p.from - p.part.start };
         let mut done = ((-p.clock / step).ceil().max(0.0) as usize).min(out.len());
         p.clock += done as f64 * step;
+        let begins = done;
         // Where the piece is over, counted from here; perhaps much later.
         let end = match p.looped {
             true => usize::MAX,
@@ -106,17 +88,74 @@ impl State {
             p.clock += n as f64 * step;
             done += n;
         }
-        for (i, s) in out[..done].iter_mut().enumerate() {
+        // It does not fade in before it has begun.
+        for (i, s) in out[..done].iter_mut().enumerate().skip(begins) {
             let falls = stopped || i.saturating_add(FADE as usize) >= end;
             p.gain = (p.gain + if falls { -1.0 } else { 1.0 } / FADE).clamp(0.0, 1.0);
-            *s = s.map(|v| (v * p.gain).clamp(-1.0, 1.0));
+            *s = s.map(|v| v * p.gain);
         }
-        if let Some(mix) = p.next.take_if(|_| p.gain == 0.0) {
-            p.engine = Engine::new(mix).measure();
+        if let Some(next) = p.next.take_if(|_| p.gain == 0.0) {
+            done_with.push(std::mem::replace(&mut p.engine, *next));
         }
-        if p.ending && (p.gain == 0.0 || done < out.len()) {
-            self.playing = None;
+        !(p.ending && (p.gain == 0.0 || done < out.len()))
+    }
+}
+
+struct State {
+    playing: Option<Playing>,
+    /// What played before that, for the moment in which it fades out.
+    before: Option<Playing>,
+    /// Those that are over. The device cannot wait until they are thrown away.
+    over: Vec<Engine>,
+    /// To work something out in.
+    space: Vec<[f32; 2]>,
+    /// Somebody wants the device to be open.
+    wanted: bool,
+    used: Instant,
+    /// The device asks for samples.
+    open: bool,
+    /// Time between handing over a sample and hearing it.
+    delay: f64,
+    error: Option<String>,
+}
+
+impl State {
+    fn new(playing: Option<Playing>, delay: f64) -> State {
+        State {
+            playing,
+            before: None,
+            over: Vec::with_capacity(8),
+            space: Vec::new(),
+            wanted: false,
+            open: false,
+            used: Instant::now(),
+            delay,
+            error: None,
         }
+    }
+
+    /// The next samples for the device. The first one is heard in `delay`
+    /// seconds from `now`.
+    fn fill(&mut self, now: Instant, delay: f64, rate: u32, out: &mut [[f32; 2]]) {
+        out.fill([0.0; 2]);
+        self.open = true;
+        self.delay += (delay.clamp(0.0, 0.5) - self.delay) * 0.2;
+        if self.playing.is_some() {
+            self.used = now;
+        }
+        for which in [&mut self.before, &mut self.playing] {
+            let Some(p) = which else { continue };
+            self.space.clear();
+            self.space.resize(out.len(), [0.0; 2]);
+            let goes_on = p.fill(now, delay, rate, &mut self.space, &mut self.over);
+            for (o, s) in out.iter_mut().zip(&self.space) {
+                (o[0], o[1]) = (o[0] + s[0], o[1] + s[1]);
+            }
+            if !goes_on {
+                self.over.extend(which.take().map(|p| p.engine));
+            }
+        }
+        out.iter_mut().flatten().for_each(|v| *v = v.clamp(-1.0, 1.0));
     }
 
     fn idle(&self) -> bool {
@@ -148,10 +187,12 @@ impl Shared {
             let result = output::run(self);
             let mut s = self.lock();
             s.open = false;
+            // It was asked for while it was open already.
+            s.wanted = s.playing.is_some();
             if let Err(e) = result {
                 log::warn!("sound output: {e}");
                 // A device that was unplugged is replaced by the next one.
-                s.wanted = s.playing.is_some() && s.error.is_none();
+                s.wanted &= s.error.is_none();
                 s.error = Some(e);
             }
             drop(s);
@@ -167,8 +208,8 @@ pub struct Speaker {
 
 impl Default for Speaker {
     fn default() -> Self {
-        let state = State { playing: None, wanted: false, open: false, used: Instant::now(), delay: 0.03, error: None };
-        Speaker { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new() }), started: false }
+        let state = Mutex::new(State::new(None, 0.03));
+        Speaker { shared: Arc::new(Shared { state, wake: Condvar::new() }), started: false }
     }
 }
 
@@ -190,30 +231,52 @@ impl Speaker {
         self.shared.wake.notify_all();
     }
 
-    /// Starts at `from` seconds. Returns how long it takes until something is
-    /// heard, for the picture to wait.
-    pub fn play(&mut self, mix: Mix, from: f64, part: Range<f64>, looped: bool, speed: f64) -> f64 {
+    /// Starts at `from` seconds. Returns when something is heard, for the picture
+    /// to wait. Without any sounds the device stays closed, but there may be some
+    /// later on.
+    pub fn play(&mut self, mix: Mix, from: f64, part: Range<f64>, looped: bool, speed: f64) -> Instant {
+        let quiet = mix.is_empty();
+        let mut new = Playing::new(mix, from, part, looped, speed, Instant::now());
         let mut s = self.shared.lock();
         // The next samples are asked for a moment from now, or once the device
         // is open; nothing of the beginning should be lost until then.
-        let delay = if s.open { (s.delay + 0.02).min(0.25) } else { 0.15 };
+        let delay = match (quiet, s.open) {
+            (true, _) => 0.0,
+            (_, true) => (s.delay + 0.02).min(0.25),
+            _ => 0.15,
+        };
         let began = Instant::now() + Duration::from_secs_f64(delay);
-        s.playing = Some(Playing::new(mix, from, part, looped, speed, began));
+        new.began = began;
+        let mut old = s.playing.replace(new);
+        if let Some(p) = old.take_if(|p| p.gain > 0.0) {
+            // It ends where it is, but not from one sample to the next.
+            old = s.before.replace(Playing { ending: true, next: None, ..p });
+        }
         s.error = None;
         drop(s);
-        self.warm_up();
-        delay
+        drop(old);
+        if !quiet {
+            self.warm_up();
+        }
+        began
     }
 
     /// Other sounds, at the same time.
-    pub fn change(&self, mix: Mix) {
-        if let Some(p) = &mut self.shared.lock().playing {
-            p.next = None;
-            if p.engine.can_become(&mix) {
-                p.engine.change(mix);
-            } else {
-                p.next = Some(mix);
-            }
+    pub fn change(&mut self, mix: Mix) {
+        let quiet = mix.is_empty();
+        let mut s = self.shared.lock();
+        let Some(p) = &mut s.playing else { return };
+        p.next = None;
+        if p.engine.can_become(&mix) {
+            p.engine.change(mix);
+        } else {
+            p.next = Some(Box::new(Engine::new(mix).measure()));
+        }
+        let closed = !s.open;
+        drop(s);
+        // Until now there may have been nothing to hear.
+        if closed && !quiet {
+            self.warm_up();
         }
     }
 
@@ -222,10 +285,24 @@ impl Speaker {
         self.shared.lock().playing.as_ref().map(|p| p.engine.meters())
     }
 
+    /// How loud it is a moment after it began.
+    #[cfg(test)]
+    pub fn listen(&self) -> f32 {
+        let mut s = self.shared.lock();
+        let Some(then) = s.playing.as_ref().map(|p| p.began + Duration::from_millis(200)) else { return 0.0 };
+        let mut out = vec![[0.0; 2]; 4800];
+        s.fill(then, 0.0, 48_000, &mut out);
+        out.iter().map(|v| v[0].abs()).fold(0.0, f32::max)
+    }
+
     pub fn stop(&self) {
-        if let Some(p) = &mut self.shared.lock().playing {
-            p.ending = true;
-        }
+        let mut s = self.shared.lock();
+        // Nobody asks for the last samples of what was never heard.
+        let open = s.open;
+        let old = s.playing.take_if(|_| !open);
+        s.playing.iter_mut().for_each(|p| p.ending = true);
+        drop(s);
+        drop(old);
     }
 }
 
@@ -255,12 +332,16 @@ impl App {
         let place = self.film_under();
         let Some(p) = &mut self.player else { return };
         let (mix, from, part) = p.sound(&self.project, self.prefs.film.under, place.as_deref());
-        if mix.is_empty() {
-            return;
-        }
         let looped = p.goes_around(&self.prefs);
-        let delay = self.speaker.play(mix, from, part, looped, 1.0);
-        p.wait(delay);
+        let began = self.speaker.play(mix, from, part, looped, 1.0);
+        let delay = self.until(began);
+        self.player.iter_mut().for_each(|p| p.wait(delay));
+    }
+
+    /// Seconds until then, by the clock of the window. That one stands still while
+    /// a frame is worked on.
+    pub fn until(&self, then: Instant) -> f64 {
+        then.saturating_duration_since(self.frame_began).as_secs_f64()
     }
 
     /// After a change to the sounds while they are playing.
@@ -298,7 +379,12 @@ impl App {
     }
 
     pub fn report_sound_errors(&mut self) {
-        let error = self.speaker.shared.lock().error.take();
+        let mut s = self.speaker.shared.lock();
+        let (error, mut over) = (s.error.take(), Vec::new());
+        // The list itself stays, with its room.
+        over.append(&mut s.over);
+        drop(s);
+        drop(over);
         if let Some(e) = error {
             self.error(format!("No sound: {e}"));
         }
@@ -325,6 +411,12 @@ mod tests {
         wav
     }
 
+    /// One that thinks that its device is there.
+    fn speaker(playing: Option<Playing>) -> Speaker {
+        let state = Mutex::new(State::new(playing, 0.0));
+        Speaker { shared: Arc::new(Shared { state, wake: Condvar::new() }), started: true }
+    }
+
     /// A second of sound that gets louder and louder.
     fn ramp() -> Mix {
         let wav = wav(48_000, |i| (i / 2) as i16);
@@ -346,7 +438,7 @@ mod tests {
         let began = Instant::now();
         let at = |ms: u64| began + Duration::from_millis(ms);
         let playing = Playing::new(ramp(), 0.25, 0.2..0.8, true, 1.0, began);
-        let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+        let mut s = State::new(Some(playing), 0.0);
         let mut out = vec![[0.0; 2]; 480];
         let mut last = |s: &mut State, ms: u64, delay: f64| {
             s.fill(at(ms), delay, 48_000, &mut out);
@@ -373,7 +465,7 @@ mod tests {
         let began = Instant::now();
         // Two buffers exactly.
         let playing = Playing::new(ramp(), 0.5, 0.5..0.52, false, 1.0, began);
-        let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+        let mut s = State::new(Some(playing), 0.0);
         let mut heard = Vec::new();
         for ms in [0, 10, 20] {
             let mut out = vec![[0.0; 2]; 480];
@@ -390,7 +482,7 @@ mod tests {
     fn a_short_piece_ends_by_itself() {
         let began = Instant::now() + Duration::from_millis(5);
         let playing = Playing { gain: 1.0, ..Playing::new(ramp(), 0.5, 0.5..0.52, false, 1.0, began) };
-        let mut s = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+        let mut s = State::new(Some(playing), 0.0);
         let mut out = vec![[0.0; 2]; 1440];
         s.fill(began - Duration::from_millis(5), 0.0, 48_000, &mut out);
         assert_eq!(out[230], [0.0; 2], "not yet");
@@ -405,8 +497,7 @@ mod tests {
         let play = |speed: f64, looped: bool, ms: u64| {
             let began = Instant::now();
             let playing = Playing::new(ramp(), 0.5, 0.2..0.8, looped, speed, began);
-            let mut s =
-                State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+            let mut s = State::new(Some(playing), 0.0);
             let mut out = vec![[0.0; 2]; 480];
             s.fill(began + Duration::from_millis(ms), 0.0, 48_000, &mut out);
             (time(out[479]), s.playing.is_some())
@@ -425,8 +516,7 @@ mod tests {
         for (speed, looped) in [(1.0, false), (2.0, false), (-1.0, false), (-2.0, true), (4.0, true), (0.5, true)] {
             let began = Instant::now();
             let playing = Playing::new(ramp(), 0.5, 0.2..0.8, looped, speed, began);
-            let mut s =
-                State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
+            let mut s = State::new(Some(playing), 0.0);
             for i in 0..14 {
                 let mut out = vec![[0.0; 2]; 480];
                 s.fill(began + Duration::from_millis(i * 10), 0.0, 48_000, &mut out);
@@ -436,6 +526,49 @@ mod tests {
                 assert!((time(out[479]) - want).abs() < 2e-3, "{speed} {i}: {} {want}", time(out[479]));
             }
         }
+    }
+
+    #[test]
+    fn a_film_that_begins_in_silence_can_be_heard_later() {
+        let mut speaker = speaker(None);
+        let began = speaker.play(Mix::default(), 0.0, 0.0..1.0, false, 1.0);
+        assert!(!speaker.shared.lock().wanted, "nobody needs the device");
+        speaker.change(ramp());
+        assert!(speaker.shared.lock().wanted);
+        // It opens after a while, and is where the picture is.
+        let mut out = vec![[0.0; 2]; 4800];
+        speaker.shared.lock().fill(began + Duration::from_millis(400), 0.0, 48_000, &mut out);
+        assert!((time(out[4799]) - 0.5).abs() < 2e-3, "{}", time(out[4799]));
+        // What was never heard is gone at once.
+        speaker.shared.lock().open = false;
+        speaker.stop();
+        assert!(speaker.shared.lock().playing.is_none());
+    }
+
+    #[test]
+    fn a_scrubbed_sound_does_not_end_with_a_click() {
+        let mut speaker = speaker(None);
+        speaker.shared.lock().open = true;
+        let mut began = speaker.play(ramp(), 0.8, 0.8..0.9, false, 1.0);
+        let mut heard = Vec::new();
+        for i in 0..6 {
+            if i == 3 {
+                // The next one begins somewhere else, a little later.
+                let was = began;
+                speaker.play(ramp(), 0.1, 0.1..0.2, false, 1.0);
+                began = was;
+                let mut s = speaker.shared.lock();
+                s.playing.iter_mut().for_each(|p| p.began = began + Duration::from_millis(40));
+            }
+            let mut out = vec![[0.0; 2]; 480];
+            speaker.shared.lock().fill(began + Duration::from_millis(i * 10), 0.0, 48_000, &mut out);
+            heard.extend(out);
+        }
+        let jump = heard.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.012, "a click: {jump}");
+        assert!(heard[3 * 480 - 1][0] > 0.3 && heard[3 * 480 + 300][0] == 0.0 && heard[5 * 480 + 400][0] > 0.05);
+        let s = speaker.shared.lock();
+        assert!(s.before.is_none() && s.over.len() == 1);
     }
 
     #[test]
@@ -455,9 +588,7 @@ mod tests {
         };
         let began = Instant::now();
         let playing = Playing::new(with(1.0, false), 0.0, 0.0..2.0, false, 1.0, began);
-        let state = State { playing: Some(playing), wanted: false, open: false, used: began, delay: 0.0, error: None };
-        let speaker =
-            Speaker { shared: Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new() }), started: true };
+        let mut speaker = speaker(Some(playing));
         let mut heard = Vec::new();
         for i in 0..40 {
             match i {

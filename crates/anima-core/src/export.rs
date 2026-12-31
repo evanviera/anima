@@ -101,7 +101,13 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String>
         .map_err(|e| err(&e))
 }
 
-pub fn export_frame(p: &Project, still: Still, background: bool, path: &Path) -> Result<(), String> {
+/// A single picture, and nothing after it.
+pub fn export_only(p: &Project, still: Still, background: bool, path: &Path) -> Result<(), String> {
+    let _movies = Movies(p);
+    export_frame(p, still, background, path)
+}
+
+fn export_frame(p: &Project, still: Still, background: bool, path: &Path) -> Result<(), String> {
     write_png(path, p.width, p.height, &frame_rgba(p, still, background))
 }
 
@@ -137,15 +143,23 @@ pub fn export_gif(p: &Project, range: Range, path: &Path, progress: &Progress) -
     let f = std::fs::File::create(&part.0).map_err(|e| e.to_string())?;
     let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(f), 10);
     enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
-    let delay = image::Delay::from_numer_denom_ms((1000.0 * 100.0 / p.fps) as u32, 100);
     let _movies = Movies(p);
-    for still in list {
+    for (i, still) in list.into_iter().enumerate() {
+        let delay = image::Delay::from_numer_denom_ms(gif_delay(i, p.fps) * 10, 1);
         let buf = image::RgbaImage::from_raw(p.width, p.height, frame_rgba(p, still, true)).unwrap();
         enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
         progress.step()?;
     }
     drop(enc);
     std::fs::rename(&part.0, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// How long a frame of a GIF stays, in hundredths of a second. They are not all
+/// the same, or it would run too fast. Many programs do not believe in less
+/// than two.
+fn gif_delay(frame: usize, fps: f32) -> u32 {
+    let at = |i: usize| (i as f64 * 100.0 / fps as f64).round() as u32;
+    (at(frame + 1) - at(frame)).max(2)
 }
 
 /// Where to look for ffmpeg. Programs started from the macOS Finder do not get
@@ -257,6 +271,10 @@ impl Recording<'_> {
             }
         }
         drop(pipe);
+        if fed.is_err() {
+            // It would write the rest of the sound first.
+            let _ = child.kill();
+        }
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         fed?;
         if out.status.success() {
@@ -293,10 +311,10 @@ fn sound_of(p: &Project, range: Range) -> (Mix, f64) {
 const STEPS: f64 = 10.0;
 
 /// Counts the seconds that are done, on top of what was done before.
-fn listening(progress: &Progress) -> impl FnMut(f64) -> std::io::Result<()> + '_ {
+fn listening(progress: &Progress, steps: f64) -> impl FnMut(f64) -> std::io::Result<()> + '_ {
     let mut told = 0;
     move |seconds| {
-        let now = (seconds * STEPS) as u32;
+        let now = (seconds * steps) as u32;
         progress.done.fetch_add(now.saturating_sub(told), Ordering::Relaxed);
         told = now;
         match progress.cancel.load(Ordering::Relaxed) {
@@ -304,6 +322,11 @@ fn listening(progress: &Progress) -> impl FnMut(f64) -> std::io::Result<()> + '_
             false => Ok(()),
         }
     }
+}
+
+/// The same without counting them.
+pub(crate) fn watching(progress: &Progress) -> impl FnMut(f64) -> std::io::Result<()> + '_ {
+    listening(progress, 0.0)
 }
 
 /// What to say about something that did not work.
@@ -338,7 +361,7 @@ pub fn export_sound(
     let part = numbered.map(|e| path.with_extension(e)).find(|p| !p.exists()).expect("one of them is free");
     let part = Temporary(part);
     let said = |e| trouble(path, progress, e);
-    mix.write(&part.0, from, seconds, bits, &mut listening(progress)).map_err(said)?;
+    mix.write(&part.0, from, seconds, bits, &mut listening(progress, STEPS)).map_err(said)?;
     std::fs::rename(&part.0, path).map_err(said)?;
     Ok(without(&mix))
 }
@@ -393,23 +416,31 @@ pub(crate) fn write_groups(
         let free = std::iter::once(what.clone()).chain(numbered).find(|n| taken.insert(n.to_lowercase()));
         folder.join(format!("{name} - {}.wav", free.expect("one of them is free")))
     };
-    mix.write(&place("Mix"), from, seconds, bits, &mut listening(progress)).map_err(said)?;
+    mix.write(&place("Mix"), from, seconds, bits, &mut listening(progress, STEPS)).map_err(said)?;
     let stem = |name: Option<String>| Stem { path: place(name.as_deref().unwrap_or("Everything else")), name };
     let stems: Vec<Stem> = mix.stems().into_iter().map(stem).collect();
-    mix.write_stems(&stems, from, seconds, bits, &mut listening(progress)).map_err(said)
+    mix.write_stems(&stems, from, seconds, bits, &mut listening(progress, STEPS)).map_err(said)
 }
 
 /// H.264 `.mp4` or ProRes 4444 `.mov`, chosen by the file extension. Returns
 /// what somebody has to know about it.
 pub fn export_movie(p: &Project, range: Range, path: &Path, progress: &Progress) -> Result<Vec<String>, String> {
     let list = frames(p, range);
-    progress.total.store(list.len() as u32, Ordering::Relaxed);
     let mov = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov"));
     // The sound goes through a temporary file next to the movie.
     let (mix, from) = sound_of(p, range);
     let sound = (!mix.is_empty()).then(|| Temporary(path.with_extension("sound.tmp.wav")));
+    let seconds = list.len() as f64 / p.fps as f64;
+    // It is much faster than the pictures, a second of it about as one of them.
+    let steps = if sound.is_some() { seconds as u32 } else { 0 };
+    progress.total.store(list.len() as u32 + steps, Ordering::Relaxed);
     if let Some(wav) = &sound {
-        mix.write_wav(&wav.0, from, list.len() as f64 / p.fps as f64).map_err(|e| format!("Sound: {e}"))?;
+        let mut told = listening(progress, 1.0);
+        let said = |e| match progress.cancel.load(Ordering::Relaxed) {
+            true => "Export cancelled".into(),
+            false => format!("Sound: {e}"),
+        };
+        mix.write(&wav.0, from, seconds, Bits::Sixteen, &mut told).map_err(said)?;
     }
     // What was there before stays until all of the new one is.
     let part = Temporary(path.with_extension(if mov { "part.mov" } else { "part.mp4" }));
@@ -548,6 +579,41 @@ mod tests {
         assert_eq!(small.content_bounds(), IRect::new(40, 25, 60, 35));
         let large = place_picture(400, 120, red(48_000), canvas, sheet);
         assert_eq!(large.content_bounds(), IRect::new(-50, 0, 150, 60));
+    }
+
+    #[test]
+    fn a_gif_takes_as_long_as_the_film() {
+        for fps in [8.0, 12.0, 23.976, 24.0, 25.0, 30.0, 50.0] {
+            let n = (fps * 10.0f32).round() as usize;
+            let all: Vec<u32> = (0..n).map(|i| gif_delay(i, fps)).collect();
+            assert!(all.iter().sum::<u32>().abs_diff(1000) <= 1, "{fps}: {}", all.iter().sum::<u32>());
+            let (least, most) = (all.iter().min().unwrap(), all.iter().max().unwrap());
+            assert!(most - least <= 1 && *least >= 2, "{fps}: {least} {most}");
+        }
+        assert_eq!(gif_delay(3, 60.0), 2);
+    }
+
+    #[test]
+    fn an_export_can_be_cancelled_at_any_time() {
+        use crate::sound::{Audio, Clip, Sound};
+        if !has_ffmpeg() {
+            return;
+        }
+        let mut p = Project::new("a", 16, 16, 24.0);
+        p.sounds =
+            vec![Sound::new(Arc::new(Clip::from_audio("a", Audio::new(48_000, vec![[9000; 2]; 48_000 * 60]))), 0)];
+        std::sync::Arc::make_mut(&mut p.shots[0]).set_len(24 * 60);
+        let dir = std::env::temp_dir().join(format!("anima-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let progress = Progress::default();
+        progress.cancel.store(true, Ordering::Relaxed);
+        let path = dir.join("a.mp4");
+        assert_eq!(export_movie(&p, Range::Project, &path, &progress), Err("Export cancelled".into()));
+        // While the sound was written, not after it.
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.total.load(Ordering::Relaxed), 24 * 60 + 60);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is left of it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

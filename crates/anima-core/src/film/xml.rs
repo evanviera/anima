@@ -309,8 +309,11 @@ impl Sender<'_> {
                 let mut cut = Cut::new("");
                 cut.audio = vec![(**track).clone()];
                 let seconds = *len as f64 / p.fps as f64;
-                Mix::film(p, &cut).write_wav(path, 0.0, seconds).map_err(|e| format!("{}: {e}", path.display()))?;
-                progress.step()
+                let mut told = export::watching(progress);
+                let r = Mix::film(p, &cut).write(path, 0.0, seconds, Bits::Sixteen, &mut told);
+                // Whether it was cancelled is said by the step.
+                progress.step()?;
+                r.map_err(|e| format!("{}: {e}", path.display()))
             }
         }
     }
@@ -852,6 +855,42 @@ mod tests {
         // The next one gets a folder of its own.
         let next = send(&p, &c, &dir, "My film", &Progress::default()).unwrap();
         assert_eq!(next.file, dir.join("My film 2").join("My film.xml"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sound_is_written_once_and_solo_is_kept() {
+        let mut p = Project::new("p", 64, 32, 24.0);
+        p.shots = vec![painted("A", 20, 0)];
+        // What is said goes on for longer than the drawings.
+        let clip = Arc::new(Clip::from_audio("line.wav", Audio::new(2400, vec![[9000; 2]; 2400 * 5])));
+        p.shot_mut(0).sounds = vec![crate::sound::Sound::new(clip, 0)];
+        let shot = p.shots[0].clone();
+        let mut c = Cut::new("a");
+        [true, false].into_iter().for_each(|v| c.add_track(v));
+        let strip = |start, len| Strip { len, whole: false, ..Strip::of_shot(&shot, start) };
+        c.place(
+            vec![(super::super::Place::audio(0), strip(0, 12)), (super::super::Place::audio(1), strip(20, 70))],
+            false,
+        );
+        (c.audio[1].solo, c.video[0].solo) = (true, true);
+        let dir = std::env::temp_dir().join(format!("anima send once {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sent = send(&p, &c, &dir, "film", &Progress::default()).unwrap();
+        let text = std::fs::read_to_string(&sent.file).unwrap();
+        well_formed(&text);
+        let waves: Vec<_> = std::fs::read_dir(sent.file.parent().unwrap().join("Media")).unwrap().flatten().collect();
+        assert_eq!(waves.len(), 1);
+        let long = Clip::read(&waves[0].path()).unwrap().audio().seconds();
+        assert!((long - 70.0 / 24.0).abs() < 0.01, "as long as the longest needs it: {long}");
+        assert!(text.contains("<duration>70</duration>"), "{text}");
+        // Every sound track is there for the left and for the right.
+        let (video, audio) = text.split_once("</video>").unwrap();
+        let on = |t: &str| -> Vec<bool> {
+            t.split("<enabled>").skip(1).filter(|e| e.contains("<locked>")).map(|e| e.starts_with("TRUE")).collect()
+        };
+        let tracks = |t: &str| t.split("</track>").filter_map(|t| on(t).pop()).collect::<Vec<_>>();
+        assert_eq!((tracks(video), tracks(audio)), (vec![true, false], vec![false, false, true, true]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

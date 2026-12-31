@@ -4,7 +4,7 @@
 use bytemuck::Pod;
 use memmap2::Mmap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::marker::PhantomData;
 use std::ops::Deref;
 
@@ -21,25 +21,86 @@ pub enum Big<T> {
 }
 
 impl<T: Pod> Big<T> {
-    pub fn new(mut list: Vec<T>) -> Big<T> {
-        let bytes: &[u8] = bytemuck::cast_slice(&list);
-        if bytes.len() >= LARGE {
-            if let Ok((map, file)) = in_file(bytes) {
-                return Big::File(map, file, PhantomData);
-            }
-        }
-        list.shrink_to_fit();
-        Big::Memory(list)
+    pub fn new(list: Vec<T>) -> Big<T> {
+        let mut all = Growing::default();
+        all.add(&list);
+        // It is there already if no file could be made.
+        all.end()
     }
 }
 
-fn in_file(bytes: &[u8]) -> std::io::Result<(Mmap, File)> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(bytes)?;
-    // SAFETY: the file has no name, so nobody else can change it or make it
-    // shorter while it is seen as memory.
-    let map = unsafe { Mmap::map(&file) }?;
-    Ok((map, file))
+/// A long list while it is made, bit by bit. It goes to its file on the way, so
+/// that never all of it is in memory.
+pub struct Growing<T> {
+    list: Vec<T>,
+    file: Option<File>,
+    len: usize,
+    /// The disk is, so the rest stays in memory.
+    full: bool,
+}
+
+impl<T> Default for Growing<T> {
+    fn default() -> Self {
+        Growing { list: Vec::new(), file: None, len: 0, full: false }
+    }
+}
+
+impl<T: Pod> Growing<T> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn add(&mut self, items: &[T]) {
+        self.len += items.len();
+        self.list.extend_from_slice(items);
+        if self.list.len() * size_of::<T>() >= LARGE && !self.full {
+            self.put_down();
+        }
+    }
+
+    /// Moves what is in memory to the file. If that does not work, it stays.
+    fn put_down(&mut self) {
+        let file = match self.file.take() {
+            Some(f) => Ok(f),
+            None => tempfile::tempfile(),
+        };
+        let Ok(mut file) = file else {
+            self.full = true;
+            return;
+        };
+        let in_file = self.len > self.list.len();
+        self.full = file.write_all(bytemuck::cast_slice(&self.list)).is_err();
+        if !self.full {
+            self.list.clear();
+        }
+        self.file = (in_file || !self.full).then_some(file);
+    }
+
+    pub fn end(mut self) -> Big<T> {
+        if self.file.is_some() && !self.full {
+            self.put_down();
+        }
+        let Some(mut file) = self.file else {
+            self.list.shrink_to_fit();
+            return Big::Memory(self.list);
+        };
+        // SAFETY: the file has no name, so nobody else can change it or make it
+        // shorter while it is seen as memory.
+        let map = unsafe { Mmap::map(&file) };
+        match map {
+            Ok(map) if self.list.is_empty() && map.len() == self.len * size_of::<T>() => {
+                Big::File(map, file, PhantomData)
+            }
+            // The disk is full: the first part is in the file, and the rest here.
+            _ => {
+                let mut bytes = vec![0; (self.len - self.list.len()) * size_of::<T>()];
+                let _ = file.rewind().and_then(|()| file.read_exact(&mut bytes));
+                let mut all: Vec<T> = bytemuck::pod_collect_to_vec(&bytes);
+                all.append(&mut self.list);
+                Big::Memory(all)
+            }
+        }
+    }
 }
 
 impl<T: Pod> Deref for Big<T> {
@@ -79,5 +140,13 @@ mod tests {
         let long = Big::new(list.clone());
         assert!(matches!(long, Big::File(..)) && *long == list[..]);
         assert!(Big::<[i16; 2]>::default().is_empty() && Big::new(Vec::<[i16; 2]>::new()).is_empty());
+        // Bit by bit, and never much of it in memory.
+        let mut all = Growing::default();
+        for part in list.chunks(70_001) {
+            all.add(part);
+            assert!(all.list.len() * 4 < LARGE + 70_001 * 4);
+        }
+        assert_eq!(all.len(), list.len());
+        assert!(*all.end() == list[..]);
     }
 }

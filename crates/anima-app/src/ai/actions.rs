@@ -486,7 +486,7 @@ impl App {
             };
             match format.as_str() {
                 "gif" => export::export_gif(&project, range, &path, progress)?,
-                "png_frame" => export::export_frame(&project, still.expect("set above"), paper, &path)?,
+                "png_frame" => export::export_only(&project, still.expect("set above"), paper, &path)?,
                 "png_sequence" => {
                     dir(&path)?;
                     export::export_sequence(&project, range, paper, &path, &name, progress)?;
