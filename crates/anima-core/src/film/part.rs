@@ -117,8 +117,9 @@ impl PartialEq for Part {
 pub struct Apart {
     pub scene: Arc<Linked>,
     /// What there was in it. What is not in the film any more was thrown away
-    /// by whoever edits it, and what is not in here is new in the scene.
-    pub known: Vec<Which>,
+    /// by whoever edits it, and what is not in here is new in the scene. Shared,
+    /// as the film is copied at every step.
+    pub known: Arc<Vec<Which>>,
 }
 
 impl PartialEq for Apart {
@@ -386,7 +387,8 @@ impl Cut {
                     Arc::make_mut(s).source = Source::Part(part.clone());
                 }
             }
-            let known = self.apart.iter_mut().filter(|a| a.scene.id == scene.id).flat_map(|a| &mut a.known);
+            let known =
+                self.apart.iter_mut().filter(|a| a.scene.id == scene.id).flat_map(|a| Arc::make_mut(&mut a.known));
             known.filter(|w| **w == old).for_each(|w| *w = new.clone());
         }
     }
@@ -514,12 +516,12 @@ impl Cut {
     /// From now on these clips of a scene are known.
     pub(super) fn know(&mut self, scene: &Arc<Linked>, more: impl IntoIterator<Item = Which>) {
         let i = self.apart.iter().position(|a| a.scene.id == scene.id).unwrap_or_else(|| {
-            self.apart.push(Apart { scene: scene.clone(), known: Vec::new() });
+            self.apart.push(Apart { scene: scene.clone(), known: Default::default() });
             self.apart.len() - 1
         });
         for w in more {
             if !self.apart[i].known.contains(&w) {
-                self.apart[i].known.push(w);
+                Arc::make_mut(&mut self.apart[i].known).push(w);
             }
         }
     }

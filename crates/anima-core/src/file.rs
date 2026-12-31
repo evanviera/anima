@@ -579,7 +579,7 @@ impl<'a> Files<'a> {
             audio: c.audio.iter().map(&mut track).collect(),
             markers: c.markers.iter().map(|m| (m.frame, m.name.clone(), m.tag)).collect(),
             marks: c.marks,
-            apart: c.apart.iter().map(|a| (self.scene(&a.scene), a.known.clone())).collect(),
+            apart: c.apart.iter().map(|a| (self.scene(&a.scene), a.known.to_vec())).collect(),
             looks: c.looks,
             groups: c.groups.iter().map(|g| (g.name.clone(), channel_out(c, &g.channel))).collect(),
             master: channel_out(c, &c.master),
@@ -735,7 +735,9 @@ impl Read {
             let wrong: Vec<u64> = sends.iter().map(|s| s.to).filter(|to| !out.can_send(id, *to)).collect();
             out.channel_mut(id).into_iter().for_each(|c| c.sends.retain(|s| !wrong.contains(&s.to)));
         }
-        let apart = |(i, known): (u32, Vec<Which>)| Some(Apart { scene: self.scenes.get(i as usize)?.clone(), known });
+        let apart = |(i, known): (u32, Vec<Which>)| {
+            Some(Apart { scene: self.scenes.get(i as usize)?.clone(), known: Arc::new(known) })
+        };
         out.apart = d.apart.into_iter().filter_map(apart).collect();
         out.looks = d.looks;
         out.marks = d.marks.filter(|(a, b)| a <= b && *b <= MAX_FRAME);
