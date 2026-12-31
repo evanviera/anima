@@ -98,7 +98,7 @@ impl Loudness {
         let mean = |above: f64| {
             let all = self.blocks.iter().map(|p| *p as f64).filter(|p| lufs(*p) > above);
             let (sum, n) = all.fold((0.0, 0), |(s, n), p| (s + p, n + 1));
-            (n > 0).then(|| sum / n as f64)
+            (n > 0).then_some(sum / n as f64)
         };
         let first = lufs(mean(SILENCE)?);
         Some(lufs(mean((first - 10.0).max(SILENCE))?) as f32)
