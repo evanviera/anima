@@ -117,8 +117,9 @@ impl PartialEq for Part {
 pub struct Apart {
     pub scene: Arc<Linked>,
     /// What there was in it. What is not in the film any more was thrown away
-    /// by whoever edits it, and what is not in here is new in the scene.
-    pub known: Vec<Which>,
+    /// by whoever edits it, and what is not in here is new in the scene. Shared,
+    /// as the film is copied at every step.
+    pub known: Arc<Vec<Which>>,
 }
 
 impl PartialEq for Apart {
@@ -386,7 +387,8 @@ impl Cut {
                     Arc::make_mut(s).source = Source::Part(part.clone());
                 }
             }
-            let known = self.apart.iter_mut().filter(|a| a.scene.id == scene.id).flat_map(|a| &mut a.known);
+            let known =
+                self.apart.iter_mut().filter(|a| a.scene.id == scene.id).flat_map(|a| Arc::make_mut(&mut a.known));
             known.filter(|w| **w == old).for_each(|w| *w = new.clone());
         }
     }
@@ -484,6 +486,9 @@ impl Cut {
         }
         // Those that were apart are one there now, because nothing is between them
         // any more. Each of them is only a part of that.
+        let mut same: HashMap<(u64, u64, u32), Vec<usize>> = HashMap::new();
+        let name = |i: usize| found[i].as_ref().map(|w| (all[i].part.scene.id, w.key, w.nth));
+        (0..all.len()).for_each(|i| same.entry(name(i).unwrap_or_default()).or_default().push(i));
         for (i, u) in all.iter().enumerate().filter(|(_, u)| u.whole) {
             let Some(which) = &found[i] else { continue };
             let pieces = u.part.scene.extent().pieces;
@@ -493,8 +498,8 @@ impl Cut {
             if u.own.start < low + 0.5 && u.own.end > high - 0.5 {
                 continue;
             }
-            let ours = |(k, o): &(usize, &Use)| o.part.scene.id == u.part.scene.id && found[*k] == found[i];
-            let mut used: Vec<&Range<f64>> = all.iter().enumerate().filter(ours).map(|(_, o)| &o.own).collect();
+            let ours = same.get(&(u.part.scene.id, which.key, which.nth));
+            let mut used: Vec<&Range<f64>> = ours.into_iter().flatten().map(|k| &all[*k].own).collect();
             used.sort_by(|a, b| a.start.total_cmp(&b.start));
             let end = used.iter().fold(low, |end, r| if r.start < end + 0.5 { end.max(r.end) } else { end });
             if end > high - 0.5 {
@@ -511,12 +516,12 @@ impl Cut {
     /// From now on these clips of a scene are known.
     pub(super) fn know(&mut self, scene: &Arc<Linked>, more: impl IntoIterator<Item = Which>) {
         let i = self.apart.iter().position(|a| a.scene.id == scene.id).unwrap_or_else(|| {
-            self.apart.push(Apart { scene: scene.clone(), known: Vec::new() });
+            self.apart.push(Apart { scene: scene.clone(), known: Default::default() });
             self.apart.len() - 1
         });
         for w in more {
             if !self.apart[i].known.contains(&w) {
-                self.apart[i].known.push(w);
+                Arc::make_mut(&mut self.apart[i].known).push(w);
             }
         }
     }

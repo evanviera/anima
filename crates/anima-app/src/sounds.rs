@@ -219,6 +219,7 @@ impl App {
                 if n == 0 {
                     return;
                 }
+                let mut copied = Vec::new();
                 app.edit("Find files", |p, _| {
                     for (old, new) in read.into_iter().filter_map(|(old, new)| Some((old, new.ok()?))) {
                         let new = match new {
@@ -226,8 +227,10 @@ impl App {
                             new => p.add_media(new),
                         };
                         p.replace_media(&old, &new);
+                        copied.push((old, new));
                     }
                 });
+                app.film.replace_copied(&copied);
                 app.media_changed();
                 let left = app.lost_files().len();
                 let have = if n == 1 { "The file is back".to_owned() } else { format!("{n} files are back") };
@@ -269,10 +272,13 @@ impl App {
                     let r = write_out(&clip, &path);
                     Box::new(move |app| match r {
                         Ok(new) => {
-                            app.edit("Move sound out", |p, _| {
-                                let new = p.known_clip(Arc::new(new));
-                                p.replace_media(&Source::Sound(clip), &Source::Sound(new));
+                            let old = Source::Sound(clip);
+                            let new = app.edit("Move sound out", |p, _| {
+                                let new = Source::Sound(p.known_clip(Arc::new(new)));
+                                p.replace_media(&old, &new);
+                                new
                             });
+                            app.film.replace_copied(&[(old, new)]);
                             app.media_changed();
                             app.toast(format!("It is in {} now", path.display()));
                         }
@@ -478,8 +484,10 @@ pub fn paint_film(app: &App, ui: &Ui, g: &Grid) {
             let r = Rect::from_x_y_ranges(x, top + 3.0..=top + ROW - 3.0);
             p.rect_filled(r, 3.0, film::SOUND.gamma_multiply(dim));
             let time = |x: f32| s.position((x / g.cell()) as f64) / fps;
+            let shot = if let Source::Shot(id) = &s.source { app.shot_of(*id) } else { None };
+            let shot = shot.map(|s| &**s);
             let loud = |a: f64, b: f64| {
-                film::peak(&app.project, &s.source, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0)
+                film::peak(&s.source, shot, fps, a.min(b).max(0.0), a.max(b)).filter(|_| a.max(b) > 0.0)
             };
             let gain = |x: f32| s.volume.at((x / g.cell()) as i32) * track.sound.volume;
             film::wave_of(&p, r, g.rect, &time, &loud, &gain, film::WAVE.gamma_multiply(dim));

@@ -411,6 +411,20 @@ fn effects_of_a_scene_come_along_and_a_cut_is_not_heard() {
     let got = power(&sound[half - 2400..half + 2400]) - power(&alone[half - 2400..half + 2400]);
     assert!((got - db(0.5)).abs() < 0.2, "{got}");
     assert_eq!(mix(&p).stems(), [Some("Dialogue".into()), None]);
+    // A clip that uses only the end of the scene, where one of the tracks has
+    // nothing: what that would go through is not there, and sounds no different.
+    let all = mix(&p).nodes.len();
+    let c = p.film_mut();
+    let end = Strip { from: 76.0, ..Strip::new(Source::Linked(l.clone()), 76, 24) };
+    c.video[0].strips = vec![Arc::new(end)];
+    c.master.effects.clear();
+    let m = mix(&p);
+    assert!(m.nodes.len() < all && m.parts.len() == 1, "{} {all}", m.nodes.len());
+    // The compressor has long let go of it by then.
+    let sound = render(&m, 3.7, 0.25);
+    let want = &alone[(3.7 * 48_000.0) as usize..][..sound.len()];
+    let (got, want) = (power(&sound[2400..]), power(&want[2400..]));
+    assert!((got - want).abs() < 0.2, "{got} {want}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -654,4 +668,124 @@ fn ffmpeg_agrees_about_the_loudness() {
     let (whole, top) = (l.whole().unwrap(), l.peak());
     assert!((whole - read("I:")).abs() < 0.15, "{whole} {end}");
     assert!((top - read("Peak:")).abs() < 0.3 && read("Peak:") <= -0.8, "{top} {end}");
+}
+
+/// A wave file with these channels, each at a level of its own.
+fn wave(levels: &[i16], mask: u32, n: usize) -> Vec<u8> {
+    let (count, rate) = (levels.len() as u32, 48_000u32);
+    let data: Vec<u8> = (0..n).flat_map(|_| levels.iter().flat_map(|v| v.to_le_bytes())).collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend((60 + data.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt \x28\0\0\0\xfe\xff");
+    out.extend((count as u16).to_le_bytes());
+    out.extend(rate.to_le_bytes());
+    out.extend((rate * count * 2).to_le_bytes());
+    out.extend((count as u16 * 2).to_le_bytes());
+    out.extend(b"\x10\0\x16\0\x10\0");
+    out.extend(mask.to_le_bytes());
+    out.extend(b"\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71data");
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    out
+}
+
+#[test]
+fn nothing_is_lost_of_a_file_with_many_channels() {
+    let first = |levels: &[i16], mask: u32| {
+        let clip = Clip::new("many.wav", wave(levels, mask, 4800));
+        let v = clip.audio().frames[100];
+        (v[0] as i32, v[1] as i32)
+    };
+    let near = |a: (i32, i32), b: (i32, i32)| assert!((a.0 - b.0).abs() < 4 && (a.1 - b.1).abs() < 4, "{a:?} {b:?}");
+    assert_eq!(first(&[1000, -2000], 0x3), (1000, -2000));
+    // Left, right, middle, low, and two from behind.
+    let part = |v: f32| (v / (1.0 + 2.0 * std::f32::consts::FRAC_1_SQRT_2)) as i32;
+    near(first(&[0, 0, 10_000, 0, 0, 0], 0x3f), (part(7071.0), part(7071.0)));
+    near(first(&[10_000, 0, 0, 30_000, 0, 0], 0x3f), (part(10_000.0), 0));
+    near(first(&[0, 0, 0, 0, 10_000, 0], 0x3f), (part(7071.0), 0));
+    near(first(&[0, 0, 0, 0, 0, 10_000], 0x60f), (0, part(7071.0)));
+    near(first(&[32_000; 6], 0x3f), (32_000, 32_000));
+    // One microphone each, whatever it is called.
+    for i in 0..4 {
+        let mut levels = [0; 4];
+        levels[i] = 10_000;
+        assert!(first(&levels, 0xf) != (0, 0), "{i}");
+    }
+}
+
+#[test]
+fn a_file_is_read_once_for_all_that_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("music.wav");
+    std::fs::write(&path, wave(&[1000, 1000], 3, 4800)).unwrap();
+    let [a, b] = [Clip::at(&path), Clip::at(&path)];
+    assert!(a.ready().is_none() && a.id != b.id);
+    a.audio();
+    b.audio();
+    assert!(std::ptr::eq(a.audio(), b.audio()));
+    // Another file is there now.
+    std::fs::write(&path, wave(&[2000, 2000], 3, 9600)).unwrap();
+    let c = Clip::at(&path);
+    assert_eq!((c.audio().frames.len(), a.audio().frames.len()), (9600, 4800));
+    // One that was not there may come.
+    let path = dir.path().join("late.wav");
+    let lost = Clip::at(&path);
+    assert!(lost.audio().frames.is_empty() && lost.lost().is_some());
+    std::fs::write(&path, wave(&[1, 1], 3, 480)).unwrap();
+    assert!(Clip::read(&path).is_ok());
+}
+
+#[test]
+fn a_clip_that_dissolves_does_not_fade_as_well() {
+    let sound = flat(0.5, 4.0);
+    let mut p = film(&[(sound.clone(), 0, 50)]);
+    let t = &mut p.film_mut().audio[0];
+    t.strips.push(Arc::new(Strip { dissolve: 12, ..Strip::new(Source::Sound(sound), 50, 50) }));
+    let all = |p: &Project| render(&mix(p), 0.0, 4.0);
+    let want = all(&p);
+    for (i, side) in [(0, 1), (1, 0)] {
+        let id = p.film().audio[0].strips[i].id;
+        p.film_mut().strip_mut(id).unwrap().fade[side] = 10;
+    }
+    assert!(all(&p) == want);
+    // One that is longer than its clip is as it will be after it was saved.
+    let level = |fade: u32| {
+        let mut p = film(&[(flat(0.5, 4.0), 0, 20)]);
+        let id = p.film().audio[0].strips[0].id;
+        p.film_mut().strip_mut(id).unwrap().fade = [0, fade];
+        at(&p, 0.2)
+    };
+    assert_eq!(level(20), level(48));
+}
+
+#[test]
+fn a_moment_sounds_like_it_does_in_the_film() {
+    let mut p = film(&[(tone(300.0, 0.3, 4.0), 0, 40), (tone(500.0, 0.3, 4.0), 20, 60), (tone(90.0, 0.2, 4.0), 90, 9)]);
+    let c = p.film_mut();
+    c.audio[0].strips.push(Arc::new(Strip { dissolve: 10, ..Strip::new(Source::Sound(flat(0.2, 4.0)), 40, 40) }));
+    let id = c.audio[1].strips[0].id;
+    c.strip_mut(id).unwrap().fade = [10, 30];
+    c.audio[1].sound.pan = 0.3;
+    let whole = render(&mix(&p), 0.0, 4.0);
+    for from in [0.0, 0.44, 1.5, 1.56, 2.9, 3.6] {
+        let part = Mix::film_during(&p, &p.film(), from..from + 0.1);
+        assert!(part.parts.len() <= 3 && part.parts.iter().flat_map(|p| &p.curves).all(|c| c.points.len() < 8));
+        let i = (from * 48_000.0).round() as usize;
+        let near = |(a, b): (&Frame, &Frame)| (0..2).all(|c| (a[c] - b[c]).abs() < 1e-5);
+        assert!(render(&part, from, 0.1).iter().zip(&whole[i..]).all(near), "{from}");
+    }
+}
+
+#[test]
+fn what_runs_as_it_was_recorded_keeps_its_treble() {
+    let m = mix(&film(&[(tone(15_000.0, 0.5, 2.0), 0, 50)]));
+    m.prepare();
+    // Whenever it begins between two samples, and at every rate of the film.
+    for off in [0.0, 0.25, 0.5, 0.9] {
+        for step in [1.0, -1.0] {
+            let mut out = vec![[0.0; 2]; 4800];
+            Engine::new(m.clone()).render(0.5 + off / 48_000.0, step / 48_000.0, 48_000, None, &mut out);
+            assert!((power(&out) - db(0.5 / std::f32::consts::SQRT_2)).abs() < 0.05, "{off}: {}", power(&out));
+        }
+    }
 }

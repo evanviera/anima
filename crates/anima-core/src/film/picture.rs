@@ -51,27 +51,24 @@ enum Row<'a> {
 }
 
 impl Strip {
-    /// How much is left of it because it is fading in or out.
-    fn faded(&self, n: i64) -> f32 {
+    /// How much is left of it because it is fading in or out for this long.
+    fn faded(&self, n: i64, fade: [u32; 2]) -> f32 {
         let part = |left: i64, len: u32| if left < len as i64 { (left + 1) as f32 / (len + 1) as f32 } else { 1.0 };
         if n < 0 || n >= self.len as i64 {
             return 1.0;
         }
-        part(n, self.fade[0]) * part(self.len as i64 - 1 - n, self.fade[1])
+        part(n, fade[0]) * part(self.len as i64 - 1 - n, fade[1])
     }
 }
 
 fn rows(cut: &Cut, frame: u32) -> Vec<Row<'_>> {
-    let shown = |strip: &'_ Arc<Strip>| {
-        let n = frame as i64 - strip.start as i64;
-        let alpha = strip.opacity.at(n as i32).clamp(0.0, 1.0) * strip.faded(n);
-        (strip.on && alpha > 0.0).then_some((n, alpha))
-    };
     let mut out = Vec::new();
     for t in cut.active(true) {
         let shown = |i: usize| {
             let strip = &t.strips[i];
-            shown(strip).map(|(n, alpha)| Shown { strip, n, alpha })
+            let n = frame as i64 - strip.start as i64;
+            let alpha = strip.opacity.at(n as i32).clamp(0.0, 1.0) * strip.faded(n, t.fades(i));
+            (strip.on && alpha > 0.0).then_some(Shown { strip, n, alpha })
         };
         let i = t.strips.partition_point(|s| s.end() <= frame);
         let two = [i, i + 1].into_iter().filter(|i| *i < t.strips.len()).find_map(|i| {

@@ -4,18 +4,19 @@
 //! going back and forth, a small copy is made in a folder for temporary things,
 //! one picture per frame of the film. Exports read the movie itself.
 
+use crate::big::Growing;
 use crate::comp::Decoded;
 use crate::export::{self, program};
 use crate::image::Px;
 use crate::sound::{self, Audio, Clip};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 /// File name endings of movies.
 pub const EXTENSIONS: [&str; 9] = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "mxf"];
@@ -38,10 +39,17 @@ pub struct Movie {
     pub unsaid: bool,
     pub sound: Option<Arc<Clip>>,
     small: Mutex<Option<Arc<Small>>>,
-    /// Two, as a dissolve may lead from one part of it to another. The one
-    /// used last is the last.
+    /// More than one, as a dissolve may lead from one part of it to another.
+    /// The one used last is the last.
     full: Arc<Mutex<Vec<Reader>>>,
 }
+
+/// Counts the pictures in full size that were asked for, to see which movies
+/// are still in use.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+/// After so many others, a reader is not needed for the same frame any more, not
+/// even if several frames are made at the same time.
+const IDLE: u64 = 200;
 
 impl std::fmt::Debug for Movie {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,15 +57,39 @@ impl std::fmt::Debug for Movie {
     }
 }
 
-/// The small copy for one frame rate.
+/// Tells somebody that there is something new to show.
+type Changed = Box<dyn Fn() + Send>;
+
+/// The small copy for one frame rate. The same movie in many scenes has only one.
 pub struct Small {
     dir: PathBuf,
     fps: f32,
     png: bool,
+    /// When it was last looked for in vain. The one that is on the screen is
+    /// made first.
+    wanted: AtomicU64,
+    watch: Mutex<Vec<Changed>>,
     /// Pictures that are there, and how many there will be.
     ready: AtomicU32,
     total: AtomicU32,
     state: AtomicU32,
+}
+
+/// Those that are being made or used, by folder.
+static COPIES: LazyLock<Mutex<HashMap<PathBuf, Weak<Small>>>> = LazyLock::new(Default::default);
+
+/// Those that wait until they are made. There are never more than two at work,
+/// as each of them uses all processors.
+#[derive(Default)]
+struct Queue {
+    working: usize,
+    waiting: Vec<Arc<Small>>,
+}
+
+static QUEUE: LazyLock<(Mutex<Queue>, Condvar)> = LazyLock::new(Default::default);
+
+fn queue() -> MutexGuard<'static, Queue> {
+    QUEUE.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 const WORKING: u32 = 0;
@@ -142,20 +174,39 @@ impl Movie {
         let time = meta.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
         (&self.path, meta.as_ref().map(|m| m.len()), time, fps.to_bits(), SMALL).hash(&mut h);
         let dir = cache.join(format!("{:016x}", h.finish()));
+        let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+        let there = copies.get(&dir).and_then(Weak::upgrade);
+        // One that did not work gets another try.
+        if let Some(small) = there.filter(|s| s.state.load(Ordering::Acquire) != FAILED) {
+            // Looked at together with the list, or nobody would hear that it is done.
+            let mut watch = small.watch.lock().unwrap_or_else(PoisonError::into_inner);
+            if small.state.load(Ordering::Acquire) == WORKING {
+                watch.push(Box::new(changed));
+            }
+            drop(watch);
+            *slot = Some(small);
+            return;
+        }
         let small = Arc::new(Small {
-            dir,
+            dir: dir.clone(),
             fps,
             png: self.alpha,
+            wanted: AtomicU64::new(0),
+            watch: Mutex::new(vec![Box::new(changed)]),
             ready: AtomicU32::new(0),
             total: AtomicU32::new(self.frames(fps)),
             state: AtomicU32::new(WORKING),
         });
+        copies.retain(|_, s| s.strong_count() > 0);
+        copies.insert(dir, Arc::downgrade(&small));
         *slot = Some(small.clone());
-        let (path, filter, of) = (self.path.clone(), self.filter(fps), Arc::downgrade(self));
+        let (path, filter) = (self.path.clone(), self.filter(fps));
         std::thread::spawn(move || {
-            let ok = small.make(&path, &filter, &of, &changed);
+            let ok = small.found() || small.wait() && small.make(&path, &filter);
             small.state.store(if ok { DONE } else { FAILED }, Ordering::Release);
-            changed();
+            small.tell();
+            // Nobody waits for more.
+            small.watch.lock().unwrap_or_else(PoisonError::into_inner).clear();
         });
     }
 
@@ -178,7 +229,13 @@ impl Movie {
 
     /// Whether [`Movie::small`] has this frame, or will never have it.
     pub fn is_ready(&self, frame: u32) -> bool {
-        self.small.lock().unwrap().as_ref().is_some_and(|s| s.last(frame).is_some())
+        let slot = self.small.lock().unwrap();
+        let ready = slot.as_ref().is_some_and(|s| s.last(frame).is_some());
+        if let Some(s) = slot.as_ref().filter(|_| !ready) {
+            static NOW: AtomicU64 = AtomicU64::new(1);
+            s.wanted.store(NOW.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        }
+        ready
     }
 
     /// A frame of the small copy.
@@ -197,35 +254,63 @@ impl Movie {
         let small =
             self.small.lock().unwrap().clone().filter(|s| s.fps == fps && s.state.load(Ordering::Acquire) == DONE);
         let frame = small.and_then(|s| s.last(frame)).unwrap_or(frame);
+        let now = ASKED.fetch_add(1, Ordering::Relaxed);
         let mut open = self.full.lock().unwrap();
         let usable = |r: &Reader| r.fps == fps && (r.has(frame) || (r.next..r.next + 60).contains(&frame));
-        let mut reader = match open.iter().position(usable) {
-            Some(i) => open.remove(i),
-            None => {
-                if open.len() > 1 {
-                    open.remove(0);
-                }
-                // Going backwards, the ones before it come next.
-                let new = Reader::start(self, frame.saturating_sub(12), fps).ok()?;
-                self.opened();
-                new
+        let at = open.iter().position(usable);
+        self.used(now, at.is_none());
+        if let Some(i) = at {
+            let mut reader = open.remove(i);
+            reader.used = now;
+            let found = reader.get(frame);
+            open.push(reader);
+            return found;
+        }
+        while open.len() > 1 && (open.len() >= 4 || now.saturating_sub(open[0].used) > IDLE) {
+            open.remove(0);
+        }
+        if !self.path.is_file() {
+            return None;
+        }
+        // Going backwards, the ones before it come next.
+        let mut back = 12;
+        loop {
+            let from = frame.saturating_sub(back);
+            let mut reader = Reader::start(self, from, fps).ok()?;
+            reader.used = now;
+            let found = reader.get(frame);
+            if found.is_some() || from == 0 {
+                open.push(reader);
+                return found;
             }
-        };
-        let found = reader.get(frame);
-        open.push(reader);
-        found
+            // The pictures end before that, and the last one stays.
+            back = back.saturating_mul(8);
+        }
     }
 
-    /// Each of them runs a program and keeps many pictures, so there are only
-    /// a few at a time: the one that was opened first goes.
-    fn opened(&self) {
-        const MOST: usize = 4;
-        static OPEN: Mutex<Vec<Weak<Mutex<Vec<Reader>>>>> = Mutex::new(Vec::new());
-        let mut open = OPEN.lock().unwrap();
-        open.retain(|o| o.strong_count() > 0 && !std::ptr::eq(o.as_ptr(), Arc::as_ptr(&self.full)));
-        open.push(Arc::downgrade(&self.full));
-        while open.len() > MOST {
-            let Some(old) = open.remove(0).upgrade() else { continue };
+    /// Each reader runs a program and keeps many pictures, so there are only a few
+    /// at a time, unless more of them are seen at once: the one that was used
+    /// first goes.
+    fn used(&self, now: u64, opens: bool) {
+        const USUAL: usize = 4;
+        const MOST: usize = 12;
+        type Open = (Weak<Mutex<Vec<Reader>>>, u64);
+        static OPEN: Mutex<Vec<Open>> = Mutex::new(Vec::new());
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let ours = |o: &Open| std::ptr::eq(o.0.as_ptr(), Arc::as_ptr(&self.full));
+        match open.iter().position(ours) {
+            Some(i) => {
+                let o = open.remove(i);
+                open.push((o.0, now));
+            }
+            None => open.push((Arc::downgrade(&self.full), now)),
+        }
+        if !opens {
+            return;
+        }
+        open.retain(|o| o.0.strong_count() > 0);
+        while open.len() > MOST || open.len() > USUAL && now.saturating_sub(open[0].1) > IDLE {
+            let Some(old) = open.remove(0).0.upgrade() else { continue };
             // Whoever reads from it right now may go on.
             let closed = old.try_lock().map(|mut o| std::mem::take(&mut *o));
             drop(closed);
@@ -249,12 +334,41 @@ pub fn sound(path: &Path) -> Result<Audio, String> {
     cmd.args(["-loglevel", "error", "-i"]).arg(path).args(["-map", "0:a:0", "-ac", "2"]);
     // Starts with the picture, even if the sound begins later.
     cmd.args(["-af", "aresample=48000:async=1:first_pts=0", "-t", &(sound::MAX_FRAMES / RATE).to_string()]);
-    let out = cmd.args(["-f", "s16le", "-"]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    cmd.args(["-f", "s16le", "-"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = Running(cmd.spawn().map_err(|e| e.to_string())?);
+    let (mut out, mut said) = (child.0.stdout.take().ok_or("no output")?, child.0.stderr.take().ok_or("no output")?);
+    // Read at the same time, or it would wait until somebody does.
+    let said = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = said.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).trim().to_owned()
+    });
+    // It may be hours, so it goes to its file bit by bit.
+    let mut all = Growing::default();
+    let mut part = vec![[0i16; 2]; 1 << 16];
+    loop {
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut part);
+        let mut n = 0;
+        while n < bytes.len() {
+            match out.read(&mut bytes[n..]) {
+                Ok(0) => break,
+                Ok(more) => n += more,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        part[..n / 4].as_flattened_mut().iter_mut().for_each(|v| *v = i16::from_le(*v));
+        all.add(&part[..n / 4]);
+        if n < part.len() * 4 {
+            break;
+        }
     }
-    let v = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]);
-    Ok(Audio::new(RATE as u32, out.stdout.chunks_exact(4).map(|b| [v(b), v(&b[2..])]).collect()))
+    let done = child.0.wait().map_err(|e| e.to_string())?;
+    let said = said.join().unwrap_or_default();
+    if !done.success() || all.len() == 0 {
+        return Err(format!("ffmpeg: {said}"));
+    }
+    Ok(Audio::of(RATE as u32, all.end()))
 }
 
 /// Makes pixels square, which they are not in all movies.
@@ -278,16 +392,66 @@ impl Small {
         }
     }
 
-    fn make(&self, path: &Path, filter: &str, of: &Weak<Movie>, changed: &dyn Fn()) -> bool {
-        let mark = self.dir.join("done");
-        if let Some(n) = std::fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
-            if n > 0 && self.file(n - 1).is_file() {
-                // So that it counts as used.
-                let _ = std::fs::write(&mark, n.to_string());
-                self.ready.store(n, Ordering::Release);
-                return true;
+    fn tell(&self) {
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|changed| changed());
+    }
+
+    fn mark(&self) -> PathBuf {
+        self.dir.join("done")
+    }
+
+    /// Whether it was made some time ago.
+    fn found(&self) -> bool {
+        let mark = self.mark();
+        let n = std::fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse::<u32>().ok());
+        let Some(n) = n.filter(|n| *n > 0 && self.file(n - 1).is_file()) else { return false };
+        // So that it counts as used.
+        let _ = std::fs::write(&mark, n.to_string());
+        self.ready.store(n, Ordering::Release);
+        true
+    }
+
+    /// Whether no movie needs it any more. Then nobody gets it from now on.
+    fn is_left(self: &Arc<Self>, others: usize) -> bool {
+        let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = Arc::strong_count(self) <= 1 + others;
+        if left && copies.get(&self.dir).is_some_and(|c| std::ptr::eq(c.as_ptr(), Arc::as_ptr(self))) {
+            copies.remove(&self.dir);
+        }
+        left
+    }
+
+    /// Waits until it can be made. Returns false if nobody needs it any more.
+    fn wait(self: &Arc<Self>) -> bool {
+        let mut q = queue();
+        q.waiting.push(self.clone());
+        loop {
+            // One more of it is in the list.
+            let left = self.is_left(1);
+            let wanted = |s: &Small| s.wanted.load(Ordering::Relaxed);
+            let first = q.waiting.iter().rev().max_by_key(|s| wanted(s)).is_some_and(|s| Arc::ptr_eq(s, self));
+            if left || first && q.working < 2 {
+                q.waiting.retain(|s| !Arc::ptr_eq(s, self));
+                q.working += !left as usize;
+                QUEUE.1.notify_all();
+                return !left;
+            }
+            // What is wanted may change at any time.
+            let time = std::time::Duration::from_millis(500);
+            q = QUEUE.1.wait_timeout(q, time).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Makes it, when it is its turn.
+    fn make(self: &Arc<Self>, path: &Path, filter: &str) -> bool {
+        struct Turn;
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                queue().working -= 1;
+                QUEUE.1.notify_all();
             }
         }
+        let _turn = Turn;
         if !path.is_file() || std::fs::create_dir_all(&self.dir).is_err() {
             return false;
         }
@@ -307,14 +471,14 @@ impl Small {
         let out = BufReader::new(child.0.stdout.take().expect("it is piped"));
         let mut n = 0u32;
         for line in out.lines().map_while(Result::ok) {
-            if of.strong_count() == 0 {
+            if self.is_left(0) {
                 return false;
             }
             if let Some(v) = line.strip_prefix("frame=").and_then(|v| v.trim().parse::<u32>().ok()) {
                 n = v;
                 // The last one may be half written.
                 self.ready.store(n.saturating_sub(1), Ordering::Release);
-                changed();
+                self.tell();
             }
         }
         // A damaged end does not spoil the rest.
@@ -323,7 +487,7 @@ impl Small {
             n -= 1;
         }
         self.ready.store(n, Ordering::Release);
-        n > 0 && std::fs::write(mark, n.to_string()).is_ok()
+        n > 0 && std::fs::write(self.mark(), n.to_string()).is_ok()
     }
 }
 
@@ -364,6 +528,8 @@ struct Reader {
     recent: VecDeque<(u32, Arc<Decoded>)>,
     keep: usize,
     ended: bool,
+    /// When it was used last, see [`ASKED`].
+    used: u64,
 }
 
 impl Reader {
@@ -382,9 +548,9 @@ impl Reader {
         let mut child = Running(cmd.spawn().map_err(|e| e.to_string())?);
         let out = BufReader::with_capacity(1 << 20, child.0.stdout.take().ok_or("no output")?);
         let bytes = m.width as usize * m.height as usize * 4;
-        let keep = ((512usize << 20) / bytes.max(1)).clamp(14, 48);
+        let keep = ((256usize << 20) / bytes.max(1)).clamp(14, 48);
         let size = (m.width, m.height);
-        Ok(Reader { _child: child, out, size, fps, next: first, recent: VecDeque::new(), keep, ended: false })
+        Ok(Reader { _child: child, out, size, fps, next: first, recent: VecDeque::new(), keep, ended: false, used: 0 })
     }
 
     fn has(&self, frame: u32) -> bool {
@@ -518,11 +684,50 @@ mod tests {
             }
             assert!(again.is_ready(47));
         }
+        // The same file in several scenes is made only once, and is shown in all of
+        // them. One that nobody needs any more is given up.
+        let path = dir.join("24.mp4");
+        let open = || Arc::new(Movie::new("m".into(), path.clone(), (64, 36), 24.0, 2.0));
+        let (all, told) = ([open(), open(), open()], Arc::new(AtomicU32::new(0)));
+        for m in &all {
+            let told = told.clone();
+            m.prepare(20.0, &dir.join("cache"), move || _ = told.fetch_add(1, Ordering::Relaxed));
+        }
+        drop({
+            let m = open();
+            m.prepare(21.0, &dir.join("cache"), || {});
+            m
+        });
+        let copy = |m: &Movie| Arc::as_ptr(m.small.lock().unwrap().as_ref().unwrap());
+        assert!(all.iter().all(|m| copy(m) == copy(&all[0])));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let busy = || {
+            let q = queue();
+            q.working > 0 || !q.waiting.is_empty()
+        };
+        while (busy() || all[2].progress() != Progress::Done) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(all.iter().all(|m| m.progress() == Progress::Done && m.is_ready(39)) && !busy());
+        assert!(told.load(Ordering::Relaxed) >= 3);
+        // Without a small copy it is not known where the pictures end.
+        let long = Movie::new("m".into(), path.clone(), (64, 36), 24.0, 400.0);
+        assert!(long.full(9000, 24.0).is_some_and(|d| d.2[64 * 18 + 32][1] > 200));
+        // Many places at once: each of them is read on, not opened again.
+        let many: Vec<Movie> = (0..6).map(|i| Movie::new(i.to_string(), path.clone(), (64, 36), 24.0, 2.0)).collect();
+        let started = |m: &Movie| m.full.lock().unwrap().iter().map(|r| r._child.0.id()).collect::<Vec<_>>();
+        many.iter().for_each(|m| assert!(m.full(0, 24.0).is_some()));
+        let first: Vec<_> = many.iter().map(started).collect();
+        (1..30).for_each(|f| many.iter().for_each(|m| assert!(m.full(f, 24.0).is_some())));
+        assert_eq!(many.iter().map(started).collect::<Vec<_>>(), first);
+
         assert!(Movie::open(Path::new("/nowhere.mp4")).is_err());
         std::fs::write(dir.join("bad.mp4"), b"not a movie").unwrap();
         assert!(Movie::open(&dir.join("bad.mp4")).is_err());
         tidy(&dir.join("cache"));
-        assert_eq!(std::fs::read_dir(dir.join("cache")).unwrap().count(), 3, "all of them are new");
+        let copies = std::fs::read_dir(dir.join("cache")).unwrap().flatten();
+        let whole = copies.filter(|c| c.path().join("done").is_file()).count();
+        assert_eq!(whole, 4, "all of them are new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

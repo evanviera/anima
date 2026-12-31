@@ -15,7 +15,7 @@ use anima_core::keyed::{Ease, Key};
 use anima_core::Project;
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke};
 use egui::{StrokeKind, Ui};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// This close things snap together, in points.
@@ -55,9 +55,11 @@ enum What {
         ids: Vec<u64>,
     },
     Slip {
+        id: u64,
         ids: Vec<u64>,
     },
     Slide {
+        id: u64,
         ids: Vec<u64>,
     },
     Fade {
@@ -89,6 +91,9 @@ pub struct Live {
     /// The frame that was pressed on.
     start: f64,
     before: Arc<Cut>,
+    /// What there is again after Escape, with what was selected.
+    back: Arc<Cut>,
+    selected: Vec<u64>,
     pub moved: bool,
     /// The film has been changed.
     applied: bool,
@@ -99,6 +104,13 @@ pub struct Live {
 }
 
 impl Live {
+    /// The film was changed by something else after the button went down.
+    pub fn begin_with(&mut self, before: &Arc<Cut>, now: &Arc<Cut>) {
+        if !self.applied && Arc::ptr_eq(&self.before, before) {
+            (self.before, self.back) = (now.clone(), now.clone());
+        }
+    }
+
     /// The frames before and after what is being trimmed.
     pub fn sides(&self, cut: &Cut) -> Option<(Option<u32>, Option<u32>)> {
         let of = |id: u64| {
@@ -113,12 +125,12 @@ impl Live {
                 let at = if *edge == Edge::Start { s.start } else { s.end() };
                 Some((shows(t, at.checked_sub(1)), shows(t, Some(at))))
             }
-            What::Slip { ids } => {
+            What::Slip { ids, .. } => {
                 let (t, i) = ids.iter().find_map(|id| of(*id))?;
                 let s = &t.strips[i];
                 Some((Some(s.start), Some(s.end() - 1)))
             }
-            What::Slide { ids } => {
+            What::Slide { ids, .. } => {
                 let (t, i) = ids.iter().find_map(|id| of(*id))?;
                 let s = &t.strips[i];
                 Some((shows(t, s.start.checked_sub(1)), shows(t, Some(s.end()))))
@@ -130,20 +142,28 @@ impl Live {
 
 /// Does something to these strips alone, even if others are linked to them.
 pub fn only<R>(cut: &mut Cut, ids: &[u64], f: impl FnOnce(&mut Cut) -> R) -> R {
-    let whole = |c: &Cut, id: u64| c.linked(&[id]).iter().all(|l| ids.contains(l));
-    let apart: Vec<(u64, u64)> =
-        ids.iter().filter(|id| !whole(cut, **id)).filter_map(|id| Some((*id, cut.strip(*id)?.link?))).collect();
+    let ids: HashSet<u64> = ids.iter().copied().collect();
+    let links = |own: bool| -> HashSet<u64> {
+        let some = cut.strips().filter(|(_, s)| ids.contains(&s.id) == own);
+        some.filter_map(|(_, s)| s.link).collect()
+    };
     // Two of three may still belong together: they get a number of their own.
-    let mut own: HashMap<u64, u64> = HashMap::new();
-    for (id, link) in &apart {
-        let new = *own.entry(*link).or_insert_with(new_id);
-        cut.strip_mut(*id).expect("it is there").link = Some(new);
-    }
+    let (mine, rest) = (links(true), links(false));
+    let new: HashMap<u64, u64> = mine.intersection(&rest).map(|l| (*l, new_id())).collect();
+    let old: HashMap<u64, u64> = new.iter().map(|(old, new)| (*new, *old)).collect();
+    let swap = |cut: &mut Cut, to: &HashMap<u64, u64>, which: &dyn Fn(&Strip) -> bool| {
+        if to.is_empty() {
+            return;
+        }
+        for s in cut.video.iter_mut().chain(&mut cut.audio).flat_map(|t| &mut t.strips) {
+            if let Some(l) = s.link.and_then(|l| to.get(&l)).filter(|_| which(s)) {
+                Arc::make_mut(s).link = Some(*l);
+            }
+        }
+    };
+    swap(cut, &new, &|s| ids.contains(&s.id));
     let r = f(cut);
-    for (old, new) in own {
-        let ids: Vec<u64> = cut.strips().filter(|(_, s)| s.link == Some(new)).map(|(_, s)| s.id).collect();
-        ids.into_iter().for_each(|id| cut.strip_mut(id).expect("it is there").link = Some(old));
-    }
+    swap(cut, &old, &|_| true);
     r
 }
 
@@ -231,7 +251,8 @@ impl App {
         if alone || !self.prefs.film.linked {
             vec![id]
         } else if self.film.selected.contains(&id) {
-            all.into_iter().filter(|i| self.film.selected.contains(i)).collect()
+            let picked: HashSet<u64> = self.film.selected.iter().copied().collect();
+            all.into_iter().filter(|i| picked.contains(i)).collect()
         } else {
             all
         }
@@ -246,6 +267,7 @@ impl App {
         let mut to = vec![0, self.film.frame];
         to.extend(cut.markers.iter().map(|m| m.frame));
         to.extend(cut.marks.iter().flat_map(|(a, b)| [*a, b + 1]));
+        let skip: HashSet<u64> = skip.iter().copied().collect();
         let still = cut.strips().filter(|(_, s)| !skip.contains(&s.id));
         to.extend(still.flat_map(|(_, s)| [s.start, s.end()]));
         let near = |t: &u32| frames.iter().map(|f| *t as i64 - *f as i64 - by).min_by_key(|d| d.abs());
@@ -272,19 +294,36 @@ impl App {
 
     /// Everything is as it was before the drag.
     pub fn drop_drag(&mut self) -> bool {
+        if self.film.bin.carried.take().is_some() {
+            return true;
+        }
+        if let Some(back) = self.film.view.ruler.take() {
+            let key = self.film.view.drag_key();
+            if self.history.is_open(key) {
+                self.edit_cut("", key, |_, c| *c = (*back).clone());
+                self.history.discard_last();
+            }
+            return true;
+        }
         let Some(live) = self.film.view.live.take() else { return false };
         if live.applied {
             let key = self.film.view.drag_key();
-            let before = live.before.clone();
-            self.edit_cut("", key, |_, c| *c = (*before).clone());
+            let back = live.back.clone();
+            self.edit_cut("", key, |_, c| *c = (*back).clone());
             self.history.discard_last();
+        }
+        // Copies are gone again.
+        if let What::Move { copies, .. } = &live.what {
+            if !copies.is_empty() {
+                self.film.selected = live.selected;
+            }
         }
         true
     }
 
     pub(super) fn end_drag(&mut self) -> Option<Live> {
         let live = self.film.view.live.take()?;
-        if live.applied && *live.before == *self.cut() {
+        if live.applied && *live.back == *self.cut() {
             self.history.discard_last();
         }
         self.film.view.drags += 1;
@@ -302,7 +341,7 @@ fn press(app: &mut App, g: &Grid, pos: Pos2, keys: Modifiers) {
     let start = g.frame(pos.x);
     let place = |id: u64| cut.find(id).map(|f| f.0);
     let free = |id: u64| cut.is_free(id);
-    let mut what = What::Click;
+    let (mut what, mut applied) = (What::Click, false);
     match (tool, on) {
         (Tool::Hand, _) => what = What::Pan { scroll: g.scroll },
         (Tool::Zoom, _) => what = What::Zoom,
@@ -318,8 +357,7 @@ fn press(app: &mut App, g: &Grid, pos: Pos2, keys: Modifiers) {
             let from = |(at, s): &(Place, &Arc<Strip>)| {
                 s.end() as f64 > start && !cut.track(*at).locked && (!keys.shift || row.is_some_and(|r| r.at == *at))
             };
-            app.film.selected = cut.strips().filter(from).map(|(_, s)| s.id).collect();
-            (app.film.edge, app.film.gap, app.film.joint) = (None, None, None);
+            app.film.select(cut.strips().filter(from).map(|(_, s)| s.id).collect());
             if let (Some(row), false) = (row, app.film.selected.is_empty()) {
                 what = What::Move { ids: app.film.selected.clone(), at: row.at, copies: Vec::new() };
             }
@@ -329,11 +367,11 @@ fn press(app: &mut App, g: &Grid, pos: Pos2, keys: Modifiers) {
                 app.select_strip(id, keys.alt);
             }
             let ids = app.mates(&cut, id, keys.alt);
-            what = if tool == Tool::Slip { What::Slip { ids } } else { What::Slide { ids } };
+            what = if tool == Tool::Slip { What::Slip { id, ids } } else { What::Slide { id, ids } };
         }
         (_, Hit::Joint(id)) => {
-            app.film.selected.clear();
-            (app.film.edge, app.film.gap, app.film.joint) = (None, None, Some(id));
+            app.film.select(Vec::new());
+            app.film.joint = Some(id);
             if free(id) {
                 what = What::Joint { id };
             }
@@ -354,9 +392,13 @@ fn press(app: &mut App, g: &Grid, pos: Pos2, keys: Modifiers) {
             let mut key = key;
             if key.is_none() && keys.command {
                 let n = (start - cut.strip(id).map_or(0, |s| s.start) as f64) as i32;
-                app.edit_strip("Volume key", 0, id, |s| {
-                    let v = s.volume.at(n);
-                    s.volume.add_key(n, v);
+                // One step with what is dragged from here on.
+                let step = app.film.view.drag_key();
+                applied = app.try_cut("Volume key", step, |_, c| {
+                    if let Some(s) = c.free_mut(id) {
+                        let v = s.volume.at(n);
+                        s.volume.add_key(n, v);
+                    }
                 });
                 key = Some(n);
             }
@@ -382,16 +424,17 @@ fn press(app: &mut App, g: &Grid, pos: Pos2, keys: Modifiers) {
         }
         (Tool::Select | Tool::Ripple | Tool::Roll | Tool::Stretch, Hit::Gap(..) | Hit::Nothing) => {
             let base = if keys.shift { app.film.selected.clone() } else { Vec::new() };
-            app.film.selected = base.clone();
-            (app.film.edge, app.film.gap, app.film.joint) = (None, None, None);
+            app.film.select(base.clone());
             what = What::Marquee { base };
         }
         _ => {}
     }
     let before = app.cut();
     let (say, line) = (String::new(), None);
-    let (moved, applied) = (false, false);
-    app.film.view.live = Some(Live { what, hit: on, from: pos, at: pos, start, before, moved, applied, say, line });
+    let (selected, moved) = (app.film.selected.clone(), false);
+    let (hit, from, at) = (on, pos, pos);
+    app.film.view.live =
+        Some(Live { what, hit, from, at, start, before, back: cut, selected, moved, applied, say, line });
 }
 
 /// More or fewer frames, the way it is written next to the pointer.
@@ -412,6 +455,8 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
     app.film.view.live = Some(live);
     let (mut say, mut line) = (String::new(), None);
     let trim = app.trim_kind(keys.command);
+    // Alt, pressed on the way, leaves out the clips that are linked to it.
+    let those = |id: u64, ids: &[u64]| if keys.alt { vec![id] } else { ids.to_vec() };
     match &mut what {
         What::Click => {}
         What::Pan { scroll } => app.film.view.scroll.x = (*scroll - (pos.x - from.x)).max(0.0),
@@ -428,9 +473,9 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
             app.film.selected = list;
         }
         What::Move { ids, at, copies } => {
-            let list: Vec<&Arc<Strip>> = ids.iter().filter_map(|id| before.strip(*id)).collect();
-            let ends = [list.iter().map(|s| s.start).min(), list.iter().map(|s| s.end()).max()];
-            let ends: Vec<u32> = ends.into_iter().flatten().collect();
+            let of = |s: &Strip| (s.start, s.end());
+            let ends = before.picked(ids).map(|(_, s)| of(s)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+            let ends: Vec<u32> = ends.map_or(Vec::new(), |e| vec![e.0, e.1]);
             let copy = keys.alt && app.film.tool == Tool::Select;
             let skip: &[u64] = if copy { &[] } else { ids };
             let (by, l) = app.snapped(g, &before, skip, &ends, by);
@@ -442,25 +487,18 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
             if copy {
                 if copies.is_empty() {
                     let mut links: HashMap<u64, u64> = HashMap::new();
-                    let of = |id: &u64| {
-                        let (at, i) = before.find(*id)?;
-                        let s = &before.track(at).strips[i];
+                    let of = |(at, s): (Place, &Arc<Strip>)| {
                         let link = s.link.map(|l| *links.entry(l).or_insert_with(new_id));
-                        Some((at, Strip { id: new_id(), link, ..(**s).clone() }))
+                        (at, Strip { id: new_id(), link, ..(**s).clone() })
                     };
-                    *copies = ids.iter().filter_map(of).collect();
+                    *copies = before.picked(ids).map(of).collect();
                 }
                 say += "  copy";
-                let list: Vec<(Place, Strip)> = copies
-                    .iter()
-                    .map(|(at, s)| {
-                        let step = if at.video { tracks.0 } else { tracks.1 };
-                        let to = Place { track: (at.track as i32 + step).max(0) as usize, ..*at };
-                        (to, Strip { start: (s.start as i64 + by) as u32, ..s.clone() })
-                    })
-                    .collect();
-                app.film.selected = list.iter().map(|(_, s)| s.id).collect();
-                app.redo_drag("Copy clips", |_, c| c.place(list, keys.command));
+                let list = copies.clone();
+                app.redo_drag("Copy clips", |_, c| c.put_copies(list, by, tracks, keys.command));
+                // Those of a locked track are not there.
+                let made: HashSet<u64> = app.cut().strips().map(|(_, s)| s.id).collect();
+                app.film.selected = copies.iter().map(|(_, s)| s.id).filter(|id| made.contains(id)).collect();
             } else {
                 app.film.selected.clone_from(ids);
                 if keys.command {
@@ -472,6 +510,7 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
         What::Trim { id, edge, ids } => {
             let Some(s) = before.strip(*id) else { return };
             let at = if *edge == Edge::Start { s.start } else { s.end() };
+            let ids = &those(*id, ids)[..];
             let (by, l) = app.snapped(g, &before, ids, &[at], by);
             let mut done = 0;
             app.redo_drag("Trim", |p, c| done = only(c, ids, |c| c.trim(p, *id, *edge, by, trim)));
@@ -483,13 +522,15 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
         What::Stretch { id, edge, ids } => {
             let Some(s) = before.strip(*id) else { return };
             let at = if *edge == Edge::Start { s.start } else { s.end() };
+            let ids = &those(*id, ids)[..];
             let (by, l) = app.snapped(g, &before, ids, &[at], by);
             line = l;
             app.redo_drag("Stretch", |_, c| _ = only(c, ids, |c| c.stretch(*id, *edge, by)));
             say = app.cut().strip(*id).map_or(String::new(), |s| format!("{:.0} %", s.speed.abs() * 100.0));
         }
-        What::Slip { ids } => {
+        What::Slip { id, ids } => {
             let mut done = 0;
+            let ids = &those(*id, ids)[..];
             app.redo_drag("Slip", |p, c| done = only(c, ids, |c| c.slip(p, ids, by)));
             say = match (done, by.signum()) {
                 (0, 1) => "There is nothing before this".into(),
@@ -497,8 +538,9 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
                 _ => signed(done, fps),
             };
         }
-        What::Slide { ids } => {
+        What::Slide { id, ids } => {
             let mut done = 0;
+            let ids = &those(*id, ids)[..];
             app.redo_drag("Slide", |p, c| done = only(c, ids, |c| c.slide(p, ids, by)));
             say = match done {
                 0 if by != 0 => "The clip next to it has nothing to spare".into(),
@@ -545,7 +587,8 @@ fn moved(app: &mut App, ui: &Ui, g: &Grid, pos: Pos2, keys: Modifiers) {
                     app.redo_drag("Volume", |_, c| {
                         let Some(s) = c.strip_mut(*id) else { return };
                         for k in s.volume.keys().to_vec() {
-                            s.volume.set(k.frame, (k.value + d).clamp(0.0, 2.0));
+                            // One that is louder than the line can show stays so.
+                            s.volume.set(k.frame, (k.value + d).clamp(0.0, k.value.max(2.0)));
                         }
                     });
                 }
@@ -672,7 +715,7 @@ pub fn input(app: &mut App, ui: &mut Ui, g: &Grid) {
         }
     }
 
-    if r.double_clicked() {
+    if r.double_clicked() && !matches!(app.film.tool, Tool::Hand | Tool::Zoom | Tool::Razor) {
         if let Some(p) = r.interact_pointer_pos() {
             if let Hit::Strip(id) = hit(Tool::Slip, g, &app.cut(), p) {
                 open(app, id, g.frame(p.x).max(0.0) as u32);
@@ -691,11 +734,11 @@ pub fn input(app: &mut App, ui: &mut Ui, g: &Grid) {
                 }
             }
             Hit::Joint(id) => {
-                app.film.selected.clear();
+                app.film.select(Vec::new());
                 app.film.joint = Some(id);
             }
             Hit::Gap(at, f) => {
-                app.film.selected.clear();
+                app.film.select(Vec::new());
                 app.film.gap = Some((at, f));
             }
             Hit::Nothing => {}
@@ -717,7 +760,7 @@ fn open(app: &mut App, id: u64, frame: u32) {
     match &s.source {
         Source::Shot(_) if cut.find(id).is_some_and(|f| f.0.video) => app.draw_on(id, Some(frame)),
         Source::Title(_) => {
-            app.film.selected = vec![id];
+            app.film.select(vec![id]);
             app.film.inspector.type_title = true;
         }
         source => app.open_source(source.clone(), s.source_frame(0).max(0) as u32),
@@ -1054,7 +1097,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
             if b.on_hover_text(theme::TAG_NAMES[i]).clicked() {
                 let ids = app.film.selected.clone();
                 app.try_cut("Colour label", 0, |_, c| {
-                    ids.iter().for_each(|id| _ = c.free_mut(*id).map(|s| s.tag = i as u8));
+                    c.change_all(&ids, |s| s.tag = i as u8);
                 });
                 ui.close();
             }

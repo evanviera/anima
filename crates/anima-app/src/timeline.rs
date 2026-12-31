@@ -197,7 +197,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
             commands::icon(app, ui, Cmd::LastFrame, Icon::Last, 24.0);
             let on = app.prefs.loop_playback;
             if theme::icon_button(ui, Icon::Loop, 24.0, on, "Loop playback").clicked() {
-                app.prefs.loop_playback = !on;
+                app.toggle_loop();
             }
             ui.add_space(6.0);
             let mut frame = app.cursor.frame + 1;

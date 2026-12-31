@@ -237,6 +237,19 @@ impl Clock<'_> {
         Clock { time: self.time + samples as f64 * self.step, ..self }
     }
 
+    /// The time that so many samples take up, or all that is played over and over
+    /// if they go round.
+    fn span(self, samples: usize) -> (f64, f64) {
+        let (time, left) = self.within();
+        match self.round {
+            Some(r) if left <= samples => (r.start, r.end),
+            _ => {
+                let end = time + samples as f64 * self.step;
+                (time.min(end), time.max(end))
+            }
+        }
+    }
+
     /// Back into what is played over and over, and how many samples are left
     /// until it starts again.
     fn within(self) -> (f64, usize) {
@@ -265,6 +278,9 @@ impl Part {
         // When it is heard.
         let ends = [0.0, audio.seconds()].map(|s| self.at + (s - self.begin) / self.speed);
         let (start, end) = (ends[0].min(ends[1]).max(self.from), ends[0].max(ends[1]).min(self.to));
+        // What runs as it was recorded is taken sample by sample. In between two
+        // of them some of the treble would be lost.
+        let exact = ((self.speed * clock.step).abs() * audio.rate as f64 - 1.0).abs() < 1e-9;
         let mut any = false;
         let mut done = 0;
         while done < out.len() {
@@ -282,6 +298,14 @@ impl Part {
                 let pos = (self.begin + (now - self.at) * self.speed) * audio.rate as f64;
                 let turn = (much.0 + (done + i) as f32 * much.1).clamp(0.0, 1.0) / 32768.0;
                 let gain = self.curves.iter().fold(turn, |g, c| g * c.at(now));
+                if exact {
+                    // Not quite the middle, which would go once here and once there.
+                    let v = at((pos + 0.5001).floor() as i64);
+                    for c in 0..2 {
+                        out[done + i][c] += v[c] as f32 * gain * self.gain[c];
+                    }
+                    continue;
+                }
                 let base = pos.floor();
                 let (t, i0) = ((pos - base) as f32, base as i64);
                 let near = [at(i0 - 1), at(i0), at(i0 + 1), at(i0 + 2)];
@@ -361,7 +385,8 @@ impl Engine {
     /// Goes on with another mix. What is still there sounds on as it did.
     pub fn change(&mut self, mix: Mix) {
         let keys: HashMap<u64, usize> = mix.nodes.iter().enumerate().map(|(i, n)| (n.key, i)).collect();
-        let was = std::mem::replace(&mut self.mix, mix);
+        let mut was = std::mem::replace(&mut self.mix, mix);
+        let parts = std::mem::take(&mut was.parts);
         let to = |i: usize| keys.get(&was.nodes.get(i)?.key).copied();
         // What was in a channel that is gone fades out where that went.
         let last = |mut i: usize| {
@@ -382,10 +407,10 @@ impl Engine {
         // before it is heard, and only a part of what came.
         let (before, turn) = self.old.take().unwrap_or((Vec::new(), TURN));
         let came = turn as f32 / TURN as f32;
-        let old = before.iter().map(|p| (p, 1.0 - came)).chain(was.parts.iter().map(|p| (p, came)));
+        let old = before.into_iter().map(|p| (p, 1.0 - came)).chain(parts.into_iter().map(|p| (p, came)));
         let old = old.map(|(p, much)| {
             let (node, gain) = last(p.node);
-            Part { node, gain: [0, 1].map(|c| p.gain[c] * gain[c] * much), ..p.clone() }
+            Part { node, gain: [0, 1].map(|c| p.gain[c] * gain[c] * much), ..p }
         });
         self.old = Some((old.filter(|p| p.gain.iter().any(|g| *g > OVER)).collect(), 0));
         let mut past: HashMap<u64, (Past, usize)> =
@@ -501,7 +526,15 @@ impl Engine {
         let mut filled = std::mem::take(&mut self.filled);
         filled.clear();
         filled.resize(mix.nodes.len(), false);
+        // Most clips of a film are not heard just now.
+        let spans: Vec<(f64, f64)> = (0..=mix.plan.ahead.iter().copied().max().unwrap_or(0))
+            .map(|ahead| clock.on(ahead * late).span(n))
+            .collect();
         for (p, much) in parts {
+            let (from, to) = spans[mix.plan.ahead[p.node]];
+            if p.to < from || p.from > to {
+                continue;
+            }
             if !filled[p.node] {
                 self.into[p.node][..n].fill([0.0; 2]);
             }

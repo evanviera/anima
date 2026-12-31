@@ -44,6 +44,7 @@ use anima_core::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Tool {
@@ -246,6 +247,8 @@ impl FrameTimes {
 }
 
 pub struct App {
+    /// When the time began that egui tells during a frame.
+    pub frame_began: Instant,
     frame_times: Option<FrameTimes>,
     pub project: Arc<Project>,
     pub cursor: Cursor,
@@ -345,6 +348,7 @@ impl App {
         let files = Files::new(cc.egui_ctx.clone());
         let library = Library::new(&files);
         let mut app = App {
+            frame_began: Instant::now(),
             frame_times: FrameTimes::new(),
             saved: project.clone(),
             project,
@@ -812,6 +816,15 @@ impl App {
             self.cursor.frame = p.from.frame;
         }
         self.play_sound();
+    }
+
+    /// Around and around, or once. What plays goes on, but its sound has to know.
+    pub fn toggle_loop(&mut self) {
+        self.prefs.loop_playback = !self.prefs.loop_playback;
+        let now = self.files.ctx.input(|i| i.time);
+        if self.player.as_mut().is_some_and(|p| p.go_on(self.cursor, now)) {
+            self.play_sound();
+        }
     }
 
     // ---- Commands ---------------------------------------------------------
@@ -1459,6 +1472,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.frame_began = Instant::now();
         // Neither has to wait until somebody looks at the window again.
         self.finish_jobs(ctx);
         self.watch_scenes();
@@ -1519,7 +1533,8 @@ impl eframe::App for App {
         self.keep_up_to_date(&ctx);
         self.open_picker(frame);
 
-        if ctx.input(|i| i.pointer.any_released()) {
+        // Another button may still hold something.
+        if ctx.input(|i| i.pointer.any_released() && !i.pointer.any_down()) {
             self.history.seal();
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {

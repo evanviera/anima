@@ -43,17 +43,23 @@ impl Sections {
     /// What there is to play of a project. With `edit` only what the film uses
     /// of its shots. Playing begins in the shot `on`, which is there in any case.
     fn new(p: &Project, part: &Part, edit: bool, on: usize) -> Sections {
-        let used = |s: usize| {
+        let cut = p.cut().filter(|_| edit);
+        // There may be hundreds of shots.
+        let mut all = cut.filter(|_| *part == Part::Project).map(|c| c.parts(p));
+        let mut used = |s: usize| {
             let whole = vec![p.shots[s].range()];
-            let Some(cut) = p.cut().filter(|_| edit) else { return whole };
-            let parts = cut.parts_of(&p.shots[s]);
+            let Some(cut) = cut else { return whole };
+            let parts = match &mut all {
+                Some(all) => all.remove(&p.shots[s].id).unwrap_or_default(),
+                None => cut.parts_of(&p.shots[s]),
+            };
             if parts.is_empty() && s == on {
                 whole
             } else {
                 parts
             }
         };
-        let of = |s: usize| used(s).into_iter().map(move |r| (s, r));
+        let mut of = |s: usize| used(s).into_iter().map(move |r| (s, r));
         Sections(match part {
             Part::Project => (0..p.shots.len()).flat_map(of).collect(),
             Part::Shot(s) => of(*s).collect(),
@@ -139,6 +145,15 @@ impl Player {
     /// Starts a little later, so that sound and picture begin together.
     pub fn wait(&mut self, seconds: f64) {
         self.started += seconds;
+    }
+
+    /// Begins again where the playhead is. Not if it always goes the same way.
+    pub fn go_on(&mut self, at: Cursor, now: f64) -> bool {
+        let free = self.home.is_none() && !self.once;
+        if free {
+            (self.from, self.started) = (at, now);
+        }
+        free
     }
 
     fn frames_since(&self, now: f64, fps: f32) -> u32 {

@@ -518,7 +518,8 @@ impl Project {
         let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
         let mut out: Vec<&Arc<Linked>> = Vec::new();
         for l in film.chain(&self.media).filter_map(Source::scene) {
-            if out.iter().all(|o| o.id != l.id) {
+            // Most often it is the same as the one before.
+            if out.iter().rev().all(|o| o.id != l.id) {
                 out.push(l);
             }
         }
@@ -1070,10 +1071,10 @@ pub(super) mod tests {
         assert!(at(&mix, 1.0) > 0.2);
         // What is painted of it is as loud as what is heard.
         for t in [0.7, 1.0, 1.4, 3.0] {
-            let (low, high) = mix.peak(t, t + 0.001).unwrap();
+            let (low, high) = mix.peaks().between(t, t + 0.001).unwrap();
             assert!((high - at(&mix, t)).abs() < 0.02 && low <= high, "{t}: {low} {high}");
         }
-        assert!(mix.peak(0.1, 0.3).is_none() && mix.peak(1.6, 2.4).is_none());
+        assert!(mix.peaks().between(0.1, 0.3).is_none() && mix.peaks().between(1.6, 2.4).is_none());
         // Louder, later in the scene, twice as fast, and backwards.
         let mut change = |f: &dyn Fn(&mut Strip)| {
             f(Arc::make_mut(&mut p.film_mut().video[0].strips[1]));

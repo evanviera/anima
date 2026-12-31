@@ -60,9 +60,14 @@ impl History {
         self.undo.back().map(|s| s.id)
     }
 
+    /// Whether an edit with this key would be a part of the last step.
+    pub fn is_open(&self, key: u64) -> bool {
+        key != 0 && self.redo.is_empty() && self.undo.back().is_some_and(|s| s.key == key)
+    }
+
     /// Records the state *before* an edit.
     pub fn record(&mut self, label: &str, key: u64, project: &Arc<Project>, cursor: Cursor) {
-        if key != 0 && self.redo.is_empty() && self.undo.back().is_some_and(|s| s.key == key) {
+        if self.is_open(key) {
             return;
         }
         self.redo.clear();

@@ -38,7 +38,7 @@ impl App {
     /// All of the film, or the selected clips.
     fn frame_film(&mut self, only_selected: bool) {
         let cut = self.cut();
-        let picked = || self.film.selected.iter().filter_map(|id| cut.strip(*id));
+        let picked = || cut.picked(&self.film.selected).map(|(_, s)| s);
         let ends = (picked().map(|s| s.start).min(), picked().map(|s| s.end()).max());
         match ends {
             (Some(a), Some(b)) if only_selected => self.film.view.fit_to = Some((a as f32, b as f32)),

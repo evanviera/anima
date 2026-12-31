@@ -216,6 +216,18 @@ impl Sender<'_> {
         Some(Item { level, ..item(m, before) })
     }
 
+    /// Another strip needs more of a sound: what is said in a shot may run on
+    /// over its last drawing.
+    fn lengthen(&mut self, media: usize, to: u32) {
+        for (_, job) in self.jobs.iter_mut().filter(|j| j.0 == media) {
+            if let Job::Wave { track, len } = job {
+                *len = to.max(*len);
+                track.strips.iter_mut().for_each(|s| Arc::make_mut(s).len = *len);
+                self.media[media].len = Some(*len);
+            }
+        }
+    }
+
     fn sound(&mut self, t: &Track, s: &Strip, need: (u32, u32)) -> Option<Item> {
         // Nothing to hear.
         let mut alone = Track::new("");
@@ -238,10 +250,11 @@ impl Sender<'_> {
             _ => return None,
         };
         let (strip, from, key) = if plain && s.from >= need.0 as f64 {
+            let len = all.max((s.from + (s.len + need.1) as f64).ceil() as u32).max(1);
             if let Some(&(media, _)) = self.known.get(&key) {
+                self.lengthen(media, len);
                 return Some(Item { media, from: s.from as u32, scale: 100.0, level });
             }
-            let len = all.max((s.from + (s.len + need.1) as f64).ceil() as u32).max(1);
             (Strip::new(s.source.clone(), 0, len), s.from as u32, Some(key))
         } else {
             let (before, after) = self.handles(s, need);
@@ -296,8 +309,11 @@ impl Sender<'_> {
                 let mut cut = Cut::new("");
                 cut.audio = vec![(**track).clone()];
                 let seconds = *len as f64 / p.fps as f64;
-                Mix::film(p, &cut).write_wav(path, 0.0, seconds).map_err(|e| format!("{}: {e}", path.display()))?;
-                progress.step()
+                let mut told = export::watching(progress);
+                let r = Mix::film(p, &cut).write(path, 0.0, seconds, Bits::Sixteen, &mut told);
+                // Whether it was cancelled is said by the step.
+                progress.step()?;
+                r.map_err(|e| format!("{}: {e}", path.display()))
             }
         }
     }
@@ -467,7 +483,8 @@ impl Sender<'_> {
             let mut lines = Vec::new();
             for (i, s) in t.strips.iter().enumerate() {
                 let (into, out) = ends(t, i);
-                let item = self.picture(s, need(s, (into, out)));
+                let shown = Strip { fade: t.fades(i), ..(**s).clone() };
+                let item = self.picture(&shown, need(s, (into, out)));
                 lines.extend(item.map(|item| Line { strip: s, item, into, out, ids: vec![id()] }));
                 if mode(s.blend).is_none() {
                     let note =
@@ -482,7 +499,8 @@ impl Sender<'_> {
             let mut lines = Vec::new();
             for (i, s) in t.strips.iter().enumerate().filter(|s| own || !s.1.silent) {
                 let (into, out) = ends(t, i);
-                let item = self.sound(t, s, need(s, (into, out)));
+                let heard = Strip { fade: t.fades(i), ..(**s).clone() };
+                let item = self.sound(t, &heard, need(s, (into, out)));
                 lines.extend(item.map(|item| Line { strip: s, item, into, out, ids: vec![id(), id()] }));
             }
             if own || !lines.is_empty() {
@@ -532,13 +550,20 @@ impl Sender<'_> {
                 transition(o, d, side, &rate);
             }
         };
+        // What is soloed here is all that is seen and heard there.
+        let (seen, passes): (HashSet<u64>, _) = (cut.active(true).map(|t| t.id).collect(), cut.passes());
         for (t, lines) in &video {
             o.push_str("<track>\n");
             for (k, l) in lines.iter().enumerate() {
                 self.clip(&mut o, l, None, &rate, &friends[&group(l.strip)], &mut written);
                 last(&mut o, lines, k, None);
             }
-            let _ = writeln!(o, "<enabled>{}</enabled><locked>{}</locked>\n</track>", yes(t.on), yes(t.locked));
+            let _ = writeln!(
+                o,
+                "<enabled>{}</enabled><locked>{}</locked>\n</track>",
+                yes(seen.contains(&t.id)),
+                yes(t.locked)
+            );
         }
         o.push_str("</video>\n<audio>\n<numOutputChannels>2</numOutputChannels>\n");
         o.push_str(
@@ -559,7 +584,7 @@ impl Sender<'_> {
                 let _ = writeln!(
                     o,
                     "<enabled>{}</enabled><locked>{}</locked><outputchannelindex>{}</outputchannelindex>\n</track>",
-                    yes(!cut.is_muted(t.id)),
+                    yes(passes.is_heard(t.id)),
                     yes(t.locked),
                     side + 1
                 );
@@ -830,6 +855,42 @@ mod tests {
         // The next one gets a folder of its own.
         let next = send(&p, &c, &dir, "My film", &Progress::default()).unwrap();
         assert_eq!(next.file, dir.join("My film 2").join("My film.xml"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sound_is_written_once_and_solo_is_kept() {
+        let mut p = Project::new("p", 64, 32, 24.0);
+        p.shots = vec![painted("A", 20, 0)];
+        // What is said goes on for longer than the drawings.
+        let clip = Arc::new(Clip::from_audio("line.wav", Audio::new(2400, vec![[9000; 2]; 2400 * 5])));
+        p.shot_mut(0).sounds = vec![crate::sound::Sound::new(clip, 0)];
+        let shot = p.shots[0].clone();
+        let mut c = Cut::new("a");
+        [true, false].into_iter().for_each(|v| c.add_track(v));
+        let strip = |start, len| Strip { len, whole: false, ..Strip::of_shot(&shot, start) };
+        c.place(
+            vec![(super::super::Place::audio(0), strip(0, 12)), (super::super::Place::audio(1), strip(20, 70))],
+            false,
+        );
+        (c.audio[1].solo, c.video[0].solo) = (true, true);
+        let dir = std::env::temp_dir().join(format!("anima send once {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sent = send(&p, &c, &dir, "film", &Progress::default()).unwrap();
+        let text = std::fs::read_to_string(&sent.file).unwrap();
+        well_formed(&text);
+        let waves: Vec<_> = std::fs::read_dir(sent.file.parent().unwrap().join("Media")).unwrap().flatten().collect();
+        assert_eq!(waves.len(), 1);
+        let long = Clip::read(&waves[0].path()).unwrap().audio().seconds();
+        assert!((long - 70.0 / 24.0).abs() < 0.01, "as long as the longest needs it: {long}");
+        assert!(text.contains("<duration>70</duration>"), "{text}");
+        // Every sound track is there for the left and for the right.
+        let (video, audio) = text.split_once("</video>").unwrap();
+        let on = |t: &str| -> Vec<bool> {
+            t.split("<enabled>").skip(1).filter(|e| e.contains("<locked>")).map(|e| e.starts_with("TRUE")).collect()
+        };
+        let tracks = |t: &str| t.split("</track>").filter_map(|t| on(t).pop()).collect::<Vec<_>>();
+        assert_eq!((tracks(video), tracks(audio)), (vec![true, false], vec![false, false, true, true]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

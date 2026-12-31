@@ -656,7 +656,7 @@ fn scrubber(app: &mut App, ui: &mut Ui, r: Rect) {
         if s.frame != f {
             s.frame = f;
             let p = app.project.clone();
-            app.scrub(|| anima_core::sound::Mix::film(&p, &clip), f);
+            app.scrub(|part| anima_core::sound::Mix::film_during(&p, &clip, part), f);
         }
     }
 }
@@ -703,27 +703,31 @@ fn waiting(ui: &Ui, r: Rect, project: &Project, cut: &Cut, frame: u32) {
     let seen = cut.active(true).filter_map(|t| t.at(frame));
     let say = seen.filter_map(|s| match (&s.source, s.source.scene()) {
         (Source::Movie(m), _) => match m.progress() {
-            Progress::Failed => Some(format!("“{}” cannot be read", m.name)),
+            Progress::Failed => Some((format!("“{}” cannot be read", m.name), false)),
             Progress::Working(k) if Moment::new(project, cut, frame).waits() => {
-                Some(format!("Preparing “{}”: {:.0} %", m.name, k * 100.0))
+                Some((format!("Preparing “{}”: {:.0} %", m.name, k * 100.0), true))
             }
             _ => None,
         },
-        (_, Some(l)) if l.is_waiting() => Some(format!("Loading “{}”", l.name)),
+        (_, Some(l)) if l.is_waiting() => Some((format!("Loading “{}”", l.name), true)),
         (_, Some(l)) if l.loaded().is_none() => {
-            Some(format!("“{}” cannot be shown: {}", l.name, l.trouble().unwrap_or_default()))
+            Some((format!("“{}” cannot be shown: {}", l.name, l.trouble().unwrap_or_default()), false))
         }
         (Source::Part(o), _) if o.is_gone() => {
-            Some(format!("“{}” is not in “{}” any more", o.which.name, o.scene.name))
+            Some((format!("“{}” is not in “{}” any more", o.which.name, o.scene.name), false))
         }
         _ => None,
     });
-    for (i, t) in say.enumerate() {
+    let mut goes_on = false;
+    for (i, (t, for_now)) in say.enumerate() {
+        goes_on |= for_now;
         let at = r.center() + vec2(0.0, i as f32 * 26.0);
         let g = ui.painter().layout_no_wrap(t, FontId::proportional(13.0), Color32::WHITE);
         let back = Rect::from_center_size(at, g.size() + vec2(18.0, 10.0));
         ui.painter().rect_filled(back, 5.0, Color32::from_black_alpha(190));
         ui.painter().galley(at - g.size() / 2.0, g, Color32::WHITE);
+    }
+    if goes_on {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 }
@@ -819,7 +823,7 @@ fn film_picture(app: &mut App, ui: &mut Ui, mut area: Rect) {
     if b.clicked() {
         match b.interact_pointer_pos().and_then(under) {
             Some((_, s)) => app.select_strip(s.id, false),
-            None => app.film.selected.clear(),
+            None => app.film.select(Vec::new()),
         }
     }
     if b.double_clicked() {
@@ -1100,8 +1104,8 @@ fn punch_options(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     let pose = s.view.at(at);
     let mut zoom = pose.zoom * 100.0;
-    let field = egui::DragValue::new(&mut zoom).range(5.0..=2000.0).suffix(" %").speed(0.5).max_decimals(0);
-    if ui.add(field).on_hover_text("How close it is").changed() {
+    let field = ui.push_id((s.id, at), |ui| super::inspector::percent(ui, &mut zoom, 5.0..=2000.0)).inner;
+    if field.on_hover_text("How close it is").changed() {
         app.edit_strip("Punch in", 0x61_0000 ^ s.id, s.id, |s| s.view.set(at, Pose { zoom: zoom / 100.0, ..pose }));
     }
     if push {

@@ -469,7 +469,7 @@ The tools and keys are those of Premiere, and all of them can be changed under `
 | Record your voice | `Shift+R` |
 | Mixer instead of the timeline, and back | `G` |
 
-Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt`, pressed on the way, a move makes a copy and a trim takes only one of two linked clips.
+Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room or closes up; with `Alt`, pressed on the way, a move makes a copy and a trim takes only one of two linked clips. `Escape` puts back what you are dragging.
 
 **Punch in:** take the tool and draw a frame on the picture. The clip zooms to it; with a frame for the start and one for the end it becomes a slow push. This belongs to the clip and leaves the camera of the shot alone.
 
@@ -483,7 +483,7 @@ Drag clips to move them and their edges to trim. With `Ctrl` the rest makes room
 
 `G`, or the button with the faders at the right of the timeline, shows the mixer in place of the timeline. Every track has a channel there, and so do tracks of pictures if something on them can be heard. Click a channel to see all of its settings on the right.
 
-- **Fader, pan, `M` and `S`:** on a sound track, mute and solo are the same as the buttons in the timeline. On a track of pictures they are only for its sound. A double click puts a fader back, `Shift` makes small steps, and you can type a number below it. A solo silences everything else, the sound of pictures too.
+- **Fader, pan, `M` and `S`:** on a sound track, mute and solo are the same as the buttons in the timeline. On a track of pictures they are only for its sound. A double click puts a fader back, `Shift` makes small steps, and you can type a number below it. For pan, type *Left 30* or *R 20* in the settings of the channel. A solo silences everything else, the sound of pictures too.
 - **Groups:** several tracks can go to one group, so all of the music has one fader, and one effect works on all voices. *Set up the usual groups* makes Dialogue, Music, Effects, a reverb and a limiter in one go. Which track goes where is up to you: click *Master* above its pan.
 - **Sends:** a track can go to a group *as well*, as loud as you like. This is how several tracks share one reverb, and sound as if they were in the same room.
 - **Master:** everything ends there. *Peaks* lights up if it was too loud somewhere; a click puts it out. Below its effects you see how loud the film is in LUFS, which is what broadcasters and video sites ask for, and *Measure the whole film* on the right does so without playing it. If there is an in and an out, it measures what is between them, as that is what gets exported.

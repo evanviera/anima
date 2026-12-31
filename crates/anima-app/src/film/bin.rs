@@ -3,17 +3,18 @@
 use super::{timecode, Do};
 use crate::app::App;
 use crate::commands::{self, Cmd};
+use crate::dialogs::Dialog;
 use crate::files::{Pick, PickKind, PICTURES};
 use crate::theme::{self, Icon};
 use anima_core::comp::Looks;
 use anima_core::film::linked::same_file;
 use anima_core::film::movie::{self, Progress};
 use anima_core::film::{Place, Source, Strip};
-use anima_core::sound::{self, Clip};
-use anima_core::Shot;
+use anima_core::sound;
+use anima_core::{Project, Shot};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Something on its way into the timeline.
 pub struct Carried {
@@ -24,12 +25,29 @@ pub struct Carried {
 
 #[derive(Default)]
 pub struct Bin {
-    search: String,
+    pub search: String,
     pub picked: Vec<Source>,
     /// Where a range begins.
     anchor: Option<Source>,
     pub carried: Option<Carried>,
     rename: Option<(u64, String, bool)>,
+}
+
+impl Bin {
+    /// Forgets what is not in the project any more.
+    pub fn tidy(&mut self, p: &Project) {
+        if self.picked.is_empty() {
+            return;
+        }
+        let shots: HashSet<u64> = p.shots.iter().map(|s| s.id).collect();
+        self.picked.retain(|s| match s {
+            Source::Shot(id) => shots.contains(id),
+            Source::Sound(c) => p.clips().iter().any(|o| o.id == c.id),
+            Source::Movie(m) => p.movies().iter().any(|o| o.id == m.id),
+            Source::Linked(l) => p.scenes().iter().any(|o| o.id == l.id),
+            s => p.media.contains(s),
+        });
+    }
 }
 
 const SECTIONS: [&str; 5] = ["Shots", "Scenes", "Sounds", "Pictures", "Movies"];
@@ -56,7 +74,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 fn sections(app: &mut App, ui: &mut Ui) {
     let search = app.film.bin.search.trim().to_lowercase();
-    let name = |app: &App, s: &Source| Strip::new(s.clone(), 0, 1).title(&app.project).to_owned();
+    let name = |app: &App, s: &Source| match s {
+        Source::Shot(id) => app.shot_of(*id).map_or(String::new(), |s| s.name.to_lowercase()),
+        _ => Strip::new(s.clone(), 0, 1).title(&app.project).to_lowercase(),
+    };
     let of = |app: &App, kind: usize| -> Vec<Source> {
         let p = &app.project;
         let all: Vec<Source> = match kind {
@@ -64,17 +85,17 @@ fn sections(app: &mut App, ui: &mut Ui) {
             1 => app.scenes_by_name(),
             2 => {
                 // Not those that belong to a movie.
-                let own = |c: &Arc<Clip>| p.movies().iter().any(|m| m.sound.as_ref().is_some_and(|s| s.id == c.id));
-                p.clips().into_iter().filter(|c| !own(c)).cloned().map(Source::Sound).collect()
+                let own: HashSet<u64> = p.movies().iter().filter_map(|m| Some(m.sound.as_ref()?.id)).collect();
+                p.clips().into_iter().filter(|c| !own.contains(&c.id)).cloned().map(Source::Sound).collect()
             }
             3 => p.media.iter().filter(|m| matches!(m, Source::Picture(_))).cloned().collect(),
             _ => p.movies().into_iter().cloned().map(Source::Movie).collect(),
         };
-        all.into_iter().filter(|s| search.is_empty() || name(app, s).to_lowercase().contains(&search)).collect()
+        all.into_iter().filter(|s| search.is_empty() || name(app, s).contains(&search)).collect()
     };
     let lists: Vec<Vec<Source>> = (0..SECTIONS.len()).map(|k| of(app, k)).collect();
     let all: Vec<Source> = lists.concat();
-    let (missing, new_scenes) = (app.missing_shots(), app.missing_scenes());
+    let (missing, new_scenes): (HashSet<u64>, _) = (app.missing_shots().into_iter().collect(), app.missing_scenes());
     for (kind, list) in lists.iter().enumerate() {
         if list.is_empty() && kind > 0 {
             continue;
@@ -151,19 +172,19 @@ fn handle(app: &mut App, ui: &Ui, r: &egui::Response, s: &Source, all: &[Source]
     let has = app.film.bin.picked.contains(s);
     if r.clicked() {
         let bin = &mut app.film.bin;
+        // It may be hidden by the search.
+        let at = |s: &Source| all.iter().position(|o| o == s);
         if keys.command {
             match has {
                 true => bin.picked.retain(|p| p != s),
                 false => bin.picked.push(s.clone()),
             }
-        } else if let (true, Some(a)) = (keys.shift, &bin.anchor) {
-            let at = |s: &Source| all.iter().position(|o| o == s).unwrap_or(0);
-            let (a, b) = (at(a), at(s));
+        } else if let (true, Some(a), Some(b)) = (keys.shift, bin.anchor.as_ref().and_then(at), at(s)) {
             bin.picked = all[a.min(b)..=a.max(b)].to_vec();
         } else {
             bin.picked = vec![s.clone()];
         }
-        if !keys.shift {
+        if !keys.shift || bin.anchor.as_ref().and_then(at).is_none() {
             bin.anchor = Some(s.clone());
         }
         // What is looked at would otherwise be what gets inserted.
@@ -476,7 +497,14 @@ impl App {
             let good: Vec<Source> = good.into_iter().flatten().collect();
             let bad: Vec<String> = bad.into_iter().filter_map(|r| r.err()).collect();
             Box::new(move |app| {
-                bad.into_iter().for_each(|e| app.error(e));
+                // More than a few would push each other away.
+                match bad.len() {
+                    0..=2 => bad.into_iter().for_each(|e| app.error(e)),
+                    n => {
+                        let title = format!("{n} files could not be imported");
+                        app.dialog = Some(Dialog::Notes { title, lines: bad });
+                    }
+                }
                 if !good.is_empty() {
                     app.add_sources(good, at);
                 }

@@ -156,8 +156,10 @@ impl Talk {
 #[derive(Default)]
 pub struct Talks {
     of: Weak<Project>,
-    seen: (u64, u64),
-    pub list: Vec<Talk>,
+    seen: Option<(u64, u64, u64)>,
+    /// The list is from before what is being dragged was moved.
+    old: bool,
+    pub list: Rc<Vec<Talk>>,
     pub flags: Vec<Flag>,
     /// Notes about what is not in the film any more. They are still sent.
     pub away: Vec<Arc<Note>>,
@@ -183,9 +185,21 @@ pub struct Sending {
 impl App {
     /// What there is to say to the scenes.
     pub fn talks(&self) -> Rc<Talks> {
+        self.talk(false)
+    }
+
+    /// The same for showing it. To find it out takes a while with a hundred scenes,
+    /// so as long as somebody drags something, only the flags are up to date.
+    pub fn talks_seen(&self) -> Rc<Talks> {
+        self.talk(self.files.ctx.input(|i| i.pointer.any_down()))
+    }
+
+    fn talk(&self, held: bool) -> Rc<Talks> {
         let mut cache = self.film.talks.borrow_mut();
-        let seen = (linked::changes(), self.film.watch.sent.count);
-        if cache.of.as_ptr() == Arc::as_ptr(&self.project) && cache.seen == seen {
+        let seen = (linked::changes(), self.film.watch.sent.count, self.files.opened);
+        let held = held && cache.seen == Some(seen);
+        let same = cache.of.as_ptr() == Arc::as_ptr(&self.project) && cache.seen == Some(seen);
+        if same && (held || !cache.old) {
             return cache.clone();
         }
         let (p, cut) = (&self.project, self.cut());
@@ -196,16 +210,21 @@ impl App {
             let same = last.as_ref().is_some_and(|l| l.says(&draft));
             Talk { scene: l.clone(), lines: draft.changes(), new: cut.new_parts(l), draft, last, same, answer }
         };
-        let mut list: Vec<Talk> = p.scenes().into_iter().map(talk).collect();
-        list.sort_by_cached_key(|t| anima_core::export::natural_key(&t.scene.name));
+        let list = if held {
+            cache.list.clone()
+        } else {
+            let mut list: Vec<Talk> = p.scenes().into_iter().map(talk).collect();
+            list.sort_by_cached_key(|t| anima_core::export::natural_key(&t.scene.name));
+            Rc::new(list)
+        };
         let (flags, away) = super::notes::flags(p, &cut);
-        *cache = Rc::new(Talks { of: Arc::downgrade(p), seen, list, flags, away });
+        *cache = Rc::new(Talks { of: Arc::downgrade(p), seen: Some(seen), old: held, list, flags, away });
         cache.clone()
     }
 
     /// What to say about a scene in a small place.
     pub fn badge_of(&self, l: &Linked) -> Option<(String, Color32)> {
-        let talks = self.talks();
+        let talks = self.talks_seen();
         let t = talks.with(l)?;
         Some(match t.new.len() {
             _ if t.asks().is_some() => ("has a question".into(), theme::ACCENT),
@@ -223,7 +242,7 @@ impl App {
         }
         let heard = std::mem::take(&mut self.film.watch.sent.heard);
         let before = std::mem::replace(&mut self.film.watch.sent, Sent { heard, ..sent });
-        for t in &self.talks().list {
+        for t in self.talks().list.iter() {
             let (Some(last), Some(a)) = (&t.last, &t.answer) else { continue };
             let fresh = self.film.watch.sent.heard.insert((last.key, a.time));
             // What was there from the start is nothing new.
@@ -321,7 +340,7 @@ impl App {
             return;
         }
         self.edit("Break up", |old, _| *old = p);
-        self.film.selected.clear();
+        self.film.select(Vec::new());
         self.toast(match names[..] {
             [one] => format!("“{one}” is in its shots now, so that the film stays as it is when they take this"),
             _ => format!("{} scenes are in their shots now, so that the film stays as it is", names.len()),
@@ -334,7 +353,7 @@ impl App {
         if self.try_cut("Break up", 0, |_, c| made = c.break_up(&ids, fps)) {
             let cut = self.cut();
             let n = made.iter().filter(|id| cut.find(**id).is_some_and(|f| f.0.video)).count();
-            self.film.selected.clear();
+            self.film.select(Vec::new());
             self.toast(match n {
                 1 => "The scene has only one shot".to_owned(),
                 n => format!("{n} clips now. They go on showing what is drawn in the scene"),
@@ -346,7 +365,7 @@ impl App {
         let cut = self.cut();
         let mut scenes: Vec<Arc<Linked>> = Vec::new();
         let ids = self.subjects();
-        for s in ids.iter().filter_map(|id| cut.strip(*id)) {
+        for (_, s) in cut.picked(&ids) {
             let new = |l: &&Arc<Linked>| scenes.iter().all(|o| o.id != l.id);
             scenes.extend(s.source.scene().filter(new).cloned());
         }
@@ -357,7 +376,7 @@ impl App {
         if made.is_empty() {
             return self.toast("A track that a part of the scene is on is locked");
         }
-        self.film.selected = made;
+        self.film.select(made);
         self.toast("The scene is one clip again, cut the way it is there");
     }
 
@@ -373,11 +392,11 @@ impl App {
         if self.talks().list.iter().any(|t| !t.new.is_empty() && only.is_none_or(|id| t.scene.id == id)) {
             self.toast("The rest belongs on a track that is locked");
         }
-        if let Some(start) = made.iter().filter_map(|id| self.cut().strip(*id).map(|s| s.start)).min() {
+        if let Some(start) = self.cut().picked(&made).map(|(_, s)| s.start).min() {
             self.film.on_source = false;
             self.go_to(start);
         }
-        self.film.selected = made;
+        self.film.select(made);
     }
 }
 

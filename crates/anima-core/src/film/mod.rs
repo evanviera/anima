@@ -213,8 +213,13 @@ impl Strip {
     /// The part of its source that a strip has as long as it is whole: from
     /// where on, how long, and how fast.
     pub fn whole_of(&self, p: &Project) -> Option<(f64, u32, f64)> {
+        self.whole_in(p, |id| p.shot_by_id(id))
+    }
+
+    /// The same, for somebody who has a quicker way to find a shot.
+    fn whole_in<'a>(&self, p: &Project, shot: impl Fn(u64) -> Option<&'a Arc<crate::Shot>>) -> Option<(f64, u32, f64)> {
         match &self.source {
-            Source::Shot(id) => p.shot_by_id(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start, 1.0)),
+            Source::Shot(id) => shot(*id).map(|s| s.range()).map(|r| (r.start as f64, r.end - r.start, 1.0)),
             Source::Linked(l) => Some(l.extent().span(p.fps)).map(|(from, len)| (from, len, 1.0)),
             Source::Part(o) => o.scene.extent().part(&o.piece()?.which, p.fps),
             _ => None,
@@ -271,6 +276,13 @@ impl Strip {
         } else {
             (p + 1e-4).floor() as i64
         }
+    }
+
+    /// The frames of the source that are seen from the `a`th to before the `b`th.
+    fn frames_between(&self, a: i64, b: i64) -> Range<u32> {
+        let (x, y) = (self.source_frame(a), self.source_frame(b - 1));
+        let start = x.min(y).max(0) as u32;
+        start..(x.max(y).max(0) as u32).max(start) + 1
     }
 
     /// Frames of the source minus frames of the film, if it plays as it is.
@@ -407,6 +419,15 @@ impl Track {
         // Never past the middle of the strips on both sides.
         let len = b.dissolve.min(a.len.min(b.len).max(1));
         Some((b.start - len / 2, len))
+    }
+
+    /// How long strip `i` really takes to appear and to go away: never longer
+    /// than it is there, and not at all where it dissolves instead.
+    pub fn fades(&self, i: usize) -> [u32; 2] {
+        let s = &self.strips[i];
+        let next = (i + 1 < self.strips.len()).then(|| self.dissolve(i + 1)).flatten();
+        let turns = [self.dissolve(i), next];
+        [0, 1].map(|e| if turns[e].is_some() { 0 } else { s.fade[e].min(s.len) })
     }
 }
 
@@ -573,6 +594,19 @@ impl Cut {
         self.is_free(id).then(|| self.strip_mut(id))?
     }
 
+    /// Those of these strips that there are, in the order of the tracks.
+    pub fn picked(&self, ids: &[u64]) -> impl Iterator<Item = (Place, &Arc<Strip>)> {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        self.strips().filter(move |(_, s)| ids.contains(&s.id))
+    }
+
+    /// Changes each of these strips that is not on a locked track.
+    pub fn change_all(&mut self, ids: &[u64], mut f: impl FnMut(&mut Strip)) {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        let open = self.tracks_mut().filter(|t| !t.locked).flat_map(|t| &mut t.strips);
+        open.filter(|s| ids.contains(&s.id)).for_each(|s| f(Arc::make_mut(s)));
+    }
+
     pub fn has_track(&self, at: Place) -> bool {
         at.track < if at.video { self.video.len() } else { self.audio.len() }
     }
@@ -634,11 +668,7 @@ impl Cut {
         let mut out = Vec::new();
         for t in self.active(true) {
             for (i, s) in t.strips.iter().enumerate().filter(|(_, s)| s.on && s.source == Source::Shot(shot)) {
-                let frames = |a: i64, b: i64| {
-                    let (x, y) = (s.source_frame(a), s.source_frame(b - 1));
-                    let start = x.min(y).max(0) as u32;
-                    start..(x.max(y).max(0) as u32).max(start) + 1
-                };
+                let frames = |a: i64, b: i64| s.frames_between(a, b);
                 let (start, len) = (s.start as i64, s.len as i64);
                 let before = t.dissolve(i).map_or(0, |(f, _)| f as i64 - start);
                 let next = Some(i + 1).filter(|n| *n < t.strips.len()).and_then(|n| t.dissolve(n));
@@ -652,13 +682,23 @@ impl Cut {
     /// The frames of a shot that are used, from the ins to the outs of its
     /// clips. In order, and each frame only once.
     pub fn parts_of(&self, shot: &crate::Shot) -> Vec<Range<u32>> {
-        let len = shot.len();
-        let mut all: Vec<Range<u32>> = self
-            .uses(shot.id)
-            .into_iter()
-            .map(|u| u.range.start..u.range.end.min(len))
-            .filter(|r| !r.is_empty())
-            .collect();
+        Cut::joined(self.uses(shot.id).into_iter().map(|u| u.range), shot.len())
+    }
+
+    /// The same for every shot that is used, all in one go.
+    pub fn parts(&self, p: &Project) -> HashMap<u64, Vec<Range<u32>>> {
+        let mut all: HashMap<u64, Vec<Range<u32>>> = HashMap::new();
+        for s in self.active(true).flat_map(|t| &t.strips).filter(|s| s.on) {
+            if let Source::Shot(id) = s.source {
+                all.entry(id).or_default().push(s.frames_between(0, s.len as i64));
+            }
+        }
+        let shots = p.shots.iter().filter_map(|s| Some((s.id, Cut::joined(all.remove(&s.id)?.into_iter(), s.len()))));
+        shots.collect()
+    }
+
+    fn joined(uses: impl Iterator<Item = Range<u32>>, len: u32) -> Vec<Range<u32>> {
+        let mut all: Vec<Range<u32>> = uses.map(|r| r.start..r.end.min(len)).filter(|r| !r.is_empty()).collect();
         all.sort_by_key(|r| r.start);
         let mut out: Vec<Range<u32>> = Vec::new();
         for r in all {
@@ -720,7 +760,13 @@ impl Project {
     /// them. What comes after them moves along. True if anything had to change.
     pub fn follow_shots(&mut self) -> bool {
         let (given, mut any) = (self.given(), false);
+        let shots: HashMap<u64, Arc<crate::Shot>> = self.shots.iter().map(|s| (s.id, s.clone())).collect();
         for i in 0..self.cuts.len() {
+            // This is asked for after every edit, and mostly there is nothing to
+            // do.
+            if self.cuts[i].is_up_to_date(self, &shots, &given) {
+                continue;
+            }
             let mut cut = (*self.cuts[i]).clone();
             cut.give(self, &given);
             cut.follow(self);

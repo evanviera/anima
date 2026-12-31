@@ -2,6 +2,7 @@
 //! measure it: ITU-R BS.1770 and EBU R 128, in LUFS.
 
 use super::dsp::{db, Between, Filter, Frame, Shape};
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 /// Loudness is measured in steps of a tenth of a second.
@@ -22,6 +23,9 @@ pub struct Loudness {
     steps: VecDeque<f64>,
     /// Of every stretch of 0.4 seconds, as many as begin with a step.
     blocks: Vec<f32>,
+    /// How loud all of it was with so many of them. It is asked for many times a
+    /// second.
+    told: Cell<(usize, Option<f32>)>,
 }
 
 fn lufs(power: f64) -> f64 {
@@ -55,6 +59,7 @@ impl Loudness {
             count: 0,
             steps: VecDeque::with_capacity(31),
             blocks: Vec::new(),
+            told: Cell::new((0, None)),
         }
     }
 
@@ -95,8 +100,17 @@ impl Loudness {
 
     /// Of all of it. Pauses do not count.
     pub fn whole(&self) -> Option<f32> {
+        if self.told.get().0 != self.blocks.len() {
+            self.told.set((self.blocks.len(), self.measured()));
+        }
+        self.told.get().1
+    }
+
+    fn measured(&self) -> Option<f32> {
         let mean = |above: f64| {
-            let all = self.blocks.iter().map(|p| *p as f64).filter(|p| lufs(*p) > above);
+            // Logarithms take longer, and it may be about hours.
+            let least = 10f64.powf((above + 0.691) / 10.0);
+            let all = self.blocks.iter().map(|p| *p as f64).filter(|p| *p > least);
             let (sum, n) = all.fold((0.0, 0), |(s, n), p| (s + p, n + 1));
             (n > 0).then_some(sum / n as f64)
         };
@@ -138,6 +152,8 @@ mod tests {
             l.add(&tone(1000.0, 10f32.powf(level / 20.0), seconds, 48_000).collect::<Vec<_>>());
         }
         assert!((l.whole().unwrap() + 23.0).abs() < 0.1, "{:?}", l.whole());
+        l.add(&tone(1000.0, 0.7, 60.0, 48_000).collect::<Vec<_>>());
+        assert!(l.whole().unwrap() > -10.0, "it goes on: {:?}", l.whole());
         let mut l = Loudness::new(48_000);
         l.add(&vec![[0.0; 2]; 96_000]);
         assert_eq!((l.whole(), l.now()), (None, None));

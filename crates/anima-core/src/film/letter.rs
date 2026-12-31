@@ -111,6 +111,20 @@ fn alike(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-3
 }
 
+/// The name of a version that a letter has made.
+fn made_by(film: &str) -> String {
+    format!("From {film}")
+}
+
+fn same_piece(a: &Piece, b: &Piece) -> bool {
+    a.which == b.which && a.len == b.len && alike(a.from, b.from) && alike(a.speed, b.speed)
+}
+
+/// All of these clips are the same in another version.
+fn as_known(was: &[Piece], now: &[Piece]) -> bool {
+    was.iter().all(|w| now.iter().any(|n| same_piece(w, n)))
+}
+
 fn frames(n: i64) -> String {
     let n = n.abs();
     if n == 1 {
@@ -275,10 +289,19 @@ impl Draft {
 impl Letter {
     /// It says the same as what there would be to say now.
     pub fn says(&self, d: &Draft) -> bool {
-        let cut = if d.changes().is_empty() { None } else { Some(&d.takes) };
+        // A number may be off by a hair after it was read from the file.
+        let same = |a: &Take, b: &Take| {
+            let rest = (&a.which, a.len, a.new, a.whole) == (&b.which, b.len, b.new, b.whole);
+            rest && alike(a.from, b.from) && alike(a.speed, b.speed)
+        };
+        let cut = match &self.takes {
+            Some(own) => own.len() == d.takes.len() && own.iter().zip(&d.takes).all(|(a, b)| same(a, b)),
+            None => false,
+        };
+        let cut = if d.changes().is_empty() { self.takes.is_none() } else { cut };
         let told = d.notes.iter().all(|n| self.notes.iter().any(|o| o.says(n)));
         let wanted = |n: &Note| d.given.contains(&n.key) || d.notes.iter().any(|o| o.key == n.key);
-        self.takes.as_ref() == cut && self.new == d.new && told && self.notes.iter().all(wanted)
+        cut && self.new == d.new && told && self.notes.iter().all(wanted)
     }
 
     pub fn changes(&self) -> Vec<String> {
@@ -428,8 +451,8 @@ impl Cut {
         let mut row = Track::new("");
         let part = |s: &Strip| s.source.scene().is_some_and(|l| l.id == scene.id);
         let ours = |s: &&Arc<Strip>| s.on && (part(s) || own(s).is_some());
-        for s in self.active(true).flat_map(|t| &t.strips).filter(ours) {
-            row.put((**s).clone(), &mut Default::default());
+        for t in self.active(true) {
+            row.put_all(t.strips.iter().filter(ours).map(|s| (**s).clone()).collect(), &mut Default::default());
         }
         // The whole scene once more says nothing about how it should be cut.
         let mut seen = Vec::new();
@@ -720,6 +743,26 @@ impl Project {
         self.answers.push(Answer { letter, taken, text, time: now() });
     }
 
+    /// The version that the changes in a letter are for. That is the one that is
+    /// shown, unless it was made by a letter of the same film which did not know
+    /// of it yet.
+    fn known_to(&self, l: &Letter) -> Arc<Cut> {
+        let now = self.film();
+        if !now.name.starts_with(&made_by(&l.film)) {
+            return now;
+        }
+        let shown = |c: &Cut| c.pieces(self).into_iter().map(|p| p.0).collect::<Vec<_>>();
+        // What is there now may be all that the film knew and what the last
+        // letter has added to that.
+        let exact = |c: &&Arc<Cut>| {
+            let list = shown(c);
+            list.len() == l.was.len() && list.iter().zip(&l.was).all(|(a, b)| same_piece(a, b))
+        };
+        let knows = |c: &&Arc<Cut>| as_known(&l.was, &shown(c));
+        let all = || std::iter::once(&now).chain(self.cuts.iter().rev());
+        all().find(exact).or_else(|| all().find(knows)).unwrap_or(&now).clone()
+    }
+
     /// Does what a letter says: the film gets a new version, and the old one
     /// stays. New shots come from the `parcel`, see [`Project::fitted`]. Those
     /// that are here are never changed. Returns what could not be done.
@@ -727,13 +770,21 @@ impl Project {
         let mut lost = Vec::new();
         if let Some(takes) = l.takes.as_ref().filter(|_| cut) {
             self.film_mut();
-            let name = format!("From {}", l.film);
+            let name = made_by(&l.film);
             let more = (2..).map(|i| format!("{name} {i}"));
             let free = |n: &String| self.cuts.iter().all(|c| c.name != *n);
             let name = [name.clone()].into_iter().chain(more).find(free).unwrap_or_default();
             lost = self.unpack(parcel, takes);
-            let (new, problems) = self.film().retake(self, &l.was, takes, name);
+            let base = self.known_to(l);
+            let (new, problems) = base.retake(self, &l.was, takes, name);
             lost.extend(problems);
+            let now = self.film();
+            let shows = |c: &Cut| c.pieces(self).into_iter().map(|p| p.0).collect::<Vec<_>>();
+            if base.id != now.id && !as_known(&shows(&now), &shows(&new)) {
+                let text =
+                    "This is made from “{a}”, which is what the film knew. What was changed after that is in “{b}”.";
+                lost.push(text.replace("{a}", &base.name).replace("{b}", &now.name));
+            }
             self.cuts.push(Arc::new(new));
             self.cut = self.cuts.len() - 1;
         }
@@ -962,6 +1013,63 @@ mod tests {
         s.take_letter(&letter, None, true, true);
         assert_eq!(s.answers.len(), 2);
         assert_eq!(s.cuts.last().unwrap().name, "From Feature 2");
+    }
+
+    #[test]
+    fn a_letter_can_be_taken_twice() {
+        let dir = Folder::new("letter-twice");
+        let path = dir.at("a.anima");
+        let mut s = scene(6, 6);
+        save(&s, &path);
+        let l = open(&path);
+        let mut p = broken(&l);
+        // The first one is there once more at the end.
+        let (at, again) = (p.film().len(), (*p.film().video[0].strips[0]).clone());
+        p.film_mut().place(vec![(Place::video(0), Strip { id: crate::doc::new_id(), start: at, ..again })], false);
+        for _ in 0..3 {
+            assert!(send(&p, &l, &mut s).is_empty());
+            let got: Vec<_> = s.film().video[0].strips.iter().map(|x| (x.title(&s).to_owned(), x.start)).collect();
+            assert_eq!(got, [("a".into(), 0), ("b".into(), 6), ("a".into(), 12)]);
+        }
+        // One that takes back what the one before it has changed.
+        let mut s = file::load(&path).unwrap();
+        let mut p = broken(&l);
+        let (q, b) = (p.clone(), id(&p, 1));
+        p.film_mut().trim(&q, b, Edge::End, -2, Trim::Ripple);
+        assert!(send(&p, &l, &mut s).is_empty());
+        assert_eq!(s.film().len(), 10);
+        p.film_mut().trim(&q, b, Edge::End, 1, Trim::Ripple);
+        send(&p, &l, &mut s);
+        assert_eq!(s.film().len(), 11);
+        assert!(send(&p, &l, &mut s).is_empty(), "it is the same once more");
+        // What was done to the scene in between is not lost without a word.
+        s.shots.push(shot("new", 20, 3));
+        let (at, new) = (s.film().len(), s.shots[2].clone());
+        s.film_mut().place(vec![(Place::video(0), Strip::of_shot(&new, at))], false);
+        let before = s.film().name.clone();
+        let said = send(&p, &l, &mut s);
+        assert!(said.len() == 1 && said[0].contains(&before), "{said:?}");
+        assert!(s.film().len() == 11 && s.cuts.iter().any(|c| c.name == before && c.len() == 14));
+    }
+
+    #[test]
+    fn numbers_that_were_written_to_a_file_are_still_the_same() {
+        let dir = Folder::new("numbers");
+        let path = dir.at("a.anima");
+        save(&scene(6, 9), &path);
+        let l = open(&path);
+        let mut p = broken(&l);
+        let b = id(&p, 1);
+        let s = p.film_mut().strip_mut(b).unwrap();
+        (s.speed, s.from, s.len, s.whole) = (1.0 / 3.0, 0.7, 11, false);
+        let d = || p.film().draft(&p, &l);
+        let mut letter = d().letter("Feature", String::new());
+        assert!(letter.says(&d()));
+        let b = letter.takes.as_mut().unwrap().last_mut().unwrap();
+        (b.from, b.speed) = (b.from + 1e-9, b.speed - 1e-9);
+        assert!(letter.says(&d()));
+        letter.takes.as_mut().unwrap().last_mut().unwrap().from += 0.5;
+        assert!(!letter.says(&d()));
     }
 
     #[test]

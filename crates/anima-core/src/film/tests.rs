@@ -427,6 +427,32 @@ fn clips_do_not_get_onto_locked_tracks() {
     assert_eq!(show(&p, &c), "a0-10 b10-20");
 }
 
+#[test]
+fn copies_go_to_the_tracks_of_the_first_ones() {
+    let (p, mut c, ids) = film(&[10, 10]);
+    let m = music(&mut c, 0, 10);
+    [true, false].into_iter().for_each(|v| c.add_track(v));
+    let copies = |c: &Cut, ids: &[u64]| -> Vec<(Place, Strip)> {
+        let of = |id: &u64| {
+            c.find(*id).map(|(at, i)| (at, Strip { id: crate::doc::new_id(), ..(*c.track(at).strips[i]).clone() }))
+        };
+        ids.iter().filter_map(of).collect()
+    };
+    // Up by one track there, and further on.
+    let list = copies(&c, &[ids[0], m]);
+    c.put_copies(list, 25, (1, 1), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20 | a25-35 | s0-10 | s25-35");
+    // Not more than one new track is made, and nothing gets before the start.
+    let list = copies(&c, &[c.video[1].strips[0].id]);
+    c.put_copies(list, -90, (5, 0), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20 | a25-35 | a0-10 | s0-10 | s25-35");
+    // They stay on their own track if the other one is locked.
+    c.audio[1].locked = true;
+    let list = copies(&c, &[m]);
+    c.put_copies(list, 12, (0, 1), false);
+    assert_eq!(show(&p, &c), "a0-10 b10-20 | a25-35 | a0-10 | s0-10 s12-22 | s25-35");
+}
+
 /// A shot whose every frame is filled with a colour of its own: the red goes up
 /// by 10 per frame.
 fn painted(name: &str, len: u32, colour: [u8; 3]) -> Arc<Shot> {
@@ -653,7 +679,7 @@ fn what_the_film_uses_of_a_shot() {
     assert_eq!(uses(&c), [(4..5, 4..5)]);
     // Nobody sees it.
     c.strip_mut(ids[0]).unwrap().on = false;
-    assert!(uses(&c).is_empty() && c.parts_of(&p.shots[0]).is_empty());
+    assert!(uses(&c).is_empty() && c.parts_of(&p.shots[0]).is_empty() && !c.parts(&p).contains_key(&shot));
     // Several clips: every frame once, and in order.
     let s = c.strip_mut(ids[0]).unwrap();
     (s.on, s.from, s.speed, s.len) = (true, 12.0, 1.0, 30);
@@ -662,6 +688,187 @@ fn what_the_film_uses_of_a_shot() {
     let (late, early) = (more[0].id, more[1].id);
     c.place(more.into_iter().map(|s| (Place::video(0), s)).collect(), false);
     assert_eq!(c.parts_of(&p.shots[0]), [1..7, 12..20], "no more than there is of the shot");
+    assert_eq!(c.parts(&p)[&shot], [1..7, 12..20]);
     let with = |r: std::ops::Range<u32>, wanted| c.strip_with(shot, &r, wanted).map(|s| s.id);
     assert_eq!((with(1..7, None), with(1..7, Some(late)), with(8..11, None)), (Some(early), Some(late), None));
+}
+
+fn marks(c: &Cut) -> Vec<(u32, &str)> {
+    c.markers.iter().map(|m| (m.frame, &*m.name)).collect()
+}
+
+#[test]
+fn what_is_said_about_a_shot_stays_with_it() {
+    let (p, mut c, ids) = film(&[10, 10, 10, 10]);
+    for (frame, name) in [(0, "of a"), (10, "of b"), (14, "later in b"), (20, "of c"), (32, "in d")] {
+        c.markers.push(Marker { frame, name: name.into(), tag: 0 });
+    }
+    let mut d = c.clone();
+    d.remove(&[ids[1]], true);
+    assert_eq!(show(&p, &d), "a0-10 c10-20 d20-30");
+    assert_eq!(marks(&d), [(0, "of a"), (10, "of c"), (22, "in d")]);
+    // If nothing is said about what comes next, the first of them stays.
+    c.markers.remove(3);
+    c.remove(&[ids[1]], true);
+    assert_eq!(marks(&c), [(0, "of a"), (10, "of b"), (22, "in d")]);
+}
+
+/// A picture from 10 to 20 whose sound begins two frames sooner, and others
+/// around them.
+fn overlapping() -> (Project, Cut, [u64; 2]) {
+    let mut p = project(&[]);
+    p.shots = ["a", "b", "c"].iter().map(|n| shot(n, 40)).collect();
+    let c = p.film_mut();
+    c.video[0].strips.clear();
+    let clip = |i: usize, from: f64, start, len| {
+        let s = Strip { from, ..Strip::new(Source::Shot(0), start, len) };
+        (i, s)
+    };
+    let list = [clip(0, 0.0, 0, 10), clip(1, 12.0, 10, 10), clip(2, 0.0, 30, 10)];
+    let ids: Vec<u64> = p.shots.iter().map(|s| s.id).collect();
+    let c = p.film_mut();
+    let link = Some(crate::doc::new_id());
+    let mut two = [0; 2];
+    for (i, s) in list {
+        let s = Strip { source: Source::Shot(ids[i]), link: link.filter(|_| i == 1), ..s };
+        if i == 1 {
+            two[0] = s.id;
+        }
+        c.place(vec![(Place::video(0), s)], false);
+    }
+    let s = Strip { from: 10.0, link, ..Strip::new(Source::Shot(ids[1]), 8, 12) };
+    two[1] = s.id;
+    c.place(vec![(Place::audio(0), s)], false);
+    let c = (*p.film()).clone();
+    (p, c, two)
+}
+
+/// The position in their source of a picture and its sound at a frame.
+fn both(c: &Cut, ids: [u64; 2], frame: u32) -> [f64; 2] {
+    ids.map(|id| c.strip(id).map(|s| s.position(frame as f64 - s.start as f64)).unwrap())
+}
+
+#[test]
+fn a_sound_that_begins_sooner_stays_in_time_at_any_speed() {
+    let (p, c, ids) = overlapping();
+    assert_eq!(show(&p, &c), "a0-10 b10-20@12 c30-40 | b8-20@10");
+    let same = |c: &Cut| {
+        let [a, b] = both(c, ids, 14);
+        assert!((a - b).abs() < 1e-6 && nothing_overlaps(c), "{a} {b}: {}", show(&p, c));
+        assert_eq!(c.strip(ids[0]).unwrap().speed, c.strip(ids[1]).unwrap().speed);
+    };
+    // Drawn out at the end, which both have in common.
+    let mut d = c.clone();
+    assert_eq!(d.stretch(ids[0], Edge::End, 10), 10);
+    assert_eq!(show(&p, &d), "a0-10 b10-30@12 c30-40 | b6-30@10");
+    same(&d);
+    // At the start, where only the picture is.
+    let mut d = c.clone();
+    d.remove(&[c.video[0].strips[0].id], false);
+    assert_eq!(d.stretch(ids[0], Edge::Start, -5), -5);
+    assert_eq!(show(&p, &d), "b5-20@12 c30-40 | b2-20@10");
+    same(&d);
+    assert_eq!(d.stretch(ids[0], Edge::Start, -99), -5, "it begins with the film");
+    same(&d);
+    for speed in [0.5, 0.8, 2.0, -1.0, -0.5] {
+        for ripple in [false, true] {
+            let mut d = c.clone();
+            d.set_speed(&[ids[0]], speed, ripple);
+            same(&d);
+        }
+    }
+    let mut d = c.clone();
+    d.set_speed(&[ids[0]], 0.5, true);
+    assert_eq!(show(&p, &d), "a0-10 b10-30@12 c30-40 | b6-30@10");
+    // Something else is in the way of the sound: it begins later.
+    let mut d = c.clone();
+    music(&mut d, 0, 7);
+    d.set_speed(&[ids[0]], 0.5, false);
+    assert_eq!(show(&p, &d), "a0-10 b10-30@12 c30-40 | s0-7 b7-30@10.5");
+    same(&d);
+}
+
+fn nothing_overlaps(c: &Cut) -> bool {
+    c.tracks().all(|(_, t)| t.strips.windows(2).all(|w| w[0].end() <= w[1].start))
+}
+
+#[test]
+fn nothing_gets_faster_than_it_can_be_kept() {
+    let (p, mut c, ids) = film(&[1000, 10]);
+    assert_eq!(c.stretch(ids[0], Edge::End, -999), -990);
+    let s = c.strip(ids[0]).unwrap();
+    assert_eq!((s.len, s.speed), (10, Strip::MAX_SPEED));
+    // Nor longer than a film can be.
+    c.set_speed(&[ids[1]], 0.000_001, false);
+    assert_eq!(c.strip(ids[1]).unwrap().end(), MAX_FRAME);
+    let last = c.strip(ids[1]).unwrap().clone();
+    assert_eq!(c.trim(&p, last.id, Edge::End, 50, Trim::Plain), 0);
+}
+
+#[test]
+fn a_dissolve_ends_with_the_strip_it_came_from() {
+    let (_, mut c, ids) = film(&[10, 10, 10, 10]);
+    c.strip_mut(ids[2]).unwrap().dissolve = 6;
+    let of = |c: &Cut, id: u64| {
+        let (at, i) = c.find(id).unwrap();
+        c.track(at).dissolve(i).is_some()
+    };
+    assert!(of(&c, ids[2]));
+    // What it came from is gone, and another one comes up to it.
+    let mut d = c.clone();
+    d.remove(&[ids[1]], true);
+    assert!(!of(&d, ids[2]));
+    // It goes somewhere else.
+    let mut d = c.clone();
+    d.shift(&[ids[2]], -20, (0, 0), true);
+    assert!(!of(&d, ids[2]));
+    // Both go together, or not far enough to matter.
+    let mut d = c.clone();
+    d.shift(&[ids[1], ids[2]], 30, (0, 0), false);
+    assert!(of(&d, ids[2]));
+    let mut d = c.clone();
+    d.shift(&[ids[1], ids[2]], 0, (0, 0), false);
+    d.shift(&[ids[2]], 0, (0, 0), true);
+    assert!(of(&d, ids[2]));
+}
+
+#[test]
+fn a_fade_is_never_longer_than_its_strip_and_not_where_it_dissolves() {
+    let (p, mut c) = colours();
+    let b = c.video[0].strips[1].id;
+    let all = |c: &Cut| (10..20).map(|f| pixel(&p, c, f, 5, 5)).collect::<Vec<_>>();
+    c.strip_mut(b).unwrap().fade = [0, 10];
+    let want = all(&c);
+    // As it would be after it was saved and opened again.
+    c.strip_mut(b).unwrap().fade = [0, 48];
+    assert_eq!((all(&c), c.video[0].fades(1)), (want, [0, 10]));
+    c.strip_mut(b).unwrap().fade = [5, 0];
+    c.strip_mut(b).unwrap().dissolve = 4;
+    let turning = all(&c);
+    c.strip_mut(b).unwrap().fade = [0, 0];
+    assert_eq!((all(&c), c.video[0].fades(1)), (turning, [0, 0]));
+}
+
+#[test]
+fn many_strips_go_where_one_after_the_other_would() {
+    let (p, c, ids) = film(&[4; 25]);
+    let mut rnd = 7u64;
+    for _ in 0..300 {
+        rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let pick: Vec<u64> =
+            ids.iter().copied().enumerate().filter(|(i, _)| rnd >> (i + 8) & 1 == 1).map(|i| i.1).collect();
+        let by = (rnd >> 50) as i64 % 60 - 20;
+        let mut at_once = c.clone();
+        at_once.shift(&pick, by, (0, 0), false);
+        // The slow way.
+        let mut slow = c.clone();
+        let list = slow.take(&pick);
+        let Some(first) = list.iter().map(|(_, s)| s.start).min() else { continue };
+        for (at, mut s) in list {
+            s.start = (s.start as i64 + by.max(-(first as i64))) as u32;
+            slow.track_mut(at).put(s, &mut Default::default());
+        }
+        assert_eq!(show(&p, &at_once), show(&p, &slow));
+        assert!(nothing_overlaps(&at_once));
+    }
 }

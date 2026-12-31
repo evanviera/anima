@@ -79,7 +79,9 @@ impl Project {
     /// The scene that a shot was drawn for.
     pub fn home_of(&self, shot: &Shot) -> Option<&Arc<Linked>> {
         let home = shot.home?;
-        self.scenes().into_iter().find(|l| l.id == home)
+        let film = self.cuts.iter().flat_map(|c| c.strips()).map(|(_, s)| &s.source);
+        // Most are in the list, which is a lot shorter than the film.
+        self.media.iter().chain(film).filter_map(Source::scene).find(|l| l.id == home)
     }
 
     /// A number for all that can be seen and heard of a shot. Two that are the
@@ -349,6 +351,9 @@ impl Project {
 impl Cut {
     /// Clips of our own shots become clips of the scenes that have them now.
     pub(super) fn give(&mut self, p: &Project, given: &HashMap<u64, (Arc<Linked>, Vec<Which>)>) {
+        // The film shows the same as before, so it is all the same if a track is
+        // locked.
+        let locked: Vec<bool> = self.tracks_mut().map(|t| std::mem::take(&mut t.locked)).collect();
         for (id, (scene, list)) in given {
             let ours: Vec<u64> =
                 self.strips().filter(|(_, s)| s.source == Source::Shot(*id)).map(|(_, s)| s.id).collect();
@@ -380,6 +385,7 @@ impl Cut {
             }
             self.know(scene, list.iter().cloned());
         }
+        self.tracks_mut().zip(locked).for_each(|(t, l)| t.locked = l);
     }
 }
 
@@ -465,6 +471,8 @@ mod tests {
         p.shots.clear();
         break_up(&mut p, 0);
         add(&mut p, &l, shot("new", 40, 4), 6);
+        // A locked track is no reason to go on showing the old one.
+        p.film_mut().video[0].locked = true;
         let before = p.clone();
         let d = p.film().draft(&p, &l);
         assert_eq!(d.changes(), ["“new” is new, after “a” (4 frames)."]);
@@ -478,6 +486,7 @@ mod tests {
         assert_eq!(shown, ["a", "new", "b"].map(|n| (format!("SC010 · {n}"), true)));
         assert!(p.is_given(&p.shots[0]) && p.film().new_parts(&l).is_empty());
         assert!(!p.film().draft(&p, &l).is_news() && !p.follow_shots());
+        assert!(p.film().video[0].locked, "it is still locked");
         // From now on it changes with the scene, and has the length it has there.
         s.shot_mut(1).layers = shot("", 80, 5).layers.clone();
         s.follow_shots();

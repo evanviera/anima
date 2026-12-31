@@ -441,7 +441,7 @@ fn start_export(app: &mut App, format: Format, what: What, background: bool, (bi
                         export::export_sequence(project, range, background, &path, &name, &progress).map(none)
                     }
                     Format::Gif => export::export_gif(project, range, &path, &progress).map(none),
-                    Format::Frame => export::export_frame(project, still, background, &path).map(none),
+                    Format::Frame => export::export_only(project, still, background, &path).map(none),
                 };
                 let r = match of_film {
                     // With the scenes that are linked, as they are now.

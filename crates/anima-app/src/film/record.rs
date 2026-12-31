@@ -92,10 +92,8 @@ impl App {
                 let from = r.start;
                 let end = from + (LONGEST * self.project.fps) as u32;
                 self.film.frame = from;
-                let delay = self.start_film(1.0, Some(from..end), self.prefs.film.hear);
-                if let Some(r) = &mut self.film.record {
-                    r.began = Some(Instant::now() + Duration::from_secs_f64(delay));
-                }
+                let began = self.start_film(1.0, Some(from..end), self.prefs.film.hear);
+                self.film.record.iter_mut().for_each(|r| r.began = Some(began));
             }
             _ => {}
         }
@@ -131,7 +129,7 @@ impl App {
             let track = cut.free_audio(&strip.range(), r.track);
             cut.place(vec![(Place::audio(track), strip)], false);
         });
-        self.film.selected = vec![id];
+        self.film.select(vec![id]);
         self.toast(format!("“{name}” is on the timeline"));
     }
 }
