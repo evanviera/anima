@@ -1,5 +1,40 @@
 For macOS 11 or newer, on Apple Silicon and Intel. Signed, and checked by Apple. If you have 0.2.0 or newer, Anima offers this version by itself. Otherwise open the disk image and drag Anima to Applications.
 
+**A thorough check of *Edit* and the mixer.** This version repairs what turned up, and is much quicker with long films.
+
+**Fixed while cutting**
+
+- Taking what a film sent you a second time added its clips again. And a shot that was added to a scene meanwhile could be left out without a word.
+- Deleting and closing the gap could take away the wrong marker. Linked clips stay together when you change their speed or length.
+- Copies stay on the tracks they came from, and off locked ones.
+- A time, a volume or a number that you type goes to the clip or channel it was meant for, also if you click somewhere else to finish.
+- `Escape` puts back marks and markers that you are dragging. `Alt`, pressed while trimming, takes only one of two linked clips.
+- Long films fit in the timeline as a whole.
+
+**Fixed in the sound**
+
+- A film that began muted stayed silent when you turned the sound on.
+- No more clicks while scrubbing, and clips that dissolve do not fade as well.
+- All channels of files with more than two are heard, such as speech in the middle.
+- What you add while the film plays is played too.
+- In the mixer, bands of the EQ that are off stay off, and a track cannot reach the same group twice. You can type *Left 30* for pan and *2 s* for a time.
+
+**Fixed in exports**
+
+- GIFs run as fast as the film. Most of them were too fast.
+- Cancelling works at once, also while the sound is written.
+- *Send to Premiere / Resolve* switches off the tracks that a solo silences, and does not cut off a sound that several clips use.
+
+**Quicker**
+
+- Moving, copying, undoing and changing volumes with thousands of clips takes a fraction of the time.
+- The small copies of movies are made two at a time, the one you look at first, and scenes share them.
+- Long sounds and movies need much less memory while they are read.
+
+Your projects stay as they are, and go back and forth between this version and 0.16.0.
+
+## If you come from 0.15
+
 **A mixer for the film.** `G` in *Edit*, or the button with the faders at the right of the timeline, shows it in place of the timeline.
 
 - **Every track has a channel** with fader, pan, mute, solo, a meter and its effects. So do tracks of pictures if something on them can be heard. Until now the sound of shots and movies had no volume of its own.
